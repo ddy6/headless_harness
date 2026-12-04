@@ -6,6 +6,8 @@ This repository currently contains the project scaffold. The first development m
 
 ## Local CI
 
+The public Harness repository uses Git's SHA-256 object format. Clone the origin to inherit that format. For an independently initialized checkout intended to push here, use `git init -b main --object-format=sha256`. Run `git rev-parse --show-object-format` to inspect a checkout. GitHub documents Git 2.30+ for SHA-256 and 2.41+ for cloning an empty SHA-256 repository. [GitHub repository formats](https://docs.github.com/en/repositories/creating-and-managing-repositories/about-repositories#about-sha-256-repositories)
+
 From the repository root, create the development environment and run the same gate used for review.
 
 ```sh

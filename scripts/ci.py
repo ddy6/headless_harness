@@ -16,6 +16,21 @@ from venv import EnvBuilder
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def check_revision(root: Path, event_oid: str | None) -> None:
+    object_format, head = subprocess.check_output(
+        ["git", "rev-parse", "--show-object-format", "HEAD"], cwd=root, text=True
+    ).splitlines()
+    if event_oid:
+        expected = subprocess.check_output(
+            ["git", "rev-parse", "--verify", "--end-of-options", f"{event_oid}^{{commit}}"],
+            cwd=root,
+            text=True,
+        ).strip()
+        if head != expected:
+            raise ValueError(f"Checked out {head}, event requires {expected}")
+    print(f"Checking {object_format} commit {head}", flush=True)
+
+
 def run(*args: str | Path, cwd: Path = ROOT) -> None:
     print("+", *(str(arg) for arg in args), flush=True)
     env = os.environ.copy()
@@ -105,6 +120,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release-tag", help="verify vX.Y.Z and place the tested wheel in dist/")
     args = parser.parse_args()
+    check_revision(ROOT, os.environ.get("GITHUB_SHA"))
     version = project_version(ROOT, args.release_tag)
     if args.release_tag and subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT):
         raise ValueError("Build a release candidate from a clean checkout")

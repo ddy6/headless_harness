@@ -3,7 +3,24 @@ from pathlib import Path
 
 import pytest
 
-from scripts.ci import check_doc_links, project_version, smoke_wheel
+from scripts.ci import check_doc_links, check_revision, project_version, smoke_wheel
+
+
+@pytest.mark.parametrize("object_format", ["sha1", "sha256"])
+def test_event_revision_matches_checkout(tmp_path: Path, object_format: str) -> None:
+    git = ["git", "-C", str(tmp_path), "-c", "user.name=CI", "-c", "user.email=ci@example.invalid"]
+    subprocess.run(
+        [*git, "init", "-q", "-b", "main", f"--object-format={object_format}"], check=True
+    )
+    subprocess.run([*git, "commit", "--allow-empty", "-qm", "first"], check=True)
+    subprocess.run([*git, "tag", "-a", "candidate", "-m", "candidate"], check=True)
+    tag = subprocess.check_output([*git, "rev-parse", "candidate"], text=True).strip()
+    check_revision(tmp_path, tag)
+    subprocess.run([*git, "commit", "--allow-empty", "-qm", "second"], check=True)
+    current = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    check_revision(tmp_path, current)
+    with pytest.raises(ValueError, match="event requires"):
+        check_revision(tmp_path, tag)
 
 
 def test_scaffold_cannot_be_released(tmp_path: Path) -> None:
