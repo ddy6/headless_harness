@@ -1,10 +1,10 @@
-# Operator guide for the 0.0.2 candidate
+# Operator guide for Harness v0.0.2
 
-Harness 0.0.2 is a local candidate for configuring and inspecting independent Codex terminals. The published prototype is v0.0.1. The candidate supports operator-owned launches, manual return and session-local jobs. [Published prototype](https://github.com/ddy6/headless_harness/releases/tag/v0.0.1)
+Harness v0.0.2 configures and inspects independent Codex terminals. It supports operator-owned launches, manual return and session-local jobs. Download the Python wheel and `SHA256SUMS` from the release assets. [v0.0.2 downloads](https://github.com/ddy6/headless_harness/releases/tag/v0.0.2)
 
-## Verify and install the candidate
+## Verify and install the release
 
-Use Python 3.11 or newer. The wheel has no runtime dependencies. Run these commands from the directory containing the candidate wheel. On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Proceed after checksum verification succeeds.
+Use Python 3.11 or newer. The wheel has no runtime Python dependencies. Run these commands from the directory containing the downloaded wheel. On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Proceed after checksum verification succeeds.
 
 ```sh
 harness_wheel=headless_harness-0.0.2-py3-none-any.whl

@@ -4,7 +4,7 @@ Harness is a Python 3.11+ CLI for configuring a small team of interactive Codex 
 
 Development began with a disposable two-terminal experiment. Two interactive roots exchanged a decision within their original active turns on the first tested host. The compatibility report records the precise fixture, supported observations and remaining gates. [Codex 0.173.0 on macOS](docs/compatibility/codex-0.173.0-macos.md)
 
-The published prototype is v0.0.1. The frozen 0.0.2 local candidate passed configuration, role reuse, launch previews and recovery on four host configurations. Runtime operation is limited to operator-owned terminals, manual return and session-local jobs. [Candidate guide and qualification](docs/operator-guide.md) · [Published prototype](https://github.com/ddy6/headless_harness/releases/tag/v0.0.1)
+Harness v0.0.2 supports operator-owned terminals, manual return and session-local jobs. Its Python wheel passed configuration, role reuse, launch previews and recovery checks on four host configurations. Download the wheel and its checksum from GitHub Releases. [v0.0.2 downloads](https://github.com/ddy6/headless_harness/releases/tag/v0.0.2) · [Installation and operator guide](docs/operator-guide.md)
 
 ## Configure a worktree
 
@@ -147,7 +147,7 @@ verified instruction digest and private text. If an already-spawned child report
 a missing file, its parent can send that text in one follow-up to the same
 native task. Native READY, requested settings and independently verified settings
 are distinct observations. The published v0.0.1 launcher used a child-side
-snapshot path. The parent-side reader is in the 0.0.2 candidate.
+snapshot path. Version 0.0.2 includes the parent-side reader.
 
 ## Operating a deployment
 
