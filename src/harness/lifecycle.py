@@ -5,6 +5,7 @@ import secrets
 from dataclasses import dataclass
 
 from . import jobs, store, waits
+from .store import pending_transitions as pending_transitions
 
 
 @dataclass(frozen=True)
@@ -411,14 +412,6 @@ def observe_model(db, root, *, model, effort, proof, catalog):
         store.event(
             db, "model-observed", root.lineage, root.epoch, {"model": model, "effort": effort}
         )
-
-
-def pending_transitions(db):
-    return [
-        dict(r)
-        for r in db.execute("""SELECT id,lineage,previous,epoch,handoff,phase FROM transitions
-        WHERE phase='reserved' ORDER BY rowid""")
-    ]
 
 
 def apply_native(connect, repo, args, native):

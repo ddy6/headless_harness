@@ -10,15 +10,12 @@ from types import MappingProxyType
 from typing import Protocol
 
 from . import store
+from .actor import JobUnavailable as JobUnavailable
 from .mail import Root
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _TERMINAL = {"finished", "cancelled"}
 _REFERENCE_LIMIT = 1024
-
-
-class JobUnavailable(ValueError):
-    """No qualified controller provides the requested operation."""
 
 
 class JobMode(StrEnum):

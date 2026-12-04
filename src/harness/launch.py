@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from . import host, lifecycle, maintenance, store, waits
+from . import host, maintenance, store
 from .actor import ACTOR_MODE
 from .config import ConfigError, compile_config, compile_portable, read_config
 from .discovery import Repository, deployment_for, discover
@@ -175,8 +175,8 @@ def roster(repo: Repository, *, recover_status: bool = False) -> dict:
     if deploy:
         with store.connect(deploy.directory, deploy.id, readonly=True) as db:
             held = maintenance.holds(db) if recover_status else []
-            pending_waits = waits.pending(db)
-            transitions = lifecycle.pending_transitions(db)
+            pending_waits = store.pending_returns(db)
+            transitions = store.pending_transitions(db)
             settings = {
                 (r["lineage"], r["epoch"]): dict(r)
                 for r in db.execute("SELECT * FROM observed_settings")

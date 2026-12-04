@@ -24,6 +24,7 @@ _GIT_REDIRECTS = {
     "GIT_REPLACE_REF_BASE",
     "GIT_WORK_TREE",
 }
+_OID_LENGTH = {"sha1": 40, "sha256": 64}
 _REGISTRY_SCHEMA = """
 CREATE TABLE registrations (
     deployment_id TEXT PRIMARY KEY,
@@ -57,7 +58,7 @@ class Deployment:
     directory: Path
 
 
-def _git(path: Path, *args: str, allowed: tuple[int, ...] = (0,)) -> bytes | None:
+def _git(path: Path, *args: str, allowed: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess:
     env = {name: value for name, value in os.environ.items() if name not in _GIT_REDIRECTS}
     try:
         result = subprocess.run(
@@ -71,22 +72,61 @@ def _git(path: Path, *args: str, allowed: tuple[int, ...] = (0,)) -> bytes | Non
     if result.returncode not in allowed:
         detail = os.fsdecode(result.stderr).strip() or f"Git exited with {result.returncode}"
         raise DiscoveryConflict(f"Could not inspect Git worktree {path}: {detail}")
-    return result.stdout if result.returncode == 0 else None
+    return result
 
 
 def _line(output: bytes) -> str:
     return os.fsdecode(output.removesuffix(b"\n"))
 
 
-def _commit(worktree: Path) -> str | None:
-    commit = _git(worktree, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", allowed=(0, 1))
-    if commit is not None:
-        return _line(commit)
-    ref = _git(worktree, "symbolic-ref", "--quiet", "HEAD", allowed=(0, 1))
-    if ref is not None and _line(ref).startswith("refs/heads/"):
-        exists = _git(worktree, "show-ref", "--verify", "--quiet", _line(ref), allowed=(0, 1))
-        if exists is None:
-            return None
+def _repository_fields(path: Path) -> tuple[str, Path, Path, str | None]:
+    result = _git(
+        path,
+        "rev-parse",
+        "--path-format=absolute",
+        "--show-object-format=storage",
+        "--show-toplevel",
+        "--git-common-dir",
+        "--verify",
+        "--quiet",
+        "HEAD^{commit}",
+        allowed=(0, 1),
+    )
+    fields = result.stdout.removesuffix(b"\n").split(b"\n")
+    has_commit = result.returncode == 0
+    if len(fields) == (4 if has_commit else 3) and all(fields):
+        object_format, top, common = map(os.fsdecode, fields[:3])
+        commit = os.fsdecode(fields[3]) if has_commit else None
+    else:
+        # Git cannot NUL-frame these rev-parse fields. Read them separately if a
+        # path contains LF, including a trailing LF, or the batch is incomplete.
+        top = _line(_git(path, "rev-parse", "--show-toplevel").stdout)
+        common = _line(_git(path, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout)
+        object_format = _line(_git(path, "rev-parse", "--show-object-format=storage").stdout)
+        head = _git(path, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", allowed=(0, 1))
+        commit = _line(head.stdout) if head.returncode == 0 else None
+    if object_format not in _OID_LENGTH:
+        raise DiscoveryConflict(f"Unsupported Git storage object format: {object_format!r}")
+    if commit is not None and (
+        len(commit) != _OID_LENGTH[object_format]
+        or any(c not in "0123456789abcdef" for c in commit)
+    ):
+        raise DiscoveryConflict("Git returned an invalid storage-format HEAD object ID.")
+    top, common = Path(top), Path(common)
+    if not top.is_absolute() or not common.is_absolute():
+        raise DiscoveryConflict("Git did not return absolute repository paths.")
+    return object_format, top, common, commit
+
+
+def _verify_unborn(worktree: Path) -> None:
+    # A failed peel may instead be a detached missing object or a broken ref.
+    # Resolve HEAD's symbolic chain first and accept only an absent branch.
+    symbolic = _git(worktree, "symbolic-ref", "--quiet", "HEAD", allowed=(0, 1))
+    ref = _line(symbolic.stdout)
+    if symbolic.returncode == 0 and ref.startswith("refs/heads/"):
+        exists = _git(worktree, "show-ref", "--verify", "--quiet", ref, allowed=(0, 1))
+        if exists.returncode == 1:
+            return
     raise DiscoveryConflict(f"HEAD is neither a commit nor an unborn branch in {worktree}")
 
 
@@ -96,24 +136,22 @@ def discover(path: Path) -> Repository:
         path = path.resolve(strict=True)
         if not path.is_dir():
             raise DiscoveryConflict(f"Git discovery requires a directory: {path}")
-        worktree = Path(_line(_git(path, "rev-parse", "--show-toplevel"))).resolve(strict=True)
+        object_format, top, common, commit = _repository_fields(path)
+        worktree = top.resolve(strict=True)
         if not path.is_relative_to(worktree):
             raise DiscoveryConflict(
                 f"Git reported a worktree outside the requested directory: {worktree}"
             )
-        common_dir = Path(
-            _line(_git(path, "rev-parse", "--path-format=absolute", "--git-common-dir"))
-        ).resolve(strict=True)
+        common_dir = common.resolve(strict=True)
         identity = common_dir.stat()
         if not stat.S_ISDIR(identity.st_mode):
             raise DiscoveryConflict(f"Git common directory is not a directory: {common_dir}")
-        object_format = _line(_git(path, "rev-parse", "--show-object-format=storage"))
-        if object_format not in {"sha1", "sha256"}:
-            raise DiscoveryConflict(f"Unsupported Git storage object format: {object_format!r}")
-        worktree_output = _git(worktree, "worktree", "list", "--porcelain", "-z")
+        if commit is None:
+            _verify_unborn(worktree)
+        output = _git(worktree, "worktree", "list", "--porcelain", "-z").stdout
         worktrees = tuple(
             Path(os.fsdecode(record.removeprefix(b"worktree "))).resolve()
-            for record in worktree_output.split(b"\x00")
+            for record in output.split(b"\x00")
             if record.startswith(b"worktree ")
         )
     except (OSError, RuntimeError) as error:
@@ -122,7 +160,7 @@ def discover(path: Path) -> Repository:
         worktree,
         common_dir,
         object_format,
-        _commit(worktree),
+        commit,
         identity.st_dev,
         identity.st_ino,
         worktrees,

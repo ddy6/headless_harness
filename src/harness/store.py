@@ -551,3 +551,17 @@ def record_exec_failure(db, reservation: dict, error: OSError) -> None:
             epoch,
             {"intent": reservation["intent"], "errno": error.errno},
         )
+
+
+def pending_returns(db):
+    rows = db.execute("""SELECT id,lineage,epoch,job_kind,job,phase,checked,pushed,disposition
+                       FROM waits WHERE phase!='closed' ORDER BY rowid""")
+    return [dict(r) for r in rows]
+
+
+def pending_transitions(db):
+    return [
+        dict(r)
+        for r in db.execute("""SELECT id,lineage,previous,epoch,handoff,phase FROM transitions
+        WHERE phase='reserved' ORDER BY rowid""")
+    ]

@@ -10,16 +10,13 @@ from . import (
     __version__,
     config_cli,
     host,
-    jobs,
     launch,
     library,
-    lifecycle,
-    mail,
     maintenance,
     retention,
     store,
 )
-from .actor import ACTOR_MODE, ActorUnavailable, require_actor
+from .actor import ACTOR_MODE, ActorUnavailable, JobUnavailable, require_actor
 from .config import compile_portable, read_config
 from .discovery import DiscoveryConflict, deployment_for, discover, rebind_deployment
 from .install import InstallConflict, install, read_lock
@@ -232,6 +229,8 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
                 )
             }
     if transition or live_job:
+        from . import jobs, lifecycle
+
         deploy = deployment_for(repo)
         if deploy is None:
             raise store.StateConflict("The operation requires a registered deployment.")
@@ -256,6 +255,8 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
             result = jobs.status(connect, actor, args.job_id, controller=controller)
         return {"result": result}
     if runtime_mail:
+        from . import mail
+
         deploy = deployment_for(repo)
         if deploy is None:
             raise store.StateConflict("The actor requires a registered deployment.")
@@ -283,6 +284,8 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
                 )
             return {"result": result}
     if args.command in {"doctor", "peers", "inbox", "jobs", "job", "lineage"}:
+        from . import jobs, lifecycle, mail
+
         deploy = deployment_for(repo)
         if deploy is None:
             raise store.StateConflict("Run harness init to register this deployment.")
@@ -320,6 +323,8 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
         )
         return {"deployment": deploy.id, "message": "Verified the moved Git common directory."}
     if args.command == "init":
+        from . import mail
+
         deploy = deployment_for(repo)
         lock = read_lock(project / ".harness")
         template = args.template or lock.get("template", "small-team")
@@ -446,7 +451,7 @@ def main(argv: list[str] | None = None) -> int:
         category, data = "conflict", {"message": str(error), "files": error.files}
     except (DiscoveryConflict, store.StateConflict, library.LibraryConflict) as error:
         category, data = "conflict", {"message": str(error)}
-    except (ActorUnavailable, launch.LaunchUnavailable, jobs.JobUnavailable) as error:
+    except (ActorUnavailable, launch.LaunchUnavailable, JobUnavailable) as error:
         category, data = "unavailable", {"message": str(error)}
     except (ValueError, FileNotFoundError) as error:
         category, data = "validation", {"message": str(error)}

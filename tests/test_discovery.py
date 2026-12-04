@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 import stat
 import subprocess
@@ -74,6 +75,132 @@ def test_discovers_unborn_revision_and_shared_linked_worktrees(tmp_path, state_h
     assert sibling.object_format == main.object_format == object_format
     assert set(sibling.worktrees) == {path.resolve(), linked.resolve()}
     assert deployment_for(main) == deployment_for(sibling) == initial_deployment
+
+
+@pytest.mark.parametrize("object_format", ["sha1", "sha256"])
+def test_discovery_batches_git_processes_for_unborn_and_committed_repos(
+    tmp_path, monkeypatch, object_format
+):
+    path = make_repo(tmp_path / "base", object_format)
+    calls = []
+    original_git = discovery._git
+
+    def count_git(path, *args, **kwargs):
+        calls.append(args)
+        return original_git(path, *args, **kwargs)
+
+    monkeypatch.setattr(discovery, "_git", count_git)
+    assert discover(path).commit is None
+    assert [call[0] for call in calls] == ["rev-parse", "symbolic-ref", "show-ref", "worktree"]
+    assert calls[0][-1] == "HEAD^{commit}"
+    assert calls[2] == ("show-ref", "--verify", "--quiet", "refs/heads/main")
+
+    commit = add_commit(path)
+    calls.clear()
+    assert discover(path).commit == commit
+    assert [call[0] for call in calls] == ["rev-parse", "worktree"]
+
+
+def test_discovery_keeps_embedded_and_trailing_newlines_in_paths(tmp_path):
+    path = make_repo(tmp_path / "embedded\nnewline\n", "sha256")
+    nested = path / "subdirectory"
+    nested.mkdir()
+    assert discover(nested).commit is None
+    commit = add_commit(path)
+    repo = discover(nested)
+    assert repo.worktree == path.resolve()
+    assert repo.common_dir == (path / ".git").resolve()
+    assert repo.worktrees == (repo.worktree,)
+    assert repo.object_format == "sha256" and repo.commit == commit
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="Darwin filesystems require UTF-8 path names")
+def test_discovery_keeps_non_utf8_path_bytes(tmp_path):
+    path = make_repo(tmp_path / os.fsdecode(b"raw-path-\xff"), "sha256")
+    repo = discover(path)
+    assert os.fsencode(repo.worktree.name) == b"raw-path-\xff"
+    assert repo.common_dir == repo.worktree / ".git"
+    assert repo.worktrees == (repo.worktree,)
+    assert repo.commit is None
+
+
+def test_git_batch_decodes_opaque_path_bytes_without_replacing_them(tmp_path, monkeypatch):
+    root = os.fsencode(tmp_path) + b"/raw-\xff"
+    common = root + b"/.git"
+    oid = b"1" * 64
+    stdout = b"\n".join([b"sha256", root, common, oid, b""])
+
+    def batch(_, *args, **kwargs):
+        assert args[-1] == "HEAD^{commit}"
+        return subprocess.CompletedProcess(args, 0, stdout=stdout)
+
+    monkeypatch.setattr(discovery, "_git", batch)
+    object_format, worktree, common_dir, commit = discovery._repository_fields(tmp_path)
+    assert object_format == "sha256" and commit == oid.decode("ascii")
+    assert os.fsencode(worktree) == root and os.fsencode(common_dir) == common
+
+
+@pytest.mark.parametrize("object_format", ["sha1", "sha256"])
+@pytest.mark.parametrize(
+    "case",
+    ["broken-ref", "missing-object", "zero-ref", "detached-missing", "non-head-symref", "tree-tip"],
+)
+def test_discovery_rejects_noncommit_heads_that_are_not_unborn(tmp_path, object_format, case):
+    path = make_repo(tmp_path / "repo", object_format)
+    missing_oid = "9" * (40 if object_format == "sha1" else 64)
+    gitdir = path / ".git"
+    if case == "detached-missing":
+        (gitdir / "HEAD").write_text(missing_oid + "\n", encoding="ascii")
+    elif case == "non-head-symref":
+        git(path, "symbolic-ref", "HEAD", "refs/remotes/fixture/missing")
+    else:
+        tip = {
+            "broken-ref": "broken ref data",
+            "missing-object": missing_oid,
+            "zero-ref": "0" * len(missing_oid),
+        }.get(case)
+        if tip is None:
+            tip = git(path, "mktree", input="")
+        (gitdir / "refs/heads/main").write_text(tip + "\n", encoding="ascii")
+    with pytest.raises(
+        DiscoveryConflict,
+        match="neither a commit nor an unborn branch|Could not inspect Git worktree",
+    ):
+        discover(path)
+
+
+def test_discovery_peels_a_tag_and_accepts_an_unborn_branch_symref_chain(tmp_path):
+    path = make_repo(tmp_path / "repo")
+    git(path, "symbolic-ref", "refs/heads/other", "refs/heads/missing")
+    git(path, "symbolic-ref", "HEAD", "refs/heads/other")
+    assert discover(path).commit is None
+    commit = add_commit(path)
+    git(
+        path,
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "tag",
+        "-a",
+        "-m",
+        "discovery fixture",
+        "fixture-tag",
+        commit,
+    )
+    assert git(path, "rev-parse", "refs/tags/fixture-tag") != commit
+    git(path, "symbolic-ref", "HEAD", "refs/tags/fixture-tag")
+    assert discover(path).commit == commit
+
+
+def test_discovery_verifies_unborn_head_in_separate_git_directory(tmp_path):
+    path = tmp_path / "project"
+    path.mkdir()
+    common = tmp_path / "separate Git data"
+    git(path, "init", "-q", "-b", "main", "--separate-git-dir", common)
+    repo = discover(path)
+    assert repo.commit is None and repo.common_dir == common.resolve()
+    assert repo.worktree == path.resolve()
 
 
 def test_lookup_is_write_free_before_and_after_explicit_registration(

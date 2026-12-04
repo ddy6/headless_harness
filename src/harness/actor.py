@@ -10,6 +10,10 @@ class ActorUnavailable(ValueError):
     """The runtime has no supported authenticated actor channel."""
 
 
+class JobUnavailable(ValueError):
+    """No qualified controller provides the requested operation."""
+
+
 def require_actor(claims: Mapping[str, object] | None = None) -> NoReturn:
     """Reject runtime mutation until an authenticated native channel is available.
 

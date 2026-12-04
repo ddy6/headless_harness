@@ -328,10 +328,7 @@ def inspected(db, root, cycle, result, *, turn, first_action):
         )
 
 
-def pending(db):
-    rows = db.execute("""SELECT id,lineage,epoch,job_kind,job,phase,checked,pushed,disposition
-                       FROM waits WHERE phase!='closed' ORDER BY rowid""")
-    return [dict(r) for r in rows]
+pending = store.pending_returns
 
 
 def run_cycle(

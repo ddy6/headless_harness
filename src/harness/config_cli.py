@@ -1,6 +1,5 @@
 """Operator command registration and configuration editing."""
 
-from . import edits, launch, library, mail, slots, store
 from .actor import require_actor
 from .config import compile_portable, read_config
 from .discovery import deployment_for, discover
@@ -83,6 +82,8 @@ def register(commands, roles, roots, output_flag):
 
 
 def run(repo, args, *, native=None):
+    from . import edits, launch, library, mail, slots, store
+
     project = repo.worktree
     deploy = deployment_for(repo)
     if args.command == "child" and args.action == "instructions":
