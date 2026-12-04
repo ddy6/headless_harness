@@ -244,6 +244,11 @@ def render(payload: dict, machine: bool) -> None:
             file=stream,
         )
         print(f"Arguments: {json.dumps(payload['argv'])}", file=stream)
+    for cycle in payload.get("pending_returns", []):
+        print(
+            f"Pending return {cycle['id']}: inspect original {cycle['job_kind']} {cycle['job']} in its owning terminal ({cycle['phase']}).",
+            file=stream,
+        )
     if "host" in payload:
         report = payload["host"]
         print(f"Codex: {report.get('cli_version') or 'unavailable'}", file=stream)

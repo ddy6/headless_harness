@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from . import __version__
 from .mail_schema import SCHEMA as MAIL_SCHEMA
+from .wait_schema import SCHEMA as WAIT_SCHEMA
 
 
 class StateConflict(ValueError):
@@ -64,6 +65,7 @@ MIGRATIONS = (
             spec TEXT NOT NULL, cli_version TEXT)""",
     ),
     MAIL_SCHEMA,
+    WAIT_SCHEMA,
 )
 
 
@@ -477,6 +479,14 @@ def commit_binding(
                         child["model"],
                         child["effort"],
                     ),
+                )
+                duties = child.get("duties", [])
+                if not isinstance(duties, list) or not all(
+                    isinstance(d, str) and 0 < len(d) <= 128 for d in duties
+                ):
+                    raise StateConflict("Invalid effective child duty receipt.")
+                db.executemany(
+                    "INSERT INTO child_duties VALUES(?,?)", [(child["child"], d) for d in duties]
                 )
         except sqlite3.IntegrityError as error:
             raise StateConflict("Native identities or slot reservations conflict.") from error

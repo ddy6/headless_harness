@@ -76,3 +76,14 @@ Runtime publication, claim and acknowledgment require authenticated native
 actors. On the qualified operator-only topology those commands report
 `unavailable`. The SQLite exchange tests exercise delivery, interruption and
 recovery with fixture bindings.
+
+## Returning to a running job
+
+Keep a terminal job's session handle in the parent that started it. After the
+reviewer receives the native WAIT assignment, the parent ends its turn. On the
+operator-only topology, return manually in that same terminal and ask the parent
+to inspect the original handle as its first action. `harness status --json`
+includes `pending_returns` for cycles recorded by an authenticated adapter.
+A manually assigned native WAIT can exist only in the terminal history when
+that adapter is unavailable. The two-terminal compatibility report records the
+observed outcomes and the limits of the exported evidence.

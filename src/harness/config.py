@@ -227,7 +227,15 @@ def _compile_roles(
         raw = _table(
             definitions[name],
             label,
-            {*_MODEL_FIELDS, "kind", "instructions", "duties", "slots", "peer_mail_handlers"},
+            {
+                *_MODEL_FIELDS,
+                "kind",
+                "instructions",
+                "duties",
+                "slots",
+                "peer_mail_handlers",
+                "sibling_wait_transfer",
+            },
         )
         kind = raw.get("kind")
         if kind not in ("root", "child"):
@@ -242,7 +250,7 @@ def _compile_roles(
         }
         roles[name] = role
         if kind == "child":
-            if "slots" in raw or "peer_mail_handlers" in raw:
+            if {"slots", "peer_mail_handlers", "sibling_wait_transfer"} & raw.keys():
                 raise ConfigError(
                     f"{label} is a child role and cannot define root slots or handlers"
                 )
@@ -256,6 +264,15 @@ def _compile_roles(
             label = f"roles.{name}"
             raw = definitions[name]
             role.update(_compile_roster(raw, label, defaults, roles, revs))
+            if "sibling_wait_transfer" in raw:
+                transfer = raw["sibling_wait_transfer"]
+                if type(transfer) is not bool or (
+                    transfer and not any(name != "reviewer" for name in role["peer_mail_handlers"])
+                ):
+                    raise ConfigError(
+                        f"{label}.sibling_wait_transfer requires a boolean and an eligible sibling when enabled"
+                    )
+                role["sibling_wait_transfer"] = transfer
             for field in _MODEL_FIELDS:
                 if field in defaults:
                     role.setdefault(field, defaults[field])
@@ -366,6 +383,11 @@ def _compile_roots(
             "slots": deepcopy(role["slots"]),
             "peer_mail_handlers": list(role["peer_mail_handlers"]),
             "native_slot_cap": child_count,
+            **(
+                {"sibling_wait_transfer": role["sibling_wait_transfer"]}
+                if "sibling_wait_transfer" in role
+                else {}
+            ),
         }
     return roots
 

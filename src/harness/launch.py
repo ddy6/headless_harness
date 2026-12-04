@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from . import host, store
+from . import host, store, waits
 from .actor import ACTOR_MODE
 from .config import ConfigError, compile_config, read_config
 from .discovery import Repository, deployment_for, discover
@@ -160,8 +160,10 @@ def roster(repo: Repository, *, recover_status: bool = False) -> dict:
     rows = {}
     children = {}
     uncertain = {}
+    pending_waits = []
     if deploy:
         with store.connect(deploy.directory, deploy.id, readonly=True) as db:
+            pending_waits = waits.pending(db)
             rows = {r["alias"]: r for r in store.seats(db)}
             for child in db.execute(
                 "SELECT * FROM child_bindings ORDER BY lineage,epoch,slot,ordinal"
@@ -222,6 +224,7 @@ def roster(repo: Repository, *, recover_status: bool = False) -> dict:
             "next_action": next_action,
         }
     return {
+        "pending_returns": pending_waits,
         "team": compiled["team"],
         "configuration_error": config_error,
         "deployment": deploy.id if deploy else None,

@@ -5,49 +5,6 @@ import pytest
 
 from harness import dispatch, mail, store
 from harness.cli import main
-from harness.config import compile_config, preset_files
-
-
-@pytest.fixture
-def active(tmp_path):
-    store.initialize(tmp_path, "team")
-    spec = compile_config(preset_files("small-team"))
-    with store.connect(tmp_path, "team") as db:
-        roots = {}
-        for alias in ("engine", "review"):
-            resolved = spec["roots"][alias]
-            seat = store.reserve_launch(
-                db,
-                alias,
-                expected_epoch=0,
-                config_digest="test",
-                role_revision=resolved["role_revision"],
-                worktree=".",
-                spec=resolved,
-            )
-            children = [
-                dict(
-                    child=f"{alias}-{name}",
-                    parent=alias,
-                    slot=name,
-                    ordinal=0,
-                    **{k: slot[k] for k in ("role", "model", "effort")},
-                )
-                for name, slot in resolved["slots"].items()
-                if slot["activation"] == "startup"
-            ]
-            store.launch_attempt(db, seat)
-            store.commit_binding(
-                db,
-                seat,
-                parent=alias,
-                endpoint="fixture",
-                policy={"fixture": True},
-                children=children,
-            )
-            roots[alias] = mail.Root(seat["lineage"], seat["epoch"], alias)
-        mail.approve_roles(db, spec["routes"]["by_role"])
-        yield db, tmp_path, roots["engine"], roots["review"]
 
 
 def test_cold_boundary_no_observations_then_one_eight_item_batch(active):

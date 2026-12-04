@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from . import dispatch, store
+from . import dispatch, store, waits
 
 INLINE_LIMIT = 4096
 PAYLOAD_LIMIT = 256 * 1024
@@ -450,7 +450,7 @@ def attempt_notice(connect, root, message_id, endpoint, *, sender=None, now=None
     return result
 
 
-def boundary(db, root, active_seconds, *, observe, wait_owner=None, now=None):
+def boundary(db, root, active_seconds, *, observe, wait_owner=waits.mail_owner, now=None):
     """Process one natural work boundary. Observe reads a certified child snapshot only when due."""
     now = time.time() if now is None else now
     actor = _actor(db, root)
