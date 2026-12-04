@@ -6,7 +6,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from . import __version__, store
+from . import __version__, host, launch, store
 from .actor import ACTOR_MODE, ActorUnavailable
 from .config import compile_config, read_config
 from .discovery import DiscoveryConflict, deployment_for, discover, rebind_deployment
@@ -51,12 +51,39 @@ def parser() -> argparse.ArgumentParser:
     roles = role.add_subparsers(dest="action", required=True)
     listing = roles.add_parser("list", help="list the roles declared by this worktree")
     output_flag(listing)
+    roots = commands.add_parser("root", help="inspect team seats")
+    output_flag(roots)
+    root_list = roots.add_subparsers(dest="action", required=True).add_parser(
+        "list", help="list the configured seats"
+    )
+    output_flag(root_list)
+    start = commands.add_parser("launch", help="start a seat in this interactive terminal")
+    start.add_argument("alias")
+    start.add_argument("--dry-run", action="store_true", help="preview resolved settings and argv")
+    start.add_argument("--model")
+    start.add_argument("--effort")
+    output_flag(start)
+    status = commands.add_parser("status", help="read the local deployment and reservation state")
+    output_flag(status)
+    doctor = commands.add_parser("doctor", help="inspect local Codex capabilities")
+    doctor.add_argument(
+        "--host", action="store_true", help="inspect the local host and installed binary"
+    )
+    output_flag(doctor)
     return cli
 
 
 def dispatch(args: argparse.Namespace) -> dict:
+    if args.command == "doctor":
+        return {"host": host.host_report()}
     repo = discover(Path.cwd())
     project = repo.worktree
+    if args.command in {"status", "root"}:
+        return launch.roster(repo, recover_status=args.command == "status")
+    if args.command == "launch":
+        return launch.launch(
+            repo, args.alias, dry_run=args.dry_run, model=args.model, effort=args.effort
+        )
     if args.command == "rebind":
         deploy = rebind_deployment(
             repo, previous_common_dir=args.previous_common_dir, expected_id=args.deployment
@@ -99,6 +126,34 @@ def render(payload: dict, machine: bool) -> None:
     if "roles" in payload:
         for name, role in sorted(payload["roles"].items()):
             print(f"{name:<18} {role['kind']}", file=stream)
+    if "roots" in payload:
+        if payload.get("configuration_error"):
+            print(
+                f"Configuration requires attention: {payload['configuration_error']}", file=stream
+            )
+        for name, root in payload["roots"].items():
+            print(
+                f"{name:<12} {root['role']}  {root['phase']}  binding {root['binding']}",
+                file=stream,
+            )
+        print(f"Return: {payload['wake_mode']}   Jobs: {payload['job_mode']}", file=stream)
+    if "argv" in payload:
+        print(f"{payload['alias']} in {payload['worktree']}", file=stream)
+        spec = payload["resolved"]
+        print(
+            f"Model: {spec['model']} ({spec['provenance']['model']})   Effort: {spec['effort']} ({spec['provenance']['effort']})",
+            file=stream,
+        )
+        print(
+            f"Children: {spec['native_slot_cap']} requested   Policy: {payload['policy_source']}   Return: {payload['wake_mode']}",
+            file=stream,
+        )
+        print(f"Arguments: {json.dumps(payload['argv'])}", file=stream)
+    if "host" in payload:
+        report = payload["host"]
+        print(f"Codex: {report.get('cli_version') or 'unavailable'}", file=stream)
+        print(f"Bundled models: {len(report.get('models') or {})}", file=stream)
+        print("Runtime actors: operator-only   Return: manual   Jobs: session-local", file=stream)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -113,7 +168,7 @@ def main(argv: list[str] | None = None) -> int:
         category, data = "conflict", {"message": str(error), "files": error.files}
     except (DiscoveryConflict, store.StateConflict) as error:
         category, data = "conflict", {"message": str(error)}
-    except ActorUnavailable as error:
+    except (ActorUnavailable, launch.LaunchUnavailable) as error:
         category, data = "unavailable", {"message": str(error)}
     except (ValueError, FileNotFoundError) as error:
         category, data = "validation", {"message": str(error)}

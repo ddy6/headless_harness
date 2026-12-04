@@ -7,6 +7,7 @@ import os
 import secrets
 import sqlite3
 import stat
+import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 from uuid import uuid4
@@ -55,6 +56,11 @@ MIGRATIONS = (
     (
         "CREATE INDEX effect_owner_status ON effects(lineage,epoch,status)",
         "CREATE INDEX event_owner_order ON events(lineage,seq)",
+    ),
+    (
+        """CREATE TABLE launch_specs (
+            intent TEXT PRIMARY KEY REFERENCES launch_intents(id),
+            spec TEXT NOT NULL, cli_version TEXT)""",
     ),
 )
 
@@ -141,15 +147,30 @@ def _backup(path: Path, version: int, deployment_id: str) -> None:
     snapshot.replace(snapshot.with_suffix(".sqlite3"))
 
 
-def initialize(directory: Path, deployment_id: str) -> None:
-    """Initialize or migrate under a SQLite write reservation."""
+@contextmanager
+def ledger_lock(directory: Path, *, readonly: bool):
     private_dir(directory)
     lock = os.open(directory, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    mode = fcntl.LOCK_SH if readonly else fcntl.LOCK_EX
+    deadline = time.monotonic() + 5
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        _initialize(directory, deployment_id)
+        while True:
+            try:
+                fcntl.flock(lock, mode | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise StateConflict("The deployment ledger is busy.")
+                time.sleep(0.02)
+        yield
     finally:
         os.close(lock)
+
+
+def initialize(directory: Path, deployment_id: str) -> None:
+    """Initialize or migrate under a SQLite write reservation."""
+    with ledger_lock(directory, readonly=False):
+        _initialize(directory, deployment_id)
 
 
 def _initialize(directory: Path, deployment_id: str) -> None:
@@ -192,6 +213,10 @@ def _initialize(directory: Path, deployment_id: str) -> None:
         if db.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
             if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
                 raise StateConflict("Deployment storage must support SQLite WAL.")
+        if db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+            raise UnresolvedEffect(
+                "A live SQLite reader or writer prevented ledger reconciliation."
+            )
     if not initialized:
         temporary = directory / f".initialized-{new_id()}"
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -219,14 +244,31 @@ def check_marker(marker: Path, deployment_id: str) -> bool:
 @contextmanager
 def connect(directory: Path, deployment_id: str, *, readonly: bool = False):
     """Open an existing verified deployment. Creation and migrations are explicit."""
-    private_dir(directory)
+    with (
+        ledger_lock(directory, readonly=readonly),
+        _connection(directory, deployment_id, readonly=readonly) as db,
+    ):
+        yield db
+
+
+@contextmanager
+def _connection(directory: Path, deployment_id: str, *, readonly: bool):
     if not check_marker(directory / "initialized.json", deployment_id):
         raise StateConflict("Run harness init to complete deployment initialization.")
     path = directory.resolve() / "state.sqlite3"
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise StateConflict("Unsafe deployment database.")
-    uri = path.as_uri() + ("?mode=ro" if readonly else "?mode=rw")
+    # SQLite may create WAL and shared-memory files even on a mode=ro open. The
+    # directory lock excludes product writers while we read a clean immutable image.
+    # A crash can leave committed WAL frames. Never ignore those frames.
+    if readonly:
+        wal = path.with_name(path.name + "-wal")
+        if wal.exists() and wal.stat().st_size:
+            raise UnresolvedEffect(
+                "The ledger has a pending WAL checkpoint. Run harness init to reconcile it."
+            )
+    uri = path.as_uri() + ("?mode=ro&immutable=1" if readonly else "?mode=rw")
     with closing(sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
@@ -250,7 +292,15 @@ def _owner(db, lineage: str, epoch: int) -> None:
 
 
 def reserve_launch(
-    db, alias: str, *, expected_epoch: int, config_digest: str, role_revision: str, worktree: str
+    db,
+    alias: str,
+    *,
+    expected_epoch: int,
+    config_digest: str,
+    role_revision: str,
+    worktree: str,
+    spec: dict | None = None,
+    cli_version: str | None = None,
 ) -> dict:
     if not all(
         isinstance(value, str) and value.strip()
@@ -271,8 +321,25 @@ def reserve_launch(
             lineage = current["id"]
             _owner(db, lineage, expected_epoch)
             if expected_epoch:
-                raise StateConflict(
-                    f"Seat {alias} already has an owner. Inspect the existing reservation."
+                old = db.execute(
+                    "SELECT phase FROM launch_intents WHERE lineage=? AND epoch=?",
+                    (lineage, expected_epoch),
+                ).fetchone()
+                if old is None or old["phase"] != "failed":
+                    raise StateConflict(
+                        f"Seat {alias} already has an owner. Inspect the existing reservation."
+                    )
+                held = db.execute(
+                    "SELECT 1 FROM effects WHERE lineage=? AND epoch=? AND status='unknown' LIMIT 1",
+                    (lineage, expected_epoch),
+                ).fetchone()
+                if held:
+                    raise UnresolvedEffect(
+                        "The previous failed launch still has an unresolved effect."
+                    )
+                db.execute(
+                    "UPDATE generations SET phase='superseded' WHERE lineage=? AND epoch=?",
+                    (lineage, expected_epoch),
                 )
         epoch = expected_epoch + 1
         nonce, intent = secrets.token_urlsafe(24), new_id()
@@ -285,6 +352,10 @@ def reserve_launch(
             "INSERT INTO launch_intents VALUES(?,?,?,?, 'reserved')",
             (intent, lineage, epoch, fingerprint(nonce)),
         )
+        if spec is not None:
+            db.execute(
+                "INSERT INTO launch_specs VALUES(?,?,?)", (intent, encoded(spec), cli_version)
+            )
         event(db, "launch-reserved", lineage, epoch, {"intent": intent})
     return {"lineage": lineage, "epoch": epoch, "intent": intent, "nonce": nonce}
 
@@ -412,8 +483,30 @@ def commit_binding(
 
 def seats(db) -> list[dict]:
     rows = db.execute("""SELECT l.alias,l.id AS lineage,l.epoch,g.phase,g.native_thread,
-        g.config_digest,g.role_revision,g.worktree,i.phase AS launch_state
+        g.config_digest,g.role_revision,g.worktree,i.phase AS launch_state,s.spec,s.cli_version
         FROM lineages l JOIN generations g ON g.lineage=l.id AND g.epoch=l.epoch
         JOIN launch_intents i ON i.lineage=l.id AND i.epoch=l.epoch
+        LEFT JOIN launch_specs s ON s.intent=i.id
         WHERE l.retired=0 ORDER BY l.alias""")
-    return [dict(row) for row in rows]
+    return [{**dict(row), "spec": json.loads(row["spec"]) if row["spec"] else None} for row in rows]
+
+
+def record_exec_failure(db, reservation: dict, error: OSError) -> None:
+    """Only the caller of a failed exec can definitively record this disposition."""
+    lineage, epoch = reservation["lineage"], reservation["epoch"]
+    with transaction(db):
+        _owner(db, lineage, epoch)
+        changed = db.execute(
+            """UPDATE launch_intents SET phase='failed'
+            WHERE id=? AND lineage=? AND epoch=? AND nonce_hash=? AND phase='attempted'""",
+            (reservation["intent"], lineage, epoch, fingerprint(reservation["nonce"])),
+        ).rowcount
+        if changed != 1:
+            raise StateConflict("The failed exec does not match the outstanding launch.")
+        event(
+            db,
+            "exec-failed",
+            lineage,
+            epoch,
+            {"intent": reservation["intent"], "errno": error.errno},
+        )

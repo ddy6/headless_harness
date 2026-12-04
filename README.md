@@ -22,6 +22,20 @@ For a same-filesystem move of an unused deployment, run `harness rebind --from /
 
 Add `--json` for a schema-versioned response. Exit codes are 0 for success, 2 for validation, 3 for conflicts, 4 for an unavailable capability and 5 for an unresolved operation.
 
+## Launch a team
+
+With an installed, signed-in Codex CLI, use `harness doctor --host` to inspect the binary, bundled model catalog and supported modes. The host supplies its effective permissions, approvals and native capacity. The resolved preset gives each root its requested settings and startup roster.
+
+```sh
+harness root list
+harness launch engine --dry-run
+harness launch engine
+```
+
+In a second terminal, run `harness launch review` from the same configured worktree. To use a separate existing linked worktree for that seat, set `roots.review.worktree` in `.harness/team.toml` before launch. Relative paths start at the worktree containing that manifest. Each successful launch replaces its process with interactive Codex, so the terminal keeps its usual input, resize and Ctrl-C behavior.
+
+Run `harness status --json` in another shell to see reservations and requested startup slots. On the tested topology the operator can observe child READY directly in each terminal. Harness keeps adoption and child identity unverified in its ledger until an authenticated adapter can establish them. An occupied or interrupted launch remains inspectable. A definite failure to execute the binary can be corrected and launched again.
+
 ## Local CI
 
 The public Harness repository uses Git's SHA-256 object format. Clone the origin to inherit that format. For an independently initialized checkout intended to push here, use `git init -b main --object-format=sha256`. Run `git rev-parse --show-object-format` to inspect a checkout. GitHub documents Git 2.30+ for SHA-256 and 2.41+ for cloning an empty SHA-256 repository. [GitHub repository formats](https://docs.github.com/en/repositories/creating-and-managing-repositories/about-repositories#about-sha-256-repositories)

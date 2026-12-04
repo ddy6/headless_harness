@@ -32,11 +32,12 @@ def check_revision(root: Path, event_oid: str | None) -> None:
     print(f"Checking {object_format} commit {head}", flush=True)
 
 
-def run(*args: str | Path, cwd: Path = ROOT) -> None:
+def run(*args: str | Path, cwd: Path = ROOT, env_updates: dict[str, str] | None = None) -> None:
     print("+", *(str(arg) for arg in args), flush=True)
     env = os.environ.copy()
     env.pop("PYTHONPATH", None)
     env.pop("PYTHONHOME", None)
+    env.update(env_updates or {})
     subprocess.run(args, cwd=cwd, env=env, check=True)
 
 
@@ -81,7 +82,7 @@ def project_version(root: Path, tag: str | None) -> str | None:
     return version
 
 
-def smoke_wheel(root: Path, temp: Path, version: str) -> Path:
+def smoke_wheel(root: Path, temp: Path, version: str, *, source_epoch: str | None = None) -> Path:
     wheels = temp / "wheelhouse"
     run(
         sys.executable,
@@ -95,6 +96,7 @@ def smoke_wheel(root: Path, temp: Path, version: str) -> Path:
         wheels,
         root,
         cwd=temp,
+        env_updates={"SOURCE_DATE_EPOCH": source_epoch} if source_epoch else None,
     )
     (wheel,) = wheels.glob("*.whl")
     env = temp / "installed"
@@ -161,6 +163,18 @@ def verify_config_cli(cli: Path, temp: Path, version: str) -> None:
         raise ValueError("Installed CLI could not read back the team roles")
     if any(row["action"] != "unchanged" for row in command("init")["files"]):
         raise ValueError("Installed CLI rewrote an unchanged team")
+    roster = command("root", "list")
+    if set(roster["roots"]) != {"engine", "review"}:
+        raise ValueError("Installed root list did not show both seats")
+    info = command("doctor", "--host")["host"]
+    preview = command("launch", "engine", "--dry-run")
+    if (
+        preview["cli_available"] != info["native_launch_available"]
+        or preview["wake_mode"] != "manual"
+    ):
+        raise ValueError("Installed launch preview disagrees with the host capability report")
+    if any(row["phase"] != "unlaunched" for row in command("status")["roots"].values()):
+        raise ValueError("Launch preview created a seat reservation")
     directory = project / ".harness"
     manifest = directory / "team.toml"
     saved = manifest.read_bytes()
@@ -208,7 +222,10 @@ def main() -> None:
             archive = temp / "source.tar"
             run("git", "archive", "--format=tar", "-o", archive, "HEAD")
             run("tar", "-xf", archive, "-C", source)
-        wheel = smoke_wheel(source, temp, version)
+        epoch = subprocess.check_output(
+            ["git", "show", "-s", "--format=%ct", "HEAD"], cwd=ROOT, text=True
+        ).strip()
+        wheel = smoke_wheel(source, temp, version, source_epoch=epoch)
         if args.release_tag:
             dist = ROOT / "dist" / args.release_tag
             dist.mkdir(parents=True, exist_ok=True)
