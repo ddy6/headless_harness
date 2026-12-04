@@ -89,6 +89,7 @@ def smoke_wheel(
     *,
     source_epoch: str | None = None,
     measurements: Path | None = None,
+    qualification: Path | None = None,
 ) -> Path:
     wheels = temp / "wheelhouse"
     run(
@@ -124,7 +125,24 @@ def smoke_wheel(
     )
     run(env / "bin/harness", "--help", cwd=temp)
     if name == "headless-harness":
+        run(sys.executable, "-I", ROOT / "scripts/scan_wheel.py", wheel, "--source", root, cwd=temp)
         verify_config_cli(env / "bin/harness", temp, version)
+        if qualification:
+            with qualification.open("w", encoding="utf-8") as output:
+                subprocess.run(
+                    [
+                        python,
+                        "-I",
+                        ROOT / "scripts/qualify.py",
+                        "--python",
+                        python,
+                        "--wheel",
+                        wheel,
+                    ],
+                    cwd=temp,
+                    stdout=output,
+                    check=True,
+                )
         if measurements:
             project = temp / "timing-worktree"
             state = {"XDG_STATE_HOME": str(temp / "timing-state")}
@@ -265,12 +283,16 @@ def main() -> None:
         type=Path,
         help="record 30 cold status and preparation calls against the installed wheel",
     )
+    parser.add_argument(
+        "--qualification", type=Path, help="run the disposable pilot and write its JSON report"
+    )
     args = parser.parse_args()
-    if args.stage == "source" and (args.release_tag or args.measurements):
+    if args.stage == "source" and (args.release_tag or args.measurements or args.qualification):
         parser.error("The selected options require the wheel stage")
     check_revision(ROOT, os.environ.get("GITHUB_SHA"))
     version = project_version(ROOT, args.release_tag)
-    if args.release_tag and subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT):
+    frozen = args.release_tag or args.qualification
+    if frozen and subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT):
         raise ValueError("Build a release candidate from a clean checkout")
     if args.stage in {"source", "all"}:
         run(sys.executable, "-I", "-m", "ruff", "format", "--check", ".")
@@ -287,7 +309,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="harness-ci-") as scratch:
         temp = Path(scratch)
         source = ROOT
-        if args.release_tag:
+        if frozen:
             source = temp / "source"
             source.mkdir()
             archive = temp / "source.tar"
@@ -297,7 +319,12 @@ def main() -> None:
             ["git", "show", "-s", "--format=%ct", "HEAD"], cwd=ROOT, text=True
         ).strip()
         wheel = smoke_wheel(
-            source, temp, version, source_epoch=epoch, measurements=args.measurements
+            source,
+            temp,
+            version,
+            source_epoch=epoch,
+            measurements=args.measurements,
+            qualification=args.qualification,
         )
         if args.release_tag:
             dist = ROOT / "dist" / args.release_tag

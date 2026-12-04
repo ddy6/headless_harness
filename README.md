@@ -4,6 +4,8 @@ Harness is a Python 3.11+ CLI for configuring a small team of interactive Codex 
 
 Development began with a disposable two-terminal experiment. Two interactive roots exchanged a decision within their original active turns on the first tested host. The compatibility report records the precise fixture, supported observations and remaining gates. [Codex 0.173.0 on macOS](docs/compatibility/codex-0.173.0-macos.md)
 
+The 0.0.2 local candidate includes role reuse, ledger recovery and a disposable four-seat qualification kit. The first published prototype is v0.0.1. [Candidate operator guide](docs/operator-guide.md) · [Published prototype](https://github.com/ddy6/headless_harness/releases/tag/v0.0.1)
+
 ## Configure a worktree
 
 Install the checkout into a virtual environment with `python -m pip install .`. Run the installed command from the Git worktree you want to configure.
@@ -56,7 +58,7 @@ GitHub Actions invokes the same command on Ubuntu with Python 3.11 and macOS wit
 
 The first working prototype is **v0.0.1**. The exact wheel opened two independently observed interactive root sessions from linked worktrees on macOS. A duplicate launch returned a conflict and preserved both reservations. Binding and child READY remain unverified in the operator-only ledger. [Release wheel and checksum](https://github.com/ddy6/headless_harness/releases/tag/v0.0.1) · [Prototype verification](docs/compatibility/codex-0.173.0-macos.md#installed-v001-prototype)
 
-To prepare the wheel for the prototype gate, run the local candidate build from the clean candidate commit.
+To reproduce the prototype wheel, run this command from the clean v0.0.1 tagged checkout.
 
 ```sh
 .venv/bin/python -I scripts/ci.py --release-tag v0.0.1
