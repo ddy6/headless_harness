@@ -1,7 +1,6 @@
 import hashlib
 import json
 import os
-import subprocess
 import sys
 
 import pytest
@@ -163,17 +162,6 @@ def test_startup_argv_reveals_assignment_only_via_parent_reader(attempted, capsy
     assert "actual native task identity for one direct follow-up" in instructions
     assert "Preserve the original child reservation" in instructions
     assert ROLE_MARKER not in real_argv[-1]
-
-    # Prove the installed console entry can start without a `harness` executable on PATH.
-    interpreter, *reader_args = reviewer["parent_read_argv"]
-    help_result = subprocess.run(
-        [interpreter, "-B", *reader_args, "--help"],
-        env={**os.environ, "PATH": ""},
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert "--seat SEAT" in help_result.stdout and "--slot SLOT" in help_result.stdout
 
     assert cli.main(["launch", "engine", "--dry-run", "--json"]) == 0
     preview = capsys.readouterr().out

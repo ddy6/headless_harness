@@ -143,6 +143,14 @@ def verify_config_cli(cli: Path, temp: Path, version: str) -> None:
     installed = subprocess.check_output([cli, "--version"], cwd=project, text=True).strip()
     if installed != f"harness {version}":
         raise ValueError("Installed CLI reports a different version from the wheel")
+    help_text = subprocess.check_output(
+        [cli.with_name("python"), "-I", "-m", "harness.cli", "child", "instructions", "--help"],
+        cwd=temp,
+        env={**env, "PATH": ""},
+        text=True,
+    )
+    if "--seat SEAT" not in help_text or "--slot SLOT" not in help_text:
+        raise ValueError("The installed parent assignment reader is unavailable")
     planned = command("init", "--template", "small-team", "--dry-run")
     if (
         set(os.listdir(project)) != {".git"}
