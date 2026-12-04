@@ -1,8 +1,22 @@
 # Harness
 
-Harness is a planned Python 3.11+ CLI for running a small team of interactive Codex sessions in a trusted Git repository. Each root keeps its own terminal and native children. The design supports exchanging work between roots and carrying a durable job across a context refresh.
+Harness is a Python 3.11+ CLI for configuring a small team of interactive Codex sessions in a trusted Git worktree. The bundled `small-team` preset defines engine and review seats, their roles and child instructions.
 
 Development began with a disposable two-terminal experiment. Two interactive roots exchanged a decision within their original active turns on the first tested host. The compatibility report records the precise fixture, supported observations and remaining gates. [Codex 0.173.0 on macOS](docs/compatibility/codex-0.173.0-macos.md)
+
+## Configure a worktree
+
+Install the checkout into a virtual environment with `python -m pip install .`. Run the installed command from the Git worktree you want to configure.
+
+```sh
+harness init --template small-team --dry-run
+harness init --template small-team
+harness role list
+```
+
+The preview is read-only. An install writes the manifest to `.harness/team.toml`, instructions under `.harness/roles/`, and the managed base and role revisions to `.harness/lock.json`. A repeat install reports unchanged files. If a managed file has local edits, Harness stops before applying the update and shows changes from the recorded base to both the local and proposed files. Preserve any wanted edits before resolving the conflict.
+
+Add `--json` for a schema-versioned response. Exit codes are 0 for success, 2 for validation, 3 for conflicts, 4 for an unavailable capability and 5 for an unresolved operation.
 
 ## Local CI
 
@@ -16,7 +30,7 @@ python3.11 -I -m venv .venv
 .venv/bin/python -I scripts/ci.py
 ```
 
-Run the last command before committing and pushing each build slice. It checks Ruff formatting and lint, Git diff whitespace, local Markdown file links and the pytest suite. The tests exercise a synthetic wheel in a fresh environment. Once Harness has package metadata, CI also builds the real wheel, installs it in a second clean environment, checks dependencies and the installed version, and runs `harness --help` outside the checkout.
+Run the last command before committing and pushing each build slice. It checks Ruff formatting and lint, Git diff whitespace, local Markdown file links and the pytest suite. CI builds the wheel, installs it in a clean environment and exercises the installed command in a separate Git worktree, including preview, init, role listing and repeat init.
 
 GitHub Actions invokes the same command on Ubuntu with Python 3.11 and macOS with Python 3.12 for pull requests and pushes to `main`. A version tag runs both checks before building and retaining the candidate artifact. [Workflow](.github/workflows/ci.yml)
 

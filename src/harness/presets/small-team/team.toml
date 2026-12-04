@@ -1,0 +1,64 @@
+schema = 1
+team = "local-dev"
+
+[defaults]
+reviewer = "luna"
+wake = "single-parent"
+mail = "durable-notice"
+peer_mail_handlers = ["reviewer"]
+
+[roles.luna]
+kind = "child"
+model = "gpt-6-luna"
+effort = "medium"
+instructions = "roles/luna.md"
+duties = ["frozen-review", "wait-owner", "peer-mail"]
+
+[roles.engineer]
+kind = "root"
+model = "gpt-6.2-sol"
+effort = "xhigh"
+instructions = "roles/engineer.md"
+
+[roles.engineer.slots.specialist]
+role = "deep-review"
+activation = "demand"
+count = 1
+
+[roles.integrator]
+kind = "root"
+model = "gpt-6.2-astra"
+effort = "high"
+instructions = "roles/integrator.md"
+peer_mail_handlers = ["relay", "reviewer"]
+
+[roles.integrator.slots.relay]
+role = "communicator"
+activation = "startup"
+count = 1
+
+[roles.communicator]
+kind = "child"
+model = "gpt-6.1-terra"
+effort = "medium"
+instructions = "roles/communicator.md"
+duties = ["peer-mail"]
+
+[roles.deep-review]
+kind = "child"
+model = "gpt-6.2-astra"
+effort = "high"
+instructions = "roles/deep-review.md"
+duties = ["scoped-review"]
+
+[roots.engine]
+role = "engineer"
+worktree = "."
+
+[roots.review]
+role = "integrator"
+worktree = "."
+
+[routes.by_role]
+engineer = ["integrator"]
+integrator = ["engineer"]

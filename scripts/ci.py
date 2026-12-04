@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -113,7 +114,64 @@ def smoke_wheel(root: Path, temp: Path, version: str) -> Path:
         cwd=temp,
     )
     run(env / "bin/harness", "--help", cwd=temp)
+    if name == "headless-harness":
+        verify_config_cli(env / "bin/harness", temp, version)
     return wheel
+
+
+def verify_config_cli(cli: Path, temp: Path, version: str) -> None:
+    project = temp / "installed-worktree"
+    run("git", "init", "-q", "--object-format=sha256", project, cwd=temp)
+
+    def command(*args: str, expected: int = 0) -> dict:
+        completed = subprocess.run(
+            [cli, *args, "--json"], cwd=project, capture_output=True, text=True
+        )
+        if completed.returncode != expected:
+            raise ValueError(
+                f"Installed CLI {args} exited {completed.returncode}: {completed.stdout} {completed.stderr}"
+            )
+        result = json.loads(completed.stdout)
+        if result["schema"] != 1 or result["ok"] != (expected == 0):
+            raise ValueError(f"Installed CLI returned an invalid result for {args}")
+        return result
+
+    installed = subprocess.check_output([cli, "--version"], cwd=project, text=True).strip()
+    if installed != f"harness {version}":
+        raise ValueError("Installed CLI reports a different version from the wheel")
+    planned = command("init", "--template", "small-team", "--dry-run")
+    if set(os.listdir(project)) != {".git"}:
+        raise ValueError("Installed CLI preview wrote files")
+    applied = command("init", "--template", "small-team")
+    if planned["files"] != applied["files"] or planned["digest"] != applied["digest"]:
+        raise ValueError("Installed CLI applied a different configuration from its preview")
+    roles = command("role", "list")
+    if (
+        roles["digest"] != applied["digest"]
+        or not {"engineer", "integrator", "luna"} <= roles["roles"].keys()
+    ):
+        raise ValueError("Installed CLI could not read back the team roles")
+    if any(row["action"] != "unchanged" for row in command("init")["files"]):
+        raise ValueError("Installed CLI rewrote an unchanged team")
+    directory = project / ".harness"
+    manifest = directory / "team.toml"
+    saved = manifest.read_bytes()
+    invalid = saved.replace(
+        b"[roots.engine]\n", b'[roots.engine]\neffort = "unsupported-fixture-effort"\n'
+    )
+    if invalid == saved:
+        raise ValueError("Expected an engine seat in the installed small-team preset")
+    manifest.write_bytes(invalid)
+    command("role", "list", expected=2)
+    conflict = command("init", expected=3)
+    if manifest.read_bytes() != invalid or conflict["category"] != "conflict":
+        raise ValueError("Installed CLI failed to preserve a modified manifest")
+    manifest.write_bytes(saved)
+    (directory / "roles/luna.md").unlink()
+    command("role", "list", expected=2)
+    print(
+        "Installed preview, apply, repeat, roster, invalid settings, missing asset and conflict checks passed."
+    )
 
 
 def main() -> None:
