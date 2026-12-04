@@ -87,3 +87,17 @@ includes `pending_returns` for cycles recorded by an authenticated adapter.
 A manually assigned native WAIT can exist only in the terminal history when
 that adapter is unavailable. The two-terminal compatibility report records the
 observed outcomes and the limits of the exported evidence.
+
+## Jobs and seat history
+
+`harness jobs [seat]` shows the workload ledger. `harness job status JOB_ID` and
+`harness job result JOB_ID` show the last recorded observation. Use
+`harness lineage history SEAT` to follow assignments, park and resume receipts,
+successor epochs and retirement, including separate lineages that reused a name.
+
+A parked seat keeps its epoch. Refresh needs a pinned handoff, proof that the
+previous native writer released its children, and verified startup of the new
+writer. The successor must inspect each carried controller job. A session-local
+handle stays with its original terminal. On the tested topology, job mutation
+and writer transitions report unavailable. The deterministic tests exercise
+these transitions against injected receipts and controllers.

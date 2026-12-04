@@ -6,7 +6,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from . import __version__, host, launch, mail, store
+from . import __version__, host, jobs, launch, lifecycle, mail, store
 from .actor import ACTOR_MODE, ActorUnavailable, require_actor
 from .config import compile_config, preset_files, read_config
 from .discovery import DiscoveryConflict, deployment_for, discover, rebind_deployment
@@ -102,17 +102,81 @@ def parser() -> argparse.ArgumentParser:
                 "--disposition", choices=("handled", "declined", "held"), default="handled"
             )
         output_flag(mutation)
+    for action in ("park", "resume", "refresh", "retire"):
+        lifecycle_command = commands.add_parser(action, help=f"{action} a verified native seat")
+        lifecycle_command.add_argument("alias")
+        output_flag(lifecycle_command)
+    handoff = (
+        commands.add_parser("handoff", help="prepare a generation handoff")
+        .add_subparsers(dest="action", required=True)
+        .add_parser("prepare")
+    )
+    handoff.add_argument("--summary")
+    handoff.add_argument("--next-decision")
+    output_flag(handoff)
+    timeline = (
+        commands.add_parser("lineage", help="inspect lineage assignments and transitions")
+        .add_subparsers(dest="action", required=True)
+        .add_parser("history")
+    )
+    timeline.add_argument("alias")
+    output_flag(timeline)
+    workloads = commands.add_parser("jobs", help="inspect registered workloads")
+    workloads.add_argument("alias", nargs="?")
+    output_flag(workloads)
+    operations = commands.add_parser(
+        "job", help="inspect or operate an owned workload"
+    ).add_subparsers(dest="action", required=True)
+    for action in ("status", "result", "cancel", "start"):
+        operation = operations.add_parser(action)
+        output_flag(operation)
+        if action == "start":
+            operation.add_argument("argv", nargs=argparse.REMAINDER)
+        else:
+            operation.add_argument("job_id")
     return cli
 
 
-def dispatch(args: argparse.Namespace) -> dict:
+def dispatch(args: argparse.Namespace, *, native=None) -> dict:
     if args.command == "doctor" and not args.migrate:
         return {"host": host.host_report()}
+    transition = args.command in {"park", "resume", "refresh", "retire", "handoff"}
+    if transition and native is None:
+        raise ActorUnavailable(
+            "Native writer and child attestation is unavailable. Inspect harness status and lineage history in this deployment."
+        )
+    live_job = args.command == "job" and (args.action in {"start", "cancel"} or native is not None)
+    if live_job and native is None:
+        require_actor()
     runtime_mail = args.command == "mail" or (args.command == "inbox" and args.action != "list")
     if runtime_mail:
-        actor = require_actor()
+        actor = require_actor() if native is None else native.actor()
     repo = discover(Path.cwd())
     project = repo.worktree
+    if transition or live_job:
+        deploy = deployment_for(repo)
+        if deploy is None:
+            raise store.StateConflict("The operation requires a registered deployment.")
+
+        def connect():
+            return store.connect(deploy.directory, deploy.id)
+
+        if transition:
+            return {"result": lifecycle.apply_native(connect, repo, args, native)}
+        actor = native.actor()
+        controller = native.controller
+        if args.action == "start":
+            argv = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
+            result = jobs.start(
+                connect, actor, argv=argv, cwd=project, grant=native.grant, controller=controller
+            )
+        elif args.action == "cancel":
+            result = jobs.cancel(connect, actor, args.job_id, controller=controller)
+        elif args.action == "result":
+            result = jobs.result(connect, actor, args.job_id, controller=controller)
+        else:
+            result = jobs.status(connect, actor, args.job_id, controller=controller)
+        return {"result": result}
     if runtime_mail:
         deploy = deployment_for(repo)
         if deploy is None:
@@ -140,7 +204,7 @@ def dispatch(args: argparse.Namespace) -> dict:
                     db, actor, actor.thread, args.claim_id, disposition=args.disposition
                 )
             return {"result": result}
-    if args.command in {"doctor", "peers", "inbox"}:
+    if args.command in {"doctor", "peers", "inbox", "jobs", "job", "lineage"}:
         deploy = deployment_for(repo)
         if deploy is None:
             raise store.StateConflict("Run harness init to register this deployment.")
@@ -148,6 +212,15 @@ def dispatch(args: argparse.Namespace) -> dict:
             store.initialize(deploy.directory, deploy.id)
             return {"deployment": deploy.id, "message": "Private ledger reconciled."}
         with store.connect(deploy.directory, deploy.id, readonly=True) as db:
+            if args.command == "lineage":
+                return {"history": lifecycle.history(db, args.alias)}
+            if args.command == "jobs":
+                return {"jobs": jobs.list_jobs(db, args.alias)}
+            if args.command == "job":
+                rows = [r for r in jobs.list_jobs(db) if r["id"] == args.job_id]
+                if not rows:
+                    raise store.StateConflict("Unknown job ID in this deployment.")
+                return {"jobs": rows, "source": "recorded ledger"}
             if args.command == "peers":
                 return {"peers": mail.peers(db, args.source)}
             return {"messages": mail.inbox(db, args.alias, limit=args.limit)}
@@ -216,6 +289,12 @@ def render(payload: dict, machine: bool) -> None:
         print(f"Return: {payload['wake_mode']}   Jobs: {payload['job_mode']}", file=stream)
     if "result" in payload:
         print(json.dumps(payload["result"], sort_keys=True), file=stream)
+    for group in ("jobs", "history"):
+        if group in payload:
+            if not payload[group]:
+                print(f"No {group} records.", file=stream)
+            for row in payload[group]:
+                print(json.dumps(row, sort_keys=True), file=stream)
     for group in ("peers", "messages"):
         if group in payload:
             if not payload[group]:
@@ -268,7 +347,7 @@ def main(argv: list[str] | None = None) -> int:
         category, data = "conflict", {"message": str(error), "files": error.files}
     except (DiscoveryConflict, store.StateConflict) as error:
         category, data = "conflict", {"message": str(error)}
-    except (ActorUnavailable, launch.LaunchUnavailable) as error:
+    except (ActorUnavailable, launch.LaunchUnavailable, jobs.JobUnavailable) as error:
         category, data = "unavailable", {"message": str(error)}
     except (ValueError, FileNotFoundError) as error:
         category, data = "validation", {"message": str(error)}

@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from . import host, store, waits
+from . import host, lifecycle, store, waits
 from .actor import ACTOR_MODE
 from .config import ConfigError, compile_config, read_config
 from .discovery import Repository, deployment_for, discover
@@ -161,9 +161,16 @@ def roster(repo: Repository, *, recover_status: bool = False) -> dict:
     children = {}
     uncertain = {}
     pending_waits = []
+    transitions = []
+    settings = {}
     if deploy:
         with store.connect(deploy.directory, deploy.id, readonly=True) as db:
             pending_waits = waits.pending(db)
+            transitions = lifecycle.pending_transitions(db)
+            settings = {
+                (r["lineage"], r["epoch"]): dict(r)
+                for r in db.execute("SELECT * FROM observed_settings")
+            }
             rows = {r["alias"]: r for r in store.seats(db)}
             for child in db.execute(
                 "SELECT * FROM child_bindings ORDER BY lineage,epoch,slot,ordinal"
@@ -203,11 +210,17 @@ def roster(repo: Repository, *, recover_status: bool = False) -> dict:
             "attempted": "Inspect the original Codex terminal for startup results.",
             "failed": "The exec call failed. Correct the host problem and launch this seat again.",
         }.get(state)
+        observed = settings.get((current["lineage"], current["epoch"]), {}) if current else {}
+        if current and current["phase"] == "parked":
+            next_action = (
+                "Inspect the parked handoff and any pending successor before reconnecting."
+            )
         roots[alias] = {
             "alias": alias,
             "role": requested.get("role"),
-            "model": requested.get("model"),
-            "effort": requested.get("effort"),
+            "model": observed.get("model", requested.get("model")),
+            "effort": observed.get("effort", requested.get("effort")),
+            "settings_source": "observed" if observed else "launch-spec",
             "worktree": current["worktree"] if current else requested["worktree"],
             "role_revision": current["role_revision"]
             if current
@@ -225,6 +238,7 @@ def roster(repo: Repository, *, recover_status: bool = False) -> dict:
         }
     return {
         "pending_returns": pending_waits,
+        "pending_transitions": transitions,
         "team": compiled["team"],
         "configuration_error": config_error,
         "deployment": deploy.id if deploy else None,

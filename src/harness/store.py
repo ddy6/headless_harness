@@ -13,6 +13,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import __version__
+from .job_schema import SCHEMA as JOB_SCHEMA
+from .lifecycle_schema import SCHEMA as LIFECYCLE_SCHEMA
 from .mail_schema import SCHEMA as MAIL_SCHEMA
 from .wait_schema import SCHEMA as WAIT_SCHEMA
 
@@ -66,6 +68,7 @@ MIGRATIONS = (
     ),
     MAIL_SCHEMA,
     WAIT_SCHEMA,
+    (*JOB_SCHEMA, *LIFECYCLE_SCHEMA),
 )
 
 
@@ -384,6 +387,11 @@ def reserve_effect(db, effect_id: str, lineage: str, epoch: int, kind: str, requ
     checksum = fingerprint(encoded(request))
     with transaction(db):
         _owner(db, lineage, epoch)
+        phase = db.execute(
+            "SELECT phase FROM generations WHERE lineage=? AND epoch=?", (lineage, epoch)
+        ).fetchone()
+        if phase is None or phase["phase"] not in {"reserved", "active"}:
+            raise StateConflict("A parked or superseded generation cannot reserve a new effect.")
         old = db.execute("SELECT * FROM effects WHERE id=?", (effect_id,)).fetchone()
         if old is not None:
             if (old["lineage"], old["epoch"], old["kind"], old["request_hash"]) != (
@@ -431,66 +439,75 @@ def commit_binding(
     db, reservation: dict, *, parent: str, endpoint: str, policy: dict, children: list[dict]
 ) -> None:
     """Commit corroborated adapter receipts together. The operator CLI exposes no binding input."""
+    with transaction(db):
+        bind_in_transaction(
+            db, reservation, parent=parent, endpoint=endpoint, policy=policy, children=children
+        )
+
+
+def bind_in_transaction(db, reservation, *, parent, endpoint, policy, children):
+    """Persist verified native receipts within the caller's activation transaction."""
     lineage, epoch = reservation["lineage"], reservation["epoch"]
     if not parent or not endpoint or not policy:
         raise ValueError(
             "Native binding requires the verified parent, endpoint and effective policy."
         )
-    with transaction(db):
-        _owner(db, lineage, epoch)
-        if db.execute("SELECT 1 FROM child_bindings WHERE child=?", (parent,)).fetchone():
-            raise StateConflict("This native identity is already bound as a child.")
-        changed = db.execute(
-            """UPDATE launch_intents SET phase='adopted'
-            WHERE id=? AND lineage=? AND epoch=? AND nonce_hash=? AND phase='attempted'""",
-            (reservation["intent"], lineage, epoch, fingerprint(reservation["nonce"])),
-        ).rowcount
-        if changed != 1:
-            raise StateConflict("No matching attempted launch to adopt.")
-        try:
+    if not db.in_transaction:
+        raise StateConflict("Native binding requires a transaction.")
+    _owner(db, lineage, epoch)
+    if db.execute("SELECT 1 FROM child_bindings WHERE child=?", (parent,)).fetchone():
+        raise StateConflict("This native identity is already bound as a child.")
+    changed = db.execute(
+        """UPDATE launch_intents SET phase='adopted'
+        WHERE id=? AND lineage=? AND epoch=? AND nonce_hash=? AND phase='attempted'""",
+        (reservation["intent"], lineage, epoch, fingerprint(reservation["nonce"])),
+    ).rowcount
+    if changed != 1:
+        raise StateConflict("No matching attempted launch to adopt.")
+    try:
+        db.execute(
+            "UPDATE generations SET phase='active',native_thread=?,endpoint=?,policy=? WHERE lineage=? AND epoch=?",
+            (parent, endpoint, encoded(policy), lineage, epoch),
+        )
+        for child in children:
+            if not all(
+                isinstance(child.get(key), str) and child[key].strip()
+                for key in ("parent", "child", "role", "slot", "model", "effort")
+            ):
+                raise StateConflict("The native child receipt is incomplete.")
+            if type(child.get("ordinal")) is not int or child["ordinal"] < 0:
+                raise StateConflict("The native child receipt has an invalid slot index.")
+            if child["parent"] != parent or child["child"] == parent:
+                raise StateConflict("Child receipt belongs to a different native parent.")
+            if db.execute(
+                "SELECT 1 FROM generations WHERE native_thread=?", (child["child"],)
+            ).fetchone():
+                raise StateConflict("A native parent identity cannot also occupy a child slot.")
             db.execute(
-                "UPDATE generations SET phase='active',native_thread=?,endpoint=?,policy=? WHERE lineage=? AND epoch=?",
-                (parent, endpoint, encoded(policy), lineage, epoch),
+                "INSERT INTO child_bindings VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    child["child"],
+                    parent,
+                    lineage,
+                    epoch,
+                    child["slot"],
+                    child["ordinal"],
+                    child["role"],
+                    child["model"],
+                    child["effort"],
+                ),
             )
-            for child in children:
-                if not all(
-                    isinstance(child.get(key), str) and child[key].strip()
-                    for key in ("parent", "child", "role", "slot", "model", "effort")
-                ):
-                    raise StateConflict("The native child receipt is incomplete.")
-                if type(child.get("ordinal")) is not int or child["ordinal"] < 0:
-                    raise StateConflict("The native child receipt has an invalid slot index.")
-                if child["parent"] != parent or child["child"] == parent:
-                    raise StateConflict("Child receipt belongs to a different native parent.")
-                if db.execute(
-                    "SELECT 1 FROM generations WHERE native_thread=?", (child["child"],)
-                ).fetchone():
-                    raise StateConflict("A native parent identity cannot also occupy a child slot.")
-                db.execute(
-                    "INSERT INTO child_bindings VALUES(?,?,?,?,?,?,?,?,?)",
-                    (
-                        child["child"],
-                        parent,
-                        lineage,
-                        epoch,
-                        child["slot"],
-                        child["ordinal"],
-                        child["role"],
-                        child["model"],
-                        child["effort"],
-                    ),
-                )
-                duties = child.get("duties", [])
-                if not isinstance(duties, list) or not all(
-                    isinstance(d, str) and 0 < len(d) <= 128 for d in duties
-                ):
-                    raise StateConflict("Invalid effective child duty receipt.")
-                db.executemany(
-                    "INSERT INTO child_duties VALUES(?,?)", [(child["child"], d) for d in duties]
-                )
-        except sqlite3.IntegrityError as error:
-            raise StateConflict("Native identities or slot reservations conflict.") from error
-        event(db, "binding-committed", lineage, epoch, {"children": len(children)})
+            duties = child.get("duties", [])
+            if not isinstance(duties, list) or not all(
+                isinstance(d, str) and 0 < len(d) <= 128 for d in duties
+            ):
+                raise StateConflict("Invalid effective child duty receipt.")
+            db.executemany(
+                "INSERT INTO child_duties VALUES(?,?)", [(child["child"], d) for d in duties]
+            )
+    except sqlite3.IntegrityError as error:
+        raise StateConflict("Native identities or slot reservations conflict.") from error
+    event(db, "binding-committed", lineage, epoch, {"children": len(children)})
 
 
 def seats(db) -> list[dict]:

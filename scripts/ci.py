@@ -167,6 +167,11 @@ def verify_config_cli(cli: Path, temp: Path, version: str) -> None:
         raise ValueError("A new deployment has unexpected peer or mail records")
     command("inbox", "claim", "fixture", expected=4)
     command("mail", "send", "--to", "review", "--kind", "review", "--file", "absent", expected=4)
+    if command("jobs")["jobs"] or command("lineage", "history", "engine")["history"]:
+        raise ValueError("Unexpected workload or history before launch")
+    command("job", "status", "unknown", expected=3)
+    command("job", "cancel", "unknown", expected=4)
+    command("refresh", "engine", expected=4)
     roster = command("root", "list")
     if set(roster["roots"]) != {"engine", "review"}:
         raise ValueError("Installed root list did not show both seats")
