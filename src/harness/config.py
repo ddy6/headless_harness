@@ -432,3 +432,19 @@ def compile_config(files: Mapping[str, str], *, overrides=None, catalog=None) ->
         "routes": _routes(manifest, roles),
     }
     return {**compiled, "digest": _fingerprint(compiled)}
+
+
+def compile_portable(files):
+    """Resolve editing defaults offline, consulting the installed catalog for additional choices."""
+    try:
+        return compile_config(files), None
+    except ConfigError as error:
+        if " is absent in " not in str(error) and " is not supported for model " not in str(error):
+            raise
+        from . import host
+
+        report = host.host_report()
+        if not report.get("models"):
+            raise
+        catalog = {"source": "codex-bundled", "models": report["models"]}
+        return compile_config(files, catalog=catalog), catalog

@@ -16,6 +16,8 @@ from . import __version__
 from .job_schema import SCHEMA as JOB_SCHEMA
 from .lifecycle_schema import SCHEMA as LIFECYCLE_SCHEMA
 from .mail_schema import SCHEMA as MAIL_SCHEMA
+from .slot_schema import RECEIPTS as SLOT_RECEIPTS
+from .slot_schema import SCHEMA as SLOT_SCHEMA
 from .wait_schema import SCHEMA as WAIT_SCHEMA
 
 
@@ -69,6 +71,8 @@ MIGRATIONS = (
     MAIL_SCHEMA,
     WAIT_SCHEMA,
     (*JOB_SCHEMA, *LIFECYCLE_SCHEMA),
+    SLOT_SCHEMA,
+    SLOT_RECEIPTS,
 )
 
 
@@ -455,7 +459,10 @@ def bind_in_transaction(db, reservation, *, parent, endpoint, policy, children):
     if not db.in_transaction:
         raise StateConflict("Native binding requires a transaction.")
     _owner(db, lineage, epoch)
-    if db.execute("SELECT 1 FROM child_bindings WHERE child=?", (parent,)).fetchone():
+    if db.execute(
+        "SELECT 1 FROM child_bindings WHERE child=? UNION ALL SELECT 1 FROM child_slots WHERE child=?",
+        (parent, parent),
+    ).fetchone():
         raise StateConflict("This native identity is already bound as a child.")
     changed = db.execute(
         """UPDATE launch_intents SET phase='adopted'
@@ -480,7 +487,8 @@ def bind_in_transaction(db, reservation, *, parent, endpoint, policy, children):
             if child["parent"] != parent or child["child"] == parent:
                 raise StateConflict("Child receipt belongs to a different native parent.")
             if db.execute(
-                "SELECT 1 FROM generations WHERE native_thread=?", (child["child"],)
+                "SELECT 1 FROM generations WHERE native_thread=? UNION ALL SELECT 1 FROM child_slots WHERE child=?",
+                (child["child"], child["child"]),
             ).fetchone():
                 raise StateConflict("A native parent identity cannot also occupy a child slot.")
             db.execute(

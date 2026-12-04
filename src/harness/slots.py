@@ -1,0 +1,183 @@
+"""One native child reservation per declared slot ordinal and parent generation."""
+
+import json
+
+from . import store
+
+
+def _spec(db, root):
+    row = db.execute(
+        """SELECT s.spec FROM generations g JOIN lineages l ON l.id=g.lineage AND l.epoch=g.epoch
+      JOIN launch_intents i ON i.lineage=g.lineage AND i.epoch=g.epoch JOIN launch_specs s ON s.intent=i.id
+      WHERE l.retired=0 AND g.phase='active' AND l.id=? AND g.epoch=? AND g.native_thread=?""",
+        (root.lineage, root.epoch, root.thread),
+    ).fetchone()
+    if not row:
+        raise store.StateConflict("Child capacity belongs to the current verified parent.")
+    return json.loads(row["spec"])
+
+
+def request(db, root, name):
+    with store.transaction(db):
+        spec = _spec(db, root)
+        slot = spec["slots"].get(name)
+        if not slot or slot["activation"] != "demand":
+            raise store.StateConflict("Choose a declared demand slot on the current parent.")
+        occupied = {
+            row[0]
+            for row in db.execute(
+                "SELECT ordinal FROM child_slots WHERE lineage=? AND epoch=? AND slot=? AND state!='closed'",
+                (root.lineage, root.epoch, name),
+            )
+        }
+        occupied.update(
+            row[0]
+            for row in db.execute(
+                "SELECT ordinal FROM child_bindings WHERE lineage=? AND epoch=? AND slot=?",
+                (root.lineage, root.epoch, name),
+            )
+        )
+        ordinal = next((i for i in range(slot["count"]) if i not in occupied), None)
+        if ordinal is None:
+            raise store.StateConflict("All capacity in this slot is occupied or unresolved.")
+        intent = store.new_id()
+        db.execute(
+            "INSERT INTO child_slots VALUES(?,?,?,?,?,?,'spawn-unknown',NULL,NULL)",
+            (intent, root.lineage, root.epoch, root.thread, name, ordinal),
+        )
+        store.event(
+            db,
+            "child-requested",
+            root.lineage,
+            root.epoch,
+            {"intent": intent, "slot": name, "ordinal": ordinal},
+        )
+        return {
+            "intent": intent,
+            "parent": root.thread,
+            "slot": name,
+            "ordinal": ordinal,
+            **{k: slot[k] for k in ("role", "role_revision", "model", "effort")},
+        }
+
+
+def _reservation(db, root, intent):
+    spec = _spec(db, root)
+    row = db.execute(
+        "SELECT * FROM child_slots WHERE id=? AND lineage=? AND epoch=? AND parent=?",
+        (intent, root.lineage, root.epoch, root.thread),
+    ).fetchone()
+    if not row:
+        raise store.StateConflict("A slot receipt needs the original parent and reservation.")
+    return row, spec["slots"][row["slot"]]
+
+
+def adopt(db, root, intent, child, *, receipt):
+    with store.transaction(db):
+        row, slot = _reservation(db, root, intent)
+        if (
+            row["state"] != "spawn-unknown"
+            or not receipt
+            or not child.get("child")
+            or child["child"] == root.thread
+            or (
+                child.get("parent"),
+                child.get("slot"),
+                child.get("ordinal"),
+                child.get("role"),
+                child.get("role_revision"),
+                child.get("model"),
+                child.get("effort"),
+            )
+            != (
+                root.thread,
+                row["slot"],
+                row["ordinal"],
+                slot["role"],
+                slot["role_revision"],
+                slot["model"],
+                slot["effort"],
+            )
+        ):
+            raise store.StateConflict(
+                "Child READY must match the reserved slot, parent and effective settings."
+            )
+        if (
+            db.execute(
+                "SELECT 1 FROM generations WHERE native_thread=?", (child["child"],)
+            ).fetchone()
+            or db.execute("SELECT 1 FROM child_slots WHERE child=?", (child["child"],)).fetchone()
+        ):
+            raise store.StateConflict("The native identity has already been assigned.")
+        _receipt(db, intent, "ready", receipt)
+        db.execute(
+            "INSERT INTO child_bindings VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                child["child"],
+                root.thread,
+                root.lineage,
+                root.epoch,
+                row["slot"],
+                row["ordinal"],
+                slot["role"],
+                slot["model"],
+                slot["effort"],
+            ),
+        )
+        db.executemany(
+            "INSERT INTO child_duties VALUES(?,?)",
+            [(child["child"], d) for d in child.get("duties", [])],
+        )
+        db.execute(
+            "UPDATE child_slots SET state='ready',child=?,receipt=? WHERE id=?",
+            (child["child"], receipt, intent),
+        )
+        store.event(
+            db, "child-ready", root.lineage, root.epoch, {"intent": intent, "child": child["child"]}
+        )
+
+
+def close(db, root, intent, *, child, receipt, verified_absent):
+    with store.transaction(db):
+        row, _ = _reservation(db, root, intent)
+        if (
+            row["state"] == "closed"
+            or verified_absent is not True
+            or not receipt
+            or row["child"] != child
+        ):
+            raise store.UnresolvedEffect(
+                "Native closure or absence needs verification for the named reservation."
+            )
+        _receipt(db, intent, "closed", receipt)
+        if child:
+            held = db.execute(
+                "SELECT 1 FROM claims WHERE owner=? AND acked IS NULL LIMIT 1", (child,)
+            ).fetchone()
+            wake = db.execute(
+                "SELECT 1 FROM waits WHERE phase!='closed' AND (owner=? OR transfer_target=?) LIMIT 1",
+                (child, child),
+            ).fetchone()
+            if held or wake:
+                raise store.UnresolvedEffect(
+                    "Resolve this child's WAIT and claim ownership before closure."
+                )
+            db.execute("DELETE FROM child_duties WHERE child=?", (child,))
+            db.execute("DELETE FROM child_bindings WHERE child=?", (child,))
+        db.execute("UPDATE child_slots SET state='closed',receipt=? WHERE id=?", (receipt, intent))
+        store.event(
+            db,
+            "child-closed",
+            root.lineage,
+            root.epoch,
+            {"intent": intent, "child": child, "receipt": receipt},
+        )
+
+
+def _receipt(db, intent, step, receipt):
+    if not isinstance(receipt, str) or not 0 < len(receipt) <= 256:
+        raise ValueError("A native slot receipt needs a bounded ID.")
+    if not db.execute(
+        "INSERT INTO slot_receipts VALUES(?,?,?) ON CONFLICT DO NOTHING", (receipt, intent, step)
+    ).rowcount:
+        raise store.StateConflict("The native child receipt was already consumed.")

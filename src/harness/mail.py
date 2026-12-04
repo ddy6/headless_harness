@@ -537,3 +537,37 @@ def reserve_claim_effect(db, root, owner, token, effect_id, kind, request):
             db, "claim-effect-reserved", root.lineage, root.epoch, {"claim": token, "id": effect_id}
         )
         return True
+
+
+def grant_lineages(db, source_alias, target_alias, *, allowed):
+    with store.transaction(db):
+        source = _lookup(db, source_alias, alias=True, parked=True)
+        target = _lookup(db, target_alias, alias=True, parked=True)
+        if source["id"] == target["id"]:
+            raise ValueError("A peer route needs two distinct lineages.")
+        key = (source["id"], target["id"])
+        if allowed:
+            db.execute("INSERT INTO mail_routes VALUES('lineage',?,?) ON CONFLICT DO NOTHING", key)
+        else:
+            db.execute(
+                "DELETE FROM mail_routes WHERE scope='lineage' AND source=? AND target=?", key
+            )
+            if not _allowed(db, source, target):
+                db.execute(
+                    "UPDATE messages SET status='held' WHERE sender=? AND recipient=? AND status IN ('pending','claimed')",
+                    key,
+                )
+        effective = _allowed(db, source, target)
+        store.event(
+            db,
+            "lineage-route",
+            source["id"],
+            source["epoch"],
+            {"target": target["id"], "allowed": allowed, "effective": effective},
+        )
+        return {
+            "source": source["id"],
+            "target": target["id"],
+            "named_grant": allowed,
+            "effective": effective,
+        }

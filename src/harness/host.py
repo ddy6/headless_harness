@@ -6,6 +6,7 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -171,6 +172,20 @@ def _startup_packet(spec: Mapping, role_paths: Mapping, alias: str) -> dict:
                     "model": _token(slot.get("model"), "child model"),
                     "effort": _token(slot.get("effort"), "child effort"),
                     "instruction_path": instructions,
+                    "instruction_sha256": spec.get("instruction_digests", {}).get(child_role),
+                    "parent_read_argv": [
+                        sys.executable,
+                        "-I",
+                        "-m",
+                        "harness.cli",
+                        "child",
+                        "instructions",
+                        "--seat",
+                        alias,
+                        "--slot",
+                        name,
+                        "--json",
+                    ],
                 }
             )
     if planned > cap:
@@ -188,7 +203,7 @@ _STARTUP = """Harness operator startup for this interactive terminal.
 
 Follow the inherited permissions and approval policy. The packet and its profile labels are advisory. The planned child capacity is a roster value. Codex controls the effective limit. Read the pinned root role instructions as context for later operator work. This startup assignment authorizes only the listed startup slots.
 
-For each listed startup slot, use direct native child spawn with clean context (fork_turns none), the exact requested model and reasoning effort, and the slot count. Use the default native agent type where the tool requires a type. Give the child only the role assignment, its own pinned instruction path, and a request to report READY to its parent and end its turn. Use actual native results and report missing or unverified identity, model and effort accurately. If the tool, required clean context, exact settings or instruction access is unavailable, report the limitation and stop startup.
+For each listed startup slot, use direct native child spawn with clean context (fork_turns none), the exact requested model and reasoning effort, and the slot count. Use the default native agent type where the tool requires a type. Before spawning, read the slot's pinned instructions in this parent terminal using parent_read_argv or the recorded snapshot. Compare the instruction bytes to instruction_sha256 when present. Include the full verified instruction text verbatim in the direct native assignment, with its role and a request to report READY and end the turn. A clean child can read this assignment without filesystem access. If an existing child reported a missing file, use its actual native task identity for one direct follow-up carrying the same verified text. Preserve the original child reservation. Use actual native results and report missing or unverified identity, model and effort accurately. If the tool, required clean context, exact settings or instruction access is unavailable, report the limitation and stop startup.
 
 Leave demand slots unused. Keep work within this terminal and its new children. Automatic wake, dispatch and background jobs are outside this startup assignment. After reporting READY or the actual limitation, end this turn and leave the terminal open for the operator.
 

@@ -184,6 +184,9 @@ def verify_config_cli(cli: Path, temp: Path, version: str) -> None:
         raise ValueError("Installed launch preview disagrees with the host capability report")
     if any(row["phase"] != "unlaunched" for row in command("status")["roots"].values()):
         raise ValueError("Launch preview created a seat reservation")
+    command("role", "create", "fixture-analyst", "--from", "engineer", "--dry-run")
+    if "fixture-analyst" in command("role", "list")["roles"]:
+        raise ValueError("Operator preview changed the portable roles")
     directory = project / ".harness"
     manifest = directory / "team.toml"
     saved = manifest.read_bytes()

@@ -9,7 +9,7 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
-from .config import compile_config, preset_files
+from .config import compile_config, compile_portable, preset_files
 
 LOCK = "lock.json"
 
@@ -68,7 +68,10 @@ def read_lock(directory: Path) -> dict:
                 or digest(record["text"]) != record["sha256"]
             ):
                 raise ValueError
-        recorded = compile_config({name: record["text"] for name, record in lock["files"].items()})
+        recorded = compile_config(
+            {name: record["text"] for name, record in lock["files"].items()},
+            catalog=lock.get("catalog"),
+        )
         if (
             recorded["digest"] != lock["config_digest"]
             or recorded["role_revisions"] != lock["role_revisions"]
@@ -159,15 +162,10 @@ def replace_file(path: Path, contents: str) -> None:
         tmp_path.unlink(missing_ok=True)
 
 
-def install(project: Path, template: str, *, dry_run: bool = False) -> dict:
-    directory = project / ".harness"
-    desired = preset_files(template)
-    resolved = compile_config(desired)
-    for name in desired:
-        if name == LOCK:
-            raise ValueError("A preset cannot supply its own install lock.")
-        managed_path(directory, name)
-    new_lock = {
+def make_lock(template, desired):
+    resolved, catalog = compile_portable(desired)
+    return {
+        **({"catalog": catalog} if catalog else {}),
         "schema": 1,
         "template": template,
         "config_digest": resolved["digest"],
@@ -177,25 +175,52 @@ def install(project: Path, template: str, *, dry_run: bool = False) -> dict:
             for name, value in sorted(desired.items())
         },
     }
-    lock_text = json.dumps(new_lock, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
 
-    def plan() -> dict:
-        files = plan_files(directory, desired, lock_text, read_lock(directory))
-        if any(row["action"] == "conflict" for row in files):
+
+def install(project: Path, template: str, *, dry_run: bool = False, files=None) -> dict:
+    directory = project / ".harness"
+    incoming = preset_files(template) if files is None else files
+
+    def plan():
+        current = read_lock(directory)
+        customized = current.get("customized") is True and current["template"] == template
+        desired = {k: v["text"] for k, v in current["files"].items()} if customized else incoming
+        for name in desired:
+            if name in {LOCK, ".pending-edit.json"}:
+                raise ValueError("A preset cannot supply internal state files.")
+            managed_path(directory, name)
+        lock = current if customized else make_lock(template, desired)
+        lock_text = json.dumps(lock, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
+        changes = plan_files(directory, desired, lock_text, current)
+        if any(row["action"] == "conflict" for row in changes):
             raise InstallConflict(
-                "Managed files differ from the recorded base. Review the changes.", files
+                "Managed files differ from the recorded base. Review the changes.", changes
             )
-        return {
-            "template": template,
-            "dry_run": dry_run,
-            "digest": resolved["digest"],
-            "files": files,
-        }
+        return (
+            {
+                "template": template,
+                "dry_run": dry_run,
+                "digest": lock["config_digest"],
+                "files": changes,
+                "approved_routes": compile_config(desired, catalog=lock.get("catalog"))["routes"][
+                    "by_role"
+                ],
+            },
+            desired,
+            lock_text,
+        )
 
     if dry_run:
-        return plan()
+        if managed_path(directory, ".pending-edit.json").exists():
+            raise InstallConflict("Complete the recorded configuration edit with harness init.")
+        return plan()[0]
+    # Resolve unknown templates before creating a worktree directory.
+    compile_portable(incoming)
     with locked_directory(directory):
-        result = plan()
+        from .edits import recover
+
+        recover(directory)
+        result, desired, lock_text = plan()
         for row in result["files"]:
             name = row["path"]
             if row["action"] == "unchanged":

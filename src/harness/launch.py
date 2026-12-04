@@ -1,12 +1,13 @@
 """Resolve a seat and hand its original terminal to the installed Codex executable."""
 
+import hashlib
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from . import host, lifecycle, store, waits
 from .actor import ACTOR_MODE
-from .config import ConfigError, compile_config, read_config
+from .config import ConfigError, compile_config, compile_portable, read_config
 from .discovery import Repository, deployment_for, discover
 
 
@@ -82,6 +83,13 @@ def launch(
         role: directory / "role-snapshots" / resolved["role_revisions"][role] / f"{role}.md"
         for role in sorted(names)
     }
+    spec = {
+        **spec,
+        "instruction_digests": {
+            name: store.fingerprint(files[resolved["roles"][name]["instructions"]])
+            for name in names
+        },
+    }
     argv = host.launch_argv(report.get("cli_path") or "/codex", path, spec, role_paths, alias=alias)
     existing = None
     if deployment:
@@ -151,7 +159,7 @@ def roster(repo: Repository, *, recover_status: bool = False) -> dict:
     deploy = deployment_for(repo)
     config_error = None
     try:
-        compiled = compile_config(read_config(repo.worktree / ".harness"))
+        compiled = compile_portable(read_config(repo.worktree / ".harness"))[0]
     except ConfigError as error:
         if not recover_status or deploy is None:
             raise
@@ -246,4 +254,60 @@ def roster(repo: Repository, *, recover_status: bool = False) -> dict:
         "wake_mode": "manual",
         "job_mode": "session-local",
         "roots": roots,
+    }
+
+
+def child_instructions(repo, alias, slot_name):
+    """Read only a configured slot's immutable launch-time assignment for its parent."""
+    deploy = deployment_for(repo)
+    if not deploy:
+        raise store.StateConflict(
+            "Register and launch this seat before requesting its pinned assignment."
+        )
+    with store.connect(deploy.directory, deploy.id, readonly=True) as db:
+        seat = next((r for r in store.seats(db) if r["alias"] == alias), None)
+    if not seat or not seat["spec"] or seat["phase"] not in {"active", "reserved"}:
+        raise store.StateConflict("The seat needs a current launch specification.")
+    spec = seat["spec"]
+    slot = spec["slots"].get(slot_name)
+    if not slot:
+        raise ValueError("Unknown child slot in this launch.")
+    role, revision = slot["role"], slot["role_revision"]
+    assets = deploy.directory / "role-snapshots"
+    store.private_dir(assets)
+    folder = assets / revision
+    if (
+        folder.parent != assets
+        or len(revision) != 64
+        or any(ch not in "0123456789abcdef" for ch in revision)
+    ):
+        raise store.StateConflict("Invalid pinned role revision.")
+    store.private_dir(folder)
+    path = folder / f"{role}.md"
+    if path.parent != folder or path.is_symlink() or not path.is_file():
+        raise store.StateConflict("The pinned instruction snapshot requires reconciliation.")
+    raw = path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    expected = spec.get("instruction_digests", {}).get(role)
+    if expected is None:
+        # Earlier launch records retain the role revision. Corroborate the bytes against
+        # the matching portable role before supplying them as an existing child's assignment.
+        files = read_config(repo.worktree / ".harness")
+        compiled = compile_portable(files)[0]
+        if compiled["role_revisions"].get(role) != revision:
+            raise store.StateConflict(
+                "Restore the original portable role revision to verify this legacy snapshot."
+            )
+        expected = store.fingerprint(files[compiled["roles"][role]["instructions"]])
+    if digest != expected:
+        raise store.StateConflict("The instruction snapshot differs from its launch-time pin.")
+    return {
+        "seat": alias,
+        "slot": slot_name,
+        "role": role,
+        "role_revision": revision,
+        "sha256": digest,
+        "instructions": raw.decode("utf-8"),
+        "model": slot["model"],
+        "effort": slot["effort"],
     }

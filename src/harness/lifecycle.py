@@ -117,6 +117,11 @@ def park(db, root, *, summary, next_decision, grants, bounds, proof):
         inventory = _inventory(db, root)
         if inventory["waits"]:
             raise store.UnresolvedEffect("Inspect the parent-pinned WAIT before parking.")
+        if db.execute(
+            "SELECT 1 FROM child_slots WHERE lineage=? AND epoch=? AND state='spawn-unknown'",
+            (root.lineage, root.epoch),
+        ).fetchone():
+            raise store.UnresolvedEffect("Reconcile reserved native child spawns before parking.")
         jobs.check_park(db, root.lineage, root.epoch)
         handoff = store.new_id()
         db.execute(

@@ -101,3 +101,40 @@ writer. The successor must inspect each carried controller job. A session-local
 handle stays with its original terminal. On the tested topology, job mutation
 and writer transitions report unavailable. The deterministic tests exercise
 these transitions against injected receipts and controllers.
+
+## Editing and reusing a team
+
+To create a role and use it in another repository, run these commands in the
+source worktree.
+
+```sh
+harness role create analyst --from engineer
+harness role set analyst --model gpt-6.2-sol --effort high
+harness role save analyst --as analysis-lead
+harness template save research-pair
+```
+
+In the destination repository, initialize the saved team, preview the pinned
+role import, then apply it and add a seat.
+
+```sh
+harness init --template research-pair@1
+harness role import analysis-lead@1
+harness role import analysis-lead@1 --apply
+harness root add models --role analysis-lead
+harness launch models --dry-run
+```
+
+Saved templates bind each seat to the destination worktree by default. Select
+another existing worktree with `harness root set models --worktree ../linked`.
+Use `--dry-run` on edit commands to inspect the file diff and affected future
+launches. Review instruction prose for private material before saving a bundle.
+
+At child startup the parent reads the pinned slot assignment and sends its full
+text directly to the clean child. From the registered worktree,
+`harness child instructions --seat models --slot reviewer --json` prints the
+verified instruction digest and text. If an already-spawned child reports a
+missing file, its parent can send that text in one follow-up to the same native
+task. Native READY, the requested settings and independently verified settings
+are distinct observations. The v0.0.1 launcher supplied the private snapshot
+path to the child. The parent-side handoff is available on the development branch.

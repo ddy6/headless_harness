@@ -6,11 +6,11 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from . import __version__, host, jobs, launch, lifecycle, mail, store
+from . import __version__, config_cli, host, jobs, launch, library, lifecycle, mail, store
 from .actor import ACTOR_MODE, ActorUnavailable, require_actor
-from .config import compile_config, preset_files, read_config
+from .config import compile_portable, read_config
 from .discovery import DiscoveryConflict, deployment_for, discover, rebind_deployment
-from .install import InstallConflict, install
+from .install import InstallConflict, install, read_lock
 
 EXIT = {"ok": 0, "validation": 2, "conflict": 3, "unavailable": 4, "unresolved": 5}
 
@@ -37,7 +37,7 @@ def parser() -> argparse.ArgumentParser:
     output_flag(cli)
     commands = cli.add_subparsers(dest="command", required=True)
     init = commands.add_parser("init", help="preview or install portable team configuration")
-    init.add_argument("--template", default="small-team", help="bundled team template")
+    init.add_argument("--template", help="bundled or saved team template")
     init.add_argument(
         "--dry-run", action="store_true", help="show planned changes without writing files"
     )
@@ -53,9 +53,8 @@ def parser() -> argparse.ArgumentParser:
     output_flag(listing)
     roots = commands.add_parser("root", help="inspect team seats")
     output_flag(roots)
-    root_list = roots.add_subparsers(dest="action", required=True).add_parser(
-        "list", help="list the configured seats"
-    )
+    root_commands = roots.add_subparsers(dest="action", required=True)
+    root_list = root_commands.add_parser("list", help="list the configured seats")
     output_flag(root_list)
     start = commands.add_parser("launch", help="start a seat in this interactive terminal")
     start.add_argument("alias")
@@ -134,6 +133,7 @@ def parser() -> argparse.ArgumentParser:
             operation.add_argument("argv", nargs=argparse.REMAINDER)
         else:
             operation.add_argument("job_id")
+    config_cli.register(commands, roles, root_commands, output_flag)
     return cli
 
 
@@ -224,6 +224,10 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
             if args.command == "peers":
                 return {"peers": mail.peers(db, args.source)}
             return {"messages": mail.inbox(db, args.alias, limit=args.limit)}
+    if args.command in {"child", "template", "route"} or (
+        args.command in {"root", "role"} and args.action != "list"
+    ):
+        return config_cli.run(repo, args, native=native)
     if args.command in {"status", "root"}:
         return launch.roster(repo, recover_status=args.command == "status")
     if args.command == "launch":
@@ -237,21 +241,29 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
         return {"deployment": deploy.id, "message": "Verified the moved Git common directory."}
     if args.command == "init":
         deploy = deployment_for(repo)
-        result = install(project, args.template, dry_run=args.dry_run)
+        lock = read_lock(project / ".harness")
+        template = args.template or lock.get("template", "small-team")
+        files = None
+        if "@" in template:
+            files = (
+                {k: v["text"] for k, v in lock["files"].items()}
+                if lock.get("template") == template
+                else library.template_files(repo, template)
+            )
+        result = install(project, template, dry_run=args.dry_run, files=files)
+        routes = result.pop("approved_routes")
         if not args.dry_run:
             deploy = deployment_for(repo, create=True)
             store.initialize(deploy.directory, deploy.id)
             with store.connect(deploy.directory, deploy.id) as db:
-                mail.approve_roles(
-                    db, compile_config(preset_files(args.template))["routes"]["by_role"]
-                )
+                mail.approve_roles(db, routes)
         return {
             **result,
             "deployment": deploy.id if deploy else None,
             "revision": {"algorithm": repo.object_format, "commit": repo.commit},
             "actor_mode": ACTOR_MODE,
         }
-    compiled = compile_config(read_config(project / ".harness"))
+    compiled = compile_portable(read_config(project / ".harness"))[0]
     return {
         "team": compiled["team"],
         "digest": compiled["digest"],
@@ -273,6 +285,11 @@ def render(payload: dict, machine: bool) -> None:
             for key in ("local_diff", "incoming_diff"):
                 if row.get(key):
                     print(row[key], file=stream)
+    if "affected_seats" in payload:
+        affected = ", ".join(payload["affected_seats"]) or "none"
+        print(f"Applies on the next launch. Affected seats: {affected}", file=stream)
+    if "instructions" in payload:
+        print(payload["instructions"], end="", file=stream)
     if "roles" in payload:
         for name, role in sorted(payload["roles"].items()):
             print(f"{name:<18} {role['kind']}", file=stream)
@@ -345,7 +362,7 @@ def main(argv: list[str] | None = None) -> int:
         category = "ok"
     except InstallConflict as error:
         category, data = "conflict", {"message": str(error), "files": error.files}
-    except (DiscoveryConflict, store.StateConflict) as error:
+    except (DiscoveryConflict, store.StateConflict, library.LibraryConflict) as error:
         category, data = "conflict", {"message": str(error)}
     except (ActorUnavailable, launch.LaunchUnavailable, jobs.JobUnavailable) as error:
         category, data = "unavailable", {"message": str(error)}
