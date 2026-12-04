@@ -1,6 +1,6 @@
 # Offline terminal evidence
 
-Run these commands from the repository root with Python 3.11 or later. The examples exercise the recorder locally without Codex or account access.
+Run these commands from the repository root with Python 3.11 or later. The examples exercise the evidence checker locally without Codex or account access. Install the repository's development requirements to run pytest.
 
 ```sh
 fixture_dir=$(mktemp -d)
@@ -21,7 +21,7 @@ Run `check FILE --private-audit` for private review. This includes identifiers, 
 
 ## Recording one intent
 
-Use the corresponding `demo` output as the schema example. Supply actual redacted observations for the fields and events in a witnessed record. Keep stable, unique correlations when redacting root, writer, turn, job and transport IDs. Use `source: "witnessed"` and set `witness.observer` and `witness.evidence_ref` to the observer and private evidence reference. Store witnessed traces outside the source tree. Each intent uses its own record. An incomplete run should retain its actual prefix and any conflict. Record adapter fallback experiments under fresh intent IDs.
+Use the corresponding `demo` output as the schema example. Include the events you can substantiate and keep stable, unique correlations for root, writer, turn, job and transport IDs. Use `source: "witnessed"` and set `witness.observer` and `witness.evidence_ref` to the observer and private evidence reference. Store witnessed traces outside the source tree. Each intent uses its own record. An incomplete run should retain its actual prefix and any conflict. Record adapter fallback experiments under fresh intent IDs.
 
 Both scenarios require `schema`, `scenario`, `source`, `intent_id`, `host`, `bindings` and `events`. Host includes OS, CLI build, topology, adapter, schema digest, actor attestation, policy, and the Git-reported `git_format` and full opaque `git_commit`. Capture synthetic or unauthenticated parts of a witnessed topology in these fields. Use a single elapsed timeline in milliseconds. Every event includes `event`, `at_ms`, `seat`, `root_id` and `epoch`. Root bindings contain `root_id`, `lineage_id`, `epoch` and `writer_id`. Record actual `turn_id` and `writer_id` for every `turn_started`, and `turn_id` for `turn_ended` or work within a turn.
 

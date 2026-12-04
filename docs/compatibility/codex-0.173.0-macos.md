@@ -1,5 +1,7 @@
 # Codex 0.173.0 on macOS
 
+This report records the original two-terminal fixture and the installed v0.0.1 prototype. The later 0.0.2 wheel has its own qualification record. [0.0.2 qualification](../operator-guide.md#qualification-of-the-002-wheel)
+
 ## Terminal and peer observations
 
 The test used macOS 26.2 on arm64, Apple Git 2.50.1, a disposable SHA-256 repository and two linked worktrees. Each seat ran the normal interactive Codex CLI in its own Terminal TTY. The stable app-server schema bundle contained 332 JSON files. Its SHA-256 digest was `c87c294d58a28e401d7593124e67707f4e661697356a7435ea158078a43081a4`. The probe hashes sorted relative filenames and exact file bytes with NUL delimiters.
@@ -19,13 +21,13 @@ The request was claimed about 11 ms after publication. Engine consumed the reply
 
 The engine child's due check started about 9.8 seconds after its deadline and the review child's about 5.5 seconds after its deadline. Both fell within their original expiry. The timings use each job's captured wall/monotonic anchor and the native status-call timestamp. [Redacted return result](../../tests/compatibility/results/return-macos-0.173.0.json)
 
-## Supported scope for this build
+## What the terminal fixture established
 
 Use the operator's interactive terminal for launch and manual return. Metadata can corroborate the observations above. Privileged runtime actions need additional host capabilities.
 
 | Operation | Scope and evidence required for broader support |
 | --- | --- |
-| Launch, reserve, inspect | The local launcher can replace itself with the normal interactive client and hold a per-seat advisory lock. Keep a production reservation visible as unverified until its actor, writer and loaded policy can be independently bound. |
+| Launch, reserve, inspect | The fixture launcher replaced itself with the normal interactive client and used a per-seat advisory lock. The installed Harness prototype kept its seat reservation in the private ledger. A verified native binding still needs actor, writer and loaded-policy evidence. |
 | Peer work and handler selection | Two operator-authorized turns exercised a cooperative inbox. Production dispatch, role fallbacks, demand slots, a third adopted root and pickup across a refresh need authenticated bindings and claims fenced to the current generation. The two-seat result only covers the original turns. |
 | Exact-parent return | A bounded native WAIT and zero-time check worked in both seats. Use manual re-entry on this adapter. Enabling automatic return requires an authenticated caller, a delivery operation that atomically refuses a competing writer, and a trace connecting a successful return to its first owned inspection. |
 | Refresh, resume, retire | The generated protocol advertises thread start, resume and fork. Native ownership transfer, alias reuse and predecessor fencing across a Harness refresh are untested. Resume and fork alone supply no handoff receipt. |
@@ -42,7 +44,9 @@ A fresh environment installed this wheel offline. The installed CLI initialized 
 
 A second engine launch exited with conflict code 3. Status still showed the two original epoch-1 reservations. Both native bindings and child READY states remained unverified in Harness. These results qualify the operator-only launch prototype.
 
-### Reproduce the setup
+## Reproduce the terminal fixture
+
+The commands in this section use the experiment's standalone fixture tools. For the installed 0.0.2 command, follow the [disposable operator walkthrough](../operator-guide.md#configure-and-preview-a-disposable-team).
 
 From the public repository, use a fresh private directory name and Python 3.11+. The setup requires an installed Codex CLI with app-server schema generation.
 

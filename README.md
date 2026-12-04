@@ -4,7 +4,7 @@ Harness is a Python 3.11+ CLI for configuring a small team of interactive Codex 
 
 Development began with a disposable two-terminal experiment. Two interactive roots exchanged a decision within their original active turns on the first tested host. The compatibility report records the precise fixture, supported observations and remaining gates. [Codex 0.173.0 on macOS](docs/compatibility/codex-0.173.0-macos.md)
 
-The 0.0.2 local candidate includes role reuse, ledger recovery and a disposable four-seat qualification kit. The first published prototype is v0.0.1. [Candidate operator guide](docs/operator-guide.md) · [Published prototype](https://github.com/ddy6/headless_harness/releases/tag/v0.0.1)
+The published prototype is v0.0.1. The frozen 0.0.2 local candidate passed configuration, role reuse, launch previews and recovery on four host configurations. Runtime operation is limited to operator-owned terminals, manual return and session-local jobs. [Candidate guide and qualification](docs/operator-guide.md) · [Published prototype](https://github.com/ddy6/headless_harness/releases/tag/v0.0.1)
 
 ## Configure a worktree
 
@@ -16,7 +16,7 @@ harness init --template small-team
 harness role list
 ```
 
-The preview is read-only. An install writes the manifest to `.harness/team.toml`, instructions under `.harness/roles/`, and the managed base and role revisions to `.harness/lock.json`. A repeat install reports unchanged files. If a managed file has local edits, Harness stops before applying the update and shows changes from the recorded base to both the local and proposed files. Preserve any wanted edits before resolving the conflict.
+The preview is read-only. An install writes `.harness/team.toml`, the instruction files under `.harness/roles/`, and the managed base to `.harness/lock.json`. The lock includes the managed file contents and role revisions. A repeat install reports unchanged files when they match the selected configuration. If a file differs from both the managed base and the proposed version, Harness blocks the update and shows both diffs.
 
 Init also registers a private deployment for the Git common directory. Linked worktrees share its identity and an independent clone receives a fresh one. Run `harness init --dry-run --json` to inspect the deployment ID and repository-reported revision. On macOS the default state is under `~/Library/Application Support/headless-harness`. On Linux it is under `~/.local/state/headless-harness`. Set `XDG_STATE_HOME` to an absolute location outside your worktrees to choose another state root. Keep the state directory outside model-shell write access.
 
@@ -26,21 +26,23 @@ Add `--json` for a schema-versioned response. Exit codes are 0 for success, 2 fo
 
 ## Launch a team
 
-With an installed, signed-in Codex CLI, use `harness doctor --host` to inspect the binary, bundled model catalog and supported modes. The host supplies its effective permissions, approvals and native capacity. The resolved preset gives each root its requested settings and startup roster.
+With an installed, signed-in Codex CLI, use `harness doctor --host --json` to inspect the binary and available bundled model catalog. The catalog describes the local binary. Account access, effective permissions, approvals and native capacity come from the actual Codex session. `launch --dry-run --json` shows the requested settings, their sources and the requested child slots.
 
 ```sh
 harness root list
-harness launch engine --dry-run
+harness launch engine --dry-run --json
 harness launch engine
 ```
 
 In a second terminal, run `harness launch review` from the same configured worktree. To use a separate existing linked worktree for that seat, set `roots.review.worktree` in `.harness/team.toml` before launch. Relative paths start at the worktree containing that manifest. Each successful launch replaces its process with interactive Codex, so the terminal keeps its usual input, resize and Ctrl-C behavior.
 
-Run `harness status --json` in another shell to see reservations and requested startup slots. On the tested topology the operator can observe child READY directly in each terminal. Harness keeps adoption and child identity unverified in its ledger until an authenticated adapter can establish them. An occupied or interrupted launch remains inspectable. A definite failure to execute the binary can be corrected and launched again.
+Run `harness status --json` in another shell to see reservations and requested startup slots. On the tested topology the operator can observe child READY directly in each terminal. Harness keeps adoption and child identity unverified in its ledger until an authenticated adapter can establish them. For an occupied or interrupted launch, inspect the original terminal and `harness doctor --ledger`. A launch recorded as `failed` means exec failed explicitly and the operator can correct the cause and try again.
+
+Without Codex you can install the configuration, inspect it and preview launches. If Codex is present and its bundled catalog rejects the preset, update the complete portable role and seat configuration before previewing again. [Catalog compatibility and disposable walkthrough](docs/operator-guide.md#configure-and-preview-a-disposable-team)
 
 ## Local CI
 
-The public Harness repository uses Git's SHA-256 object format. Clone the origin to inherit that format. For an independently initialized checkout intended to push here, use `git init -b main --object-format=sha256`. Run `git rev-parse --show-object-format` to inspect a checkout. GitHub documents Git 2.30+ for SHA-256 and 2.41+ for cloning an empty SHA-256 repository. [GitHub repository formats](https://docs.github.com/en/repositories/creating-and-managing-repositories/about-repositories#about-sha-256-repositories)
+Harness supports SHA-1 and SHA-256 user repositories. Its own public repository uses SHA-256. Clone the origin to inherit that format. Run `git rev-parse --show-object-format` to inspect a checkout. [GitHub repository formats](https://docs.github.com/en/repositories/creating-and-managing-repositories/about-repositories#about-sha-256-repositories)
 
 From the repository root, create the development environment and run the same gate used for review.
 
@@ -50,9 +52,9 @@ python3.11 -I -m venv .venv
 .venv/bin/python -I scripts/ci.py
 ```
 
-Run the last command before committing and pushing each build slice. It checks Ruff formatting and lint, Git diff whitespace, local Markdown file links and the pytest suite. CI builds the wheel, installs it in a clean environment and exercises the installed command in a separate Git worktree, including preview, init, role listing and repeat init.
+The command checks Ruff formatting and lint, Git diff whitespace, local Markdown links and pytest. It also builds the wheel, installs it in a clean environment and exercises the installed command in a disposable Git worktree.
 
-GitHub Actions invokes the same command on Ubuntu with Python 3.11 and macOS with Python 3.12 for pull requests and pushes to `main`. A version tag runs both checks before building and retaining the candidate artifact. [Workflow](.github/workflows/ci.yml)
+GitHub Actions runs the source and wheel stages separately on Ubuntu with Python 3.11 and macOS with Python 3.12 for pull requests and pushes to `main`. The wheel stage also records the cold timings and disposable pilot. For a version tag, a separate job builds and retains an artifact after both platforms pass. [Workflow](.github/workflows/ci.yml)
 
 ## First prototype
 
@@ -66,18 +68,20 @@ To reproduce the prototype wheel, run this command from the clean v0.0.1 tagged 
 
 The candidate build checks that the proposed tag name matches the package version and writes the tested wheel and its SHA-256 checksum to `dist/v0.0.1/`. Use that exact wheel for the two-terminal test and record its digest. Verify hosted CI on the same commit before public distribution. If a later build produces a different digest, qualify that artifact before distribution.
 
-## Peer work on the development branch
+## Peer work and held operations
 
 `harness peers` lists adopted roots, and `harness peers --from engine` shows the
 directional routes from an adopted engine seat. `harness inbox list [seat] --json`
 shows envelope metadata and claim status. Bodies stay in private deployment
-storage. Use `harness doctor --migrate` to upgrade an existing private ledger
-when your worktree has local configuration edits.
+storage. An operator-only deployment can have configured seats and an empty
+peer list while native binding remains unverified.
 
 Runtime publication, claim and acknowledgment require authenticated native
 actors. On the qualified operator-only topology those commands report
-`unavailable`. The SQLite exchange tests exercise delivery, interruption and
-recovery with fixture bindings.
+`unavailable` with exit code 4. Use `harness doctor --ledger --json` for held
+operations and `harness doctor --migrate` for a ledger upgrade or WAL recovery.
+The SQLite exchange tests exercise delivery, interruption and recovery with
+fixture bindings. [Recovery guide](docs/recovery.md)
 
 ## Returning to a running job
 
@@ -111,7 +115,6 @@ source worktree.
 
 ```sh
 harness role create analyst --from engineer
-harness role set analyst --model gpt-6.2-sol --effort high
 harness role save analyst --as analysis-lead
 harness template save research-pair
 ```
@@ -130,16 +133,21 @@ harness launch models --dry-run
 Saved templates bind each seat to the destination worktree by default. Select
 another existing worktree with `harness root set models --worktree ../linked`.
 Use `--dry-run` on edit commands to inspect the file diff and affected future
-launches. Review instruction prose for private material before saving a bundle.
+launches. Saving returns a pinned reference such as `analysis-lead@1`. Use the
+returned revision in the destination. The examples use two repositories under
+the same private state home, where the role and template library is available.
+Use `harness role set analyst --model MODEL --effort EFFORT` before saving to
+choose a different model and effort supported by your catalog. Review instruction
+prose for private material before saving a bundle.
 
 At child startup the parent reads the pinned slot assignment and sends its full
 text directly to the clean child. From the registered worktree,
 `harness child instructions --seat models --slot reviewer --json` prints the
-verified instruction digest and text. If an already-spawned child reports a
-missing file, its parent can send that text in one follow-up to the same native
-task. Native READY, the requested settings and independently verified settings
-are distinct observations. The v0.0.1 launcher supplied the private snapshot
-path to the child. The parent-side handoff is available on the development branch.
+verified instruction digest and private text. If an already-spawned child reports
+a missing file, its parent can send that text in one follow-up to the same
+native task. Native READY, requested settings and independently verified settings
+are distinct observations. The published v0.0.1 launcher used a child-side
+snapshot path. The parent-side reader is in the 0.0.2 candidate.
 
 ## Operating a deployment
 

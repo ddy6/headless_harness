@@ -1,6 +1,6 @@
 # Witness a return to the original terminal
 
-Use the disposable terminals from the [host experiment](../../docs/compatibility/codex-0.173.0-macos.md). Identify the original parent, its native child, its terminal writer and its generation before starting. Keep those identifiers in private run storage.
+Use the disposable terminals from the host experiment. The tested delivery adapter supports manual re-entry for this fixture. Identify the original parent, its native child, its terminal writer and its generation before starting. Keep those identifiers in private run storage. [Host experiment](../../docs/compatibility/codex-0.173.0-macos.md)
 
 ## Check delivery during a competing turn
 
@@ -26,4 +26,4 @@ The parent sends one native WAIT to its bound child with the printed anchors, ac
 
 Capture the new turn's cause, actual parent and first tool operation. The original parent must inspect the original handle first. A matching job marker and exit status show what the operation recovered. For manual return, the human enters the new turn and requests that same first inspection. A file seen from another seat or a queue acknowledgment cannot establish this sequence.
 
-Keep the initial handle receipt, original turn's WAIT and end, child's status and delivery disposition, new turn and inspection result private. Generate the public summary with the [evidence checker](README.md). Label each observed mode and preserve missing observations.
+Keep the initial handle receipt, original turn's WAIT and end, child's status and delivery disposition, new turn and inspection result private. A final message reporting job completion can corroborate the result. Record first-operation order as unverified when the exported turn omits the inspection call. Generate the public summary with the evidence checker. [Offline checker](README.md)
