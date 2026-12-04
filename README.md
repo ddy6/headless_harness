@@ -16,6 +16,10 @@ harness role list
 
 The preview is read-only. An install writes the manifest to `.harness/team.toml`, instructions under `.harness/roles/`, and the managed base and role revisions to `.harness/lock.json`. A repeat install reports unchanged files. If a managed file has local edits, Harness stops before applying the update and shows changes from the recorded base to both the local and proposed files. Preserve any wanted edits before resolving the conflict.
 
+Init also registers a private deployment for the Git common directory. Linked worktrees share its identity and an independent clone receives a fresh one. Run `harness init --dry-run --json` to inspect the deployment ID and repository-reported revision. On macOS the default state is under `~/Library/Application Support/headless-harness`. On Linux it is under `~/.local/state/headless-harness`. Set `XDG_STATE_HOME` to an absolute location outside your worktrees to choose another state root. Keep the state directory outside model-shell write access.
+
+For a same-filesystem move of an unused deployment, run `harness rebind --from /old/path/.git --deployment ID` from the moved worktree. Harness checks the previous path, filesystem identity, object format and private ledger before accepting the move. A live or unresolved generation requires reconciliation.
+
 Add `--json` for a schema-versioned response. Exit codes are 0 for success, 2 for validation, 3 for conflicts, 4 for an unavailable capability and 5 for an unresolved operation.
 
 ## Local CI

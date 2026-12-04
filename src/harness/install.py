@@ -5,7 +5,6 @@ import fcntl
 import hashlib
 import json
 import os
-import subprocess
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
@@ -19,18 +18,6 @@ class InstallConflict(ValueError):
     def __init__(self, message: str, files: list[dict] | None = None):
         super().__init__(message)
         self.files = files or []
-
-
-def worktree(path: Path) -> Path:
-    command = subprocess.run(
-        ["git", "-C", path, "rev-parse", "--show-toplevel"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if command.returncode:
-        raise ValueError("Run Harness inside a Git worktree.")
-    return Path(command.stdout.rstrip("\n")).resolve(strict=True)
 
 
 def digest(value: str) -> str:

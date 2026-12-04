@@ -2,12 +2,15 @@
 
 import argparse
 import json
+import sqlite3
 import sys
 from pathlib import Path
 
-from . import __version__
+from . import __version__, store
+from .actor import ACTOR_MODE, ActorUnavailable
 from .config import compile_config, read_config
-from .install import InstallConflict, install, worktree
+from .discovery import DiscoveryConflict, deployment_for, discover, rebind_deployment
+from .install import InstallConflict, install
 
 EXIT = {"ok": 0, "validation": 2, "conflict": 3, "unavailable": 4, "unresolved": 5}
 
@@ -39,6 +42,10 @@ def parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="show planned changes without writing files"
     )
     output_flag(init)
+    rebind = commands.add_parser("rebind", help="verify a moved Git common directory")
+    rebind.add_argument("--from", dest="previous_common_dir", type=Path, required=True)
+    rebind.add_argument("--deployment", required=True, help="previously registered deployment ID")
+    output_flag(rebind)
     role = commands.add_parser("role", help="inspect team roles")
     output_flag(role)
     roles = role.add_subparsers(dest="action", required=True)
@@ -48,9 +55,25 @@ def parser() -> argparse.ArgumentParser:
 
 
 def dispatch(args: argparse.Namespace) -> dict:
-    project = worktree(Path.cwd())
+    repo = discover(Path.cwd())
+    project = repo.worktree
+    if args.command == "rebind":
+        deploy = rebind_deployment(
+            repo, previous_common_dir=args.previous_common_dir, expected_id=args.deployment
+        )
+        return {"deployment": deploy.id, "message": "Verified the moved Git common directory."}
     if args.command == "init":
-        return install(project, args.template, dry_run=args.dry_run)
+        deploy = deployment_for(repo)
+        result = install(project, args.template, dry_run=args.dry_run)
+        if not args.dry_run:
+            deploy = deployment_for(repo, create=True)
+            store.initialize(deploy.directory, deploy.id)
+        return {
+            **result,
+            "deployment": deploy.id if deploy else None,
+            "revision": {"algorithm": repo.object_format, "commit": repo.commit},
+            "actor_mode": ACTOR_MODE,
+        }
     compiled = compile_config(read_config(project / ".harness"))
     return {
         "team": compiled["team"],
@@ -88,9 +111,13 @@ def main(argv: list[str] | None = None) -> int:
         category = "ok"
     except InstallConflict as error:
         category, data = "conflict", {"message": str(error), "files": error.files}
+    except (DiscoveryConflict, store.StateConflict) as error:
+        category, data = "conflict", {"message": str(error)}
+    except ActorUnavailable as error:
+        category, data = "unavailable", {"message": str(error)}
     except (ValueError, FileNotFoundError) as error:
         category, data = "validation", {"message": str(error)}
-    except OSError as error:
+    except (OSError, sqlite3.Error, store.UnresolvedEffect) as error:
         category, data = "unresolved", {"message": str(error)}
     render(
         {"schema": 1, "command": command, "ok": category == "ok", "category": category, **data},

@@ -121,11 +121,13 @@ def smoke_wheel(root: Path, temp: Path, version: str) -> Path:
 
 def verify_config_cli(cli: Path, temp: Path, version: str) -> None:
     project = temp / "installed-worktree"
+    state_home = temp / "private-state"
+    env = {**os.environ, "XDG_STATE_HOME": str(state_home)}
     run("git", "init", "-q", "--object-format=sha256", project, cwd=temp)
 
     def command(*args: str, expected: int = 0) -> dict:
         completed = subprocess.run(
-            [cli, *args, "--json"], cwd=project, capture_output=True, text=True
+            [cli, *args, "--json"], cwd=project, capture_output=True, text=True, env=env
         )
         if completed.returncode != expected:
             raise ValueError(
@@ -140,9 +142,15 @@ def verify_config_cli(cli: Path, temp: Path, version: str) -> None:
     if installed != f"harness {version}":
         raise ValueError("Installed CLI reports a different version from the wheel")
     planned = command("init", "--template", "small-team", "--dry-run")
-    if set(os.listdir(project)) != {".git"}:
+    if (
+        set(os.listdir(project)) != {".git"}
+        or state_home.exists()
+        or planned["deployment"] is not None
+    ):
         raise ValueError("Installed CLI preview wrote files")
     applied = command("init", "--template", "small-team")
+    if not applied["deployment"] or applied["revision"] != {"algorithm": "sha256", "commit": None}:
+        raise ValueError("Installed init failed to register the unborn SHA-256 worktree")
     if planned["files"] != applied["files"] or planned["digest"] != applied["digest"]:
         raise ValueError("Installed CLI applied a different configuration from its preview")
     roles = command("role", "list")
