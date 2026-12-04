@@ -372,6 +372,10 @@ def retire(db, root, *, proof, decline_messages):
             (root.lineage, root.epoch),
         )
         db.execute("UPDATE lineages SET retired=1 WHERE id=?", (root.lineage,))
+        db.execute(
+            "INSERT INTO retirements VALUES(?,?,strftime('%s','now'))",
+            (root.lineage, proof.receipt),
+        )
         store.event(
             db,
             "retired",

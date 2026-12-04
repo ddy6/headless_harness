@@ -138,3 +138,9 @@ missing file, its parent can send that text in one follow-up to the same native
 task. Native READY, the requested settings and independently verified settings
 are distinct observations. The v0.0.1 launcher supplied the private snapshot
 path to the child. The parent-side handoff is available on the development branch.
+
+## Operating a deployment
+
+Inspect held work with `harness doctor --ledger`. Back up private state and
+managed files before an upgrade. Recovery opens a separate inspection copy.
+The runbook covers rollback, retention and cold CLI measurements. [Recovery guide](docs/recovery.md)

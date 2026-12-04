@@ -16,6 +16,7 @@ from . import __version__
 from .job_schema import SCHEMA as JOB_SCHEMA
 from .lifecycle_schema import SCHEMA as LIFECYCLE_SCHEMA
 from .mail_schema import SCHEMA as MAIL_SCHEMA
+from .retention_schema import SCHEMA as RETENTION_SCHEMA
 from .slot_schema import RECEIPTS as SLOT_RECEIPTS
 from .slot_schema import SCHEMA as SLOT_SCHEMA
 from .wait_schema import SCHEMA as WAIT_SCHEMA
@@ -73,6 +74,7 @@ MIGRATIONS = (
     (*JOB_SCHEMA, *LIFECYCLE_SCHEMA),
     SLOT_SCHEMA,
     SLOT_RECEIPTS,
+    RETENTION_SCHEMA,
 )
 
 
@@ -161,6 +163,8 @@ def _backup(path: Path, version: int, deployment_id: str) -> None:
 @contextmanager
 def ledger_lock(directory: Path, *, readonly: bool):
     private_dir(directory)
+    if not readonly and os.path.lexists(directory / "recovery.json"):
+        raise StateConflict("This recovery image is isolated and read-only.")
     lock = os.open(directory, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
     mode = fcntl.LOCK_SH if readonly else fcntl.LOCK_EX
     deadline = time.monotonic() + 5

@@ -176,3 +176,20 @@ def test_denied_effect_accepts_only_negative_disposition(active, disposition):
         mail.acknowledge(db, review, review.thread, token)
     assert mail.acknowledge(db, review, review.thread, token, disposition=disposition)
     assert mail.inbox(db)[0]["status"] == disposition
+
+
+def test_retention_pins_and_backpressure_keep_original_envelope(active, monkeypatch):
+    from harness import retention
+
+    db, directory, engine, _ = active
+    item = mail.publish(db, directory, engine, kind="review", to="review", body=1, message_id="one")
+    assert retention.set_pin(db, "one", "review")["remaining_pins"] == 1
+    assert retention.set_pin(db, "one", "review", release=True)["remaining_pins"] == 0
+    monkeypatch.setattr(mail, "DEPLOYMENT_PAYLOAD_LIMIT", item["size"])
+    assert (
+        mail.publish(db, directory, engine, kind="review", to="review", body=1, message_id="one")
+        == item
+    )
+    with pytest.raises(store.StateConflict, match="budget"):
+        mail.publish(db, directory, engine, kind="review", to="review", body=2, message_id="two")
+    assert db.execute("SELECT count(*) FROM messages").fetchone()[0] == 1

@@ -82,7 +82,14 @@ def project_version(root: Path, tag: str | None) -> str | None:
     return version
 
 
-def smoke_wheel(root: Path, temp: Path, version: str, *, source_epoch: str | None = None) -> Path:
+def smoke_wheel(
+    root: Path,
+    temp: Path,
+    version: str,
+    *,
+    source_epoch: str | None = None,
+    measurements: Path | None = None,
+) -> Path:
     wheels = temp / "wheelhouse"
     run(
         sys.executable,
@@ -118,6 +125,27 @@ def smoke_wheel(root: Path, temp: Path, version: str, *, source_epoch: str | Non
     run(env / "bin/harness", "--help", cwd=temp)
     if name == "headless-harness":
         verify_config_cli(env / "bin/harness", temp, version)
+        if measurements:
+            project = temp / "timing-worktree"
+            state = {"XDG_STATE_HOME": str(temp / "timing-state")}
+            run("git", "init", "-q", "--object-format=sha256", project)
+            run(env / "bin/harness", "init", cwd=project, env_updates=state)
+            with measurements.open("w", encoding="utf-8") as output:
+                result = subprocess.run(
+                    [python, "-I", ROOT / "scripts/measure.py", "--repo", project],
+                    env={**os.environ, **state},
+                    stdout=output,
+                    check=False,
+                )
+            report = json.loads(measurements.read_text(encoding="utf-8"))
+            report["wheel_sha256"] = hashlib.sha256(wheel.read_bytes()).hexdigest()
+            measurements.write_text(
+                json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            if result.returncode:
+                raise ValueError(
+                    "The installed-wheel timing gate failed. Inspect the measurement report."
+                )
     return wheel
 
 
@@ -180,6 +208,18 @@ def verify_config_cli(cli: Path, temp: Path, version: str) -> None:
     command("job", "status", "unknown", expected=3)
     command("job", "cancel", "unknown", expected=4)
     command("refresh", "engine", expected=4)
+    snapshot, restored = temp / "snapshot", temp / "restored"
+    command("backup", "--to", str(snapshot))
+    command("restore", str(snapshot), "--to", str(restored))
+    command("recovery", "inspect", str(restored))
+    comparison = command("recovery", "compare", str(restored))["result"]
+    if comparison["changed_tables"] or comparison["external_mutations"]:
+        raise ValueError("Isolated restoration differs from the new deployment")
+    if (
+        command("doctor", "--ledger")["result"]["held"]
+        or command("compact")["result"]["candidates"]
+    ):
+        raise ValueError("New deployment reported held or retired work")
     roster = command("root", "list")
     if set(roster["roots"]) != {"engine", "review"}:
         raise ValueError("Installed root list did not show both seats")
@@ -219,17 +259,28 @@ def verify_config_cli(cli: Path, temp: Path, version: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release-tag", help="verify vX.Y.Z and place the tested wheel in dist/")
+    parser.add_argument("--stage", choices=("all", "source", "wheel"), default="all")
+    parser.add_argument(
+        "--measurements",
+        type=Path,
+        help="record 30 cold status and preparation calls against the installed wheel",
+    )
     args = parser.parse_args()
+    if args.stage == "source" and (args.release_tag or args.measurements):
+        parser.error("The selected options require the wheel stage")
     check_revision(ROOT, os.environ.get("GITHUB_SHA"))
     version = project_version(ROOT, args.release_tag)
     if args.release_tag and subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT):
         raise ValueError("Build a release candidate from a clean checkout")
-    run(sys.executable, "-I", "-m", "ruff", "format", "--check", ".")
-    run(sys.executable, "-I", "-m", "ruff", "check", ".")
-    run("git", "show", "--format=", "--check", "HEAD")
-    run("git", "diff", "--check", "HEAD", "--")
-    check_doc_links(ROOT)
-    run(sys.executable, "-I", "-m", "pytest", "-q")
+    if args.stage in {"source", "all"}:
+        run(sys.executable, "-I", "-m", "ruff", "format", "--check", ".")
+        run(sys.executable, "-I", "-m", "ruff", "check", ".")
+        run("git", "show", "--format=", "--check", "HEAD")
+        run("git", "diff", "--check", "HEAD", "--")
+        check_doc_links(ROOT)
+        run(sys.executable, "-I", "-m", "pytest", "-q")
+    if args.stage == "source":
+        return
     if version is None:
         print("Scaffold checks passed. Wheel checks start with the first package.")
         return
@@ -245,7 +296,9 @@ def main() -> None:
         epoch = subprocess.check_output(
             ["git", "show", "-s", "--format=%ct", "HEAD"], cwd=ROOT, text=True
         ).strip()
-        wheel = smoke_wheel(source, temp, version, source_epoch=epoch)
+        wheel = smoke_wheel(
+            source, temp, version, source_epoch=epoch, measurements=args.measurements
+        )
         if args.release_tag:
             dist = ROOT / "dist" / args.release_tag
             dist.mkdir(parents=True, exist_ok=True)

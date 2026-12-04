@@ -132,6 +132,11 @@ def _summary(row):
             key: row[key]
             for key in ("id", "alias", "lineage", "epoch", "mode", "state", "exit_code")
         },
+        "next_action": (
+            "Inspect the original job at its owning terminal or controller."
+            if row["state"] in {"running", "unknown"} or row["needs_inspection"]
+            else "Read the recorded terminal result."
+        ),
         "controller_id": row["controller"],
         "needs_inspection": bool(row["needs_inspection"]),
         "output_available": row["output_ref"] is not None,

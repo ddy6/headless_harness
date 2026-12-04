@@ -14,6 +14,7 @@ from . import dispatch, store, waits
 
 INLINE_LIMIT = 4096
 PAYLOAD_LIMIT = 256 * 1024
+DEPLOYMENT_PAYLOAD_LIMIT = 64 * 1024 * 1024
 TOKEN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\Z")
 
 
@@ -216,6 +217,14 @@ def publish(
             raise store.StateConflict("No approved directional route.")
         if expires is not None and expires <= now:
             raise ValueError("The message has already expired.")
+        retained = db.execute(
+            """SELECT COALESCE(SUM(m.size),0) FROM messages m WHERE NOT EXISTS
+               (SELECT 1 FROM message_tombstones z WHERE z.message=m.id)"""
+        ).fetchone()[0]
+        if retained + len(raw) > DEPLOYMENT_PAYLOAD_LIMIT:
+            raise store.StateConflict(
+                "Deployment payload budget reached. Inspect retention and eligible retired mail."
+            )
         inline = raw.decode() if len(raw) <= INLINE_LIMIT else None
         if inline is None:
             _attachment(directory, digest, raw)
@@ -250,7 +259,14 @@ def inbox(db, alias=None, *, limit=100):
     )
     args = (alias, limit) if alias else (limit,)
     return [
-        _summary(row)
+        {
+            **_summary(row),
+            "next_action": {
+                "claimed": "Return to the original claim owner.",
+                "pending": "Check the recipient at its next authorized mail boundary.",
+                "held": "Inspect the route, claim and recorded delivery disposition.",
+            }.get(row["status"], "Retain the terminal receipt."),
+        }
         for row in db.execute(f"SELECT * FROM messages {where} ORDER BY seq DESC LIMIT ?", args)
     ]
 

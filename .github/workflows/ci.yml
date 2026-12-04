@@ -35,7 +35,16 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-dev.txt
       - run: python -I -m pip install -r requirements-dev.txt
-      - run: python -I scripts/ci.py
+      - name: Source checks
+        run: python -I scripts/ci.py --stage source
+      - name: Install and measure the wheel
+        run: python -I scripts/ci.py --stage wheel --measurements "${{ runner.temp }}/measurements.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: timings-${{ matrix.os }}
+          path: ${{ runner.temp }}/measurements.json
+          if-no-files-found: ignore
 
   candidate:
     name: Build tagged candidate

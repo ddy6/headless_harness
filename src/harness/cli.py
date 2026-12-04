@@ -6,7 +6,19 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from . import __version__, config_cli, host, jobs, launch, library, lifecycle, mail, store
+from . import (
+    __version__,
+    config_cli,
+    host,
+    jobs,
+    launch,
+    library,
+    lifecycle,
+    mail,
+    maintenance,
+    retention,
+    store,
+)
 from .actor import ACTOR_MODE, ActorUnavailable, require_actor
 from .config import compile_portable, read_config
 from .discovery import DiscoveryConflict, deployment_for, discover, rebind_deployment
@@ -72,6 +84,35 @@ def parser() -> argparse.ArgumentParser:
     doctor.add_argument(
         "--migrate", action="store_true", help="upgrade the registered private ledger"
     )
+    doctor.add_argument(
+        "--ledger", action="store_true", help="inspect held work in this deployment"
+    )
+    save = commands.add_parser("backup", help="snapshot the private deployment and portable files")
+    save.add_argument("--to", type=Path, required=True)
+    output_flag(save)
+    restore = commands.add_parser(
+        "restore", help="verify and restore a snapshot for isolated inspection"
+    )
+    restore.add_argument("snapshot", type=Path)
+    restore.add_argument("--to", type=Path, required=True)
+    output_flag(restore)
+    recovery = commands.add_parser("recovery").add_subparsers(dest="action", required=True)
+    for name in ("inspect", "compare"):
+        check = recovery.add_parser(name)
+        check.add_argument("snapshot", type=Path)
+        output_flag(check)
+    retention_cli = commands.add_parser("retention").add_subparsers(dest="action", required=True)
+    for name in ("pin", "unpin"):
+        pin = retention_cli.add_parser(name)
+        pin.add_argument("message_id")
+        pin.add_argument("--reason", required=True)
+        output_flag(pin)
+    compact = commands.add_parser(
+        "compact", help="preview retired mail payloads eligible for cleanup"
+    )
+    compact.add_argument("--apply", action="store_true")
+    compact.add_argument("--grace-days", type=int, default=30)
+    output_flag(compact)
     peers = commands.add_parser("peers", help="inspect registered peers and directional routes")
     peers.add_argument("--from", dest="source", help="show routes from a specific seat")
     output_flag(peers)
@@ -138,7 +179,23 @@ def parser() -> argparse.ArgumentParser:
 
 
 def dispatch(args: argparse.Namespace, *, native=None) -> dict:
-    if args.command == "doctor" and not args.migrate:
+    if args.command == "restore":
+        return {"result": maintenance.restore(args.snapshot, args.to)}
+    if args.command == "recovery" and args.action == "inspect":
+        meta = maintenance.inspect_snapshot(args.snapshot)
+        return {
+            "result": {
+                k: meta[k]
+                for k in (
+                    "deployment",
+                    "schema_version",
+                    "git_revision",
+                    "harness_version",
+                    "runtime_sha256",
+                )
+            }
+        }
+    if args.command == "doctor" and not args.ledger and not args.migrate:
         return {"host": host.host_report()}
     transition = args.command in {"park", "resume", "refresh", "retire", "handoff"}
     if transition and native is None:
@@ -153,6 +210,27 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
         actor = require_actor() if native is None else native.actor()
     repo = discover(Path.cwd())
     project = repo.worktree
+    if args.command in {"backup", "recovery", "compact", "retention"}:
+        deploy = deployment_for(repo)
+        if deploy is None:
+            raise store.StateConflict("Run harness init to register this deployment.")
+        if args.command == "retention":
+            with store.connect(deploy.directory, deploy.id) as db:
+                return {
+                    "result": retention.set_pin(
+                        db, args.message_id, args.reason, release=args.action == "unpin"
+                    )
+                }
+        if args.command == "backup":
+            return {"result": maintenance.backup(deploy, project, args.to)}
+        if args.command == "recovery":
+            return {"result": maintenance.compare(deploy, args.snapshot)}
+        with store.connect(deploy.directory, deploy.id, readonly=not args.apply) as db:
+            return {
+                "result": maintenance.compact(
+                    db, deploy.directory, apply=args.apply, grace_days=args.grace_days
+                )
+            }
     if transition or live_job:
         deploy = deployment_for(repo)
         if deploy is None:
@@ -208,10 +286,12 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
         deploy = deployment_for(repo)
         if deploy is None:
             raise store.StateConflict("Run harness init to register this deployment.")
-        if args.command == "doctor":
+        if args.command == "doctor" and args.migrate:
             store.initialize(deploy.directory, deploy.id)
             return {"deployment": deploy.id, "message": "Private ledger reconciled."}
         with store.connect(deploy.directory, deploy.id, readonly=True) as db:
+            if args.command == "doctor":
+                return {"result": {"held": maintenance.holds(db)}}
             if args.command == "lineage":
                 return {"history": lifecycle.history(db, args.alias)}
             if args.command == "jobs":
@@ -304,6 +384,8 @@ def render(payload: dict, machine: bool) -> None:
                 file=stream,
             )
         print(f"Return: {payload['wake_mode']}   Jobs: {payload['job_mode']}", file=stream)
+    for item in payload.get("held", []):
+        print(f"{item['kind']} {item['id']} ({item['state']}): {item['next_action']}", file=stream)
     if "result" in payload:
         print(json.dumps(payload["result"], sort_keys=True), file=stream)
     for group in ("jobs", "history"):

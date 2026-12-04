@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from . import host, lifecycle, store, waits
+from . import host, lifecycle, maintenance, store, waits
 from .actor import ACTOR_MODE
 from .config import ConfigError, compile_config, compile_portable, read_config
 from .discovery import Repository, deployment_for, discover
@@ -132,8 +132,8 @@ def launch(
     assets = {
         path: files[resolved["roles"][role]["instructions"]] for role, path in role_paths.items()
     }
-    _materialize(deployment.directory, assets)
     with store.connect(deployment.directory, deployment.id) as db:
+        _materialize(deployment.directory, assets)
         reservation = store.reserve_launch(
             db,
             alias,
@@ -170,9 +170,11 @@ def roster(repo: Repository, *, recover_status: bool = False) -> dict:
     uncertain = {}
     pending_waits = []
     transitions = []
+    held = []
     settings = {}
     if deploy:
         with store.connect(deploy.directory, deploy.id, readonly=True) as db:
+            held = maintenance.holds(db) if recover_status else []
             pending_waits = waits.pending(db)
             transitions = lifecycle.pending_transitions(db)
             settings = {
@@ -245,6 +247,7 @@ def roster(repo: Repository, *, recover_status: bool = False) -> dict:
             "next_action": next_action,
         }
     return {
+        "held": held,
         "pending_returns": pending_waits,
         "pending_transitions": transitions,
         "team": compiled["team"],
