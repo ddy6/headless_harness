@@ -54,7 +54,7 @@ GitHub Actions invokes the same command on Ubuntu with Python 3.11 and macOS wit
 
 ## First prototype
 
-The first working prototype targets **v0.0.1**. Its gate is a clean wheel install and two independently launched interactive roots with inspectable state. Native host results are recorded separately from automated checks.
+The first working prototype is **v0.0.1**. The exact wheel opened two independently observed interactive root sessions from linked worktrees on macOS. A duplicate launch returned a conflict and preserved both reservations. Binding and child READY remain unverified in the operator-only ledger. [Release source](https://github.com/ddy6/headless_harness/tree/v0.0.1) · [Prototype verification](docs/compatibility/codex-0.173.0-macos.md#installed-v001-prototype)
 
 To prepare the wheel for the prototype gate, run the local candidate build from the clean candidate commit.
 

@@ -34,6 +34,14 @@ Use the operator's interactive terminal for launch and manual return. Metadata c
 
 The stable schema gives `turn/steer` an expected active turn ID. Its `turn/start` form requires a thread ID and input and exposes no conditional idle-writer reservation. A fresh server's history response also lacks the live writer signal observed in the terminal. A future adapter can qualify against the same competing-turn and first-inspection experiments.
 
+## Installed v0.0.1 prototype
+
+The clean candidate was built from Git SHA-256 commit `1f273e2a60b75f02b0a64bd832abdccd2d3e61961020d66639b4d806eeddd9dd`. The tested wheel was `headless_harness-0.0.1-py3-none-any.whl`, SHA-256 `51eec219a3d441868a18f3c05cdb48a3bd32b8283a257ff90a4b63080e31fe36`. Local CI passed 192 tests, and the same source passed hosted checks on Ubuntu with Python 3.11 and macOS with Python 3.12. [Candidate CI](https://github.com/ddy6/headless_harness/actions/runs/47255089432)
+
+A fresh environment installed this wheel offline. The installed CLI initialized a disposable SHA-256 repository, listed its roles and seats, inspected the host and previewed both launches. Both previews left the two worktrees and private deployment state byte-for-byte unchanged. The operator saw two independent interactive Codex sessions. Native history matched distinct top-level roots to the expected worktrees and reported Sol 6.2 at xhigh for engine and Astra 6.2 at high for review.
+
+A second engine launch exited with conflict code 3. Status still showed the two original epoch-1 reservations. Both native bindings and child READY states remained unverified in Harness. These results qualify the operator-only launch prototype.
+
 ### Reproduce the setup
 
 From the public repository, use a fresh private directory name and Python 3.11+. The setup requires an installed Codex CLI with app-server schema generation.
