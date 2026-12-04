@@ -168,7 +168,7 @@ All four hosts met the 250 ms status and 500 ms preparation targets. The earlier
 
 The disposable pilot previewed four seats, checked a pinned role across linked and independent repositories, and confirmed exit 4 and preserved state for 11 unavailable operations. A controlled process exit left two held reservations. The duplicate launch was refused, and isolated recovery retained both records. A read-only synthetic predecessor review left three records held and one available for review. The pilot imported no live state.
 
-Independent interactive launches were previously witnessed on the exact published v0.0.1 wheel. A later parent reported READY after passing the pinned instructions to its existing child. That child's model and effort remained unverified. An independent operator walkthrough of the exact 0.0.2 wheel, authenticated peer work, guarded automatic wake, native retirement and durable job transfer are still unqualified. [Native evidence](compatibility/codex-0.173.0-macos.md)
+A maintainer then exercised this exact 0.0.2 wheel with step-by-step guidance. Both terminals reported READY, role reuse preserved the revision in a distinct deployment, and both expected refusals preserved the launch reservations. On manual return the original terminal reported exit 0 on its assigned handle and the matching marker finished. The visible evidence left first-tool-call order unverified. The reviewer reported skipping the due check on an unverified binding and sending zero pushes. Isolated restore preserved both held launch records. Authenticated peer work, guarded automatic wake, native retirement and durable job transfer still require native qualification. [Native evidence](compatibility/codex-0.173.0-macos.md)
 
 ## Reproduce the pinned artifact
 

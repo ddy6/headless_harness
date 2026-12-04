@@ -602,6 +602,45 @@ def check_file(path: Path, *, private_audit: bool) -> tuple[Record, int]:
     return report, 0
 
 
+def read_fixture_record(path: Path) -> Record:
+    data = record(json.loads(path.read_bytes()), "input")
+    require(number(data, "schema") == 1, "unsupported input schema")
+    return data
+
+
+def manual_result(receipt_path: Path, fixture: Path) -> tuple[Record, int]:
+    """Correlate an operator's report with the original marker fixture on disk."""
+    report = {
+        "schema": 1,
+        "scenario": "manual-result",
+        "first_inspection_verified": False,
+        "primary_pattern_complete": False,
+    }
+    try:
+        receipt = read_fixture_record(receipt_path)
+        anchor = read_fixture_record(fixture / "anchor.json")
+        marker = read_fixture_record(fixture / "result.json")
+        assignment = record(receipt.get("assignment"), "assignment")
+        returned = record(receipt.get("return_report"), "return_report")
+        job = text(assignment, "job")
+        matches = {
+            "cycle_matches_anchor": text(assignment, "cycle") == text(anchor, "cycle"),
+            "job_matches": job == text(anchor, "job") == text(marker, "job_id")
+            and job == text(returned, "job"),
+            "reported_parent_matches": text(assignment, "parent") == text(returned, "parent"),
+            "reported_handle_matches": text(assignment, "handle") == text(returned, "handle"),
+            "reported_exit_zero": number(returned, "exit_code") == 0,
+            "marker_finished": text(marker, "result") == "finished",
+        }
+    except OSError:
+        return {**report, "error": "unreadable-input"}, 2
+    except ValueError:
+        return {**report, "error": "invalid-input"}, 2
+    matched = all(matches.values())
+    outcome = "matching-manual-result" if matched else "manual-result-mismatch"
+    return {**report, **matches, "outcome": outcome}, 0 if matched else 2
+
+
 PEER_CASES = {"happy", "later-turn"}
 WAKE_CASES = {"happy", "busy-race", "queue-only", "unknown", "stale", "manual"}
 
@@ -750,8 +789,17 @@ def main() -> int:
     check.add_argument(
         "--private-audit", action="store_true", help="include private identifiers and references"
     )
+    manual = commands.add_parser("manual-result", help="check a reported return against a marker")
+    manual.add_argument("receipt", type=Path, help="private assignment and return report")
+    manual.add_argument(
+        "fixture", type=Path, help="original directory with anchor.json and result.json"
+    )
 
     args = parser.parse_args()
+    if args.command == "manual-result":
+        result, status = manual_result(args.receipt, args.fixture)
+        print(json.dumps(result, indent=2))
+        return status
     if args.command == "check":
         result, status = check_file(args.file, private_audit=args.private_audit)
         print(json.dumps(result, indent=2))

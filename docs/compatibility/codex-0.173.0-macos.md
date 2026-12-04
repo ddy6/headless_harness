@@ -36,6 +36,12 @@ Use the operator's interactive terminal for launch and manual return. Metadata c
 
 The stable schema gives `turn/steer` an expected active turn ID. Its `turn/start` form requires a thread ID and input and exposes no conditional idle-writer reservation. A fresh server's history response also lacks the live writer signal observed in the terminal. A future adapter can qualify against the same competing-turn and first-inspection experiments.
 
+## Shared Unix socket observation
+
+On the same CLI version, two clients connected to a new app-server over a private Unix socket. Each completed a WebSocket handshake and initialized independently. The first started one ephemeral thread. Before any model turn, the second received `thread/started`, read the same thread by ID and found it in `thread/loaded/list`. Both clients saw idle. The experiment used an empty Codex home and a disposable work directory.
+
+This establishes that a second client can observe thread creation on the same server. The trial contained zero tool calls or writer races. Verifying the first handle inspection requires an ordered record from the original interactive terminal, including enough coverage to detect an earlier tool call. Automatic delivery still requires an atomic writer guard. [App-server protocol](https://developers.openai.com/codex/app-server/)
+
 ## Installed v0.0.1 prototype
 
 The clean candidate was built from Git SHA-256 commit `1f273e2a60b75f02b0a64bd832abdccd2d3e61961020d66639b4d806eeddd9dd`. The tested wheel was `headless_harness-0.0.1-py3-none-any.whl`, SHA-256 `51eec219a3d441868a18f3c05cdb48a3bd32b8283a257ff90a4b63080e31fe36`. Local CI passed 192 tests, and the same source passed hosted checks on Ubuntu with Python 3.11 and macOS with Python 3.12. [Candidate CI](https://github.com/ddy6/headless_harness/actions/runs/47255089432)

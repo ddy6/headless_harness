@@ -45,6 +45,24 @@ Primary automatic success (`exact-parent-return`) requires a delivered wake, a t
 
 Record `turn_started` with `cause: "operator"` for the actual operator-started return on the original parent, epoch and writer. The first operation must inspect the original owned job. An inspection after a recorded generation change is invalid. The checker reports `manual_inspection_observed` for this matching first action, and `job_inspection_result` separately. For a cycle with zero recorded push attempts the outcome is `manual-return`. If a push was attempted, the report retains its automatic disposition, count and receipt. A delivered receipt followed by manual recovery records `delivered-without-wake` when the native wake start is unobserved or `wake-without-inspection` when the automatic turn did not inspect the owned job. The summary's `turn_started` field tracks automatic wake starts.
 
+When the original terminal shows the final result but tool-call order is unavailable, use `manual-result`. Record the assignment when the job starts, then fill in the return using the actual report. Use a parent reference specific to that terminal session and generation. Store the receipt privately. The two handle values are strings because their identity is local to the originating shell session.
+
+```json
+{
+  "schema": 1,
+  "assignment": {"parent": "session-A-epoch-1", "handle": "123", "cycle": "cycle-1", "job": "marker-1"},
+  "return_report": {"parent": "session-A-epoch-1", "handle": "123", "job": "marker-1", "exit_code": 0}
+}
+```
+
+Pass the receipt and the original marker directory created by `wake_fixture.py`.
+
+```sh
+python3 tests/compatibility/evidence.py manual-result "$receipt_file" "$marker_directory"
+```
+
+The command reads the receipt, `anchor.json` and `result.json`. It compares the parent and handle reported by the operator, the cycle, the job, the reported exit and the finished marker. A match exits 0 and records `matching-manual-result`. A mismatch, missing file or malformed input exits 2. Output contains only fixed labels and booleans. The first inspection, child status check, wake and runtime identity each need separate evidence. Use a unique job ID and fresh directory for each intent.
+
 For the separate, authorized native experiment, the parent can start the benign marker job from its disposable fixture. The caller chooses a new path and a harmless job ID. The default delay is 90 seconds. The marker is created exclusively at completion and an existing file is preserved.
 
 ```sh
