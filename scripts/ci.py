@@ -1,0 +1,143 @@
+"""Run local and hosted checks, then smoke-test the distributable wheel."""
+
+import argparse
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+from venv import EnvBuilder
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def run(*args: str | Path, cwd: Path = ROOT) -> None:
+    print("+", *(str(arg) for arg in args), flush=True)
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    env.pop("PYTHONHOME", None)
+    subprocess.run(args, cwd=cwd, env=env, check=True)
+
+
+def check_doc_links(root: Path) -> None:
+    listing = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.md"],
+        cwd=root,
+    )
+    for item in filter(None, listing.split(b"\x00")):
+        page = root / os.fsdecode(item)
+        if not page.is_file():
+            continue
+        fenced = False
+        for number, line in enumerate(page.read_text(encoding="utf-8").splitlines(), 1):
+            if line.lstrip().startswith(("```", "~~~")):
+                fenced = not fenced
+                continue
+            if fenced:
+                continue
+            for match in re.finditer(r"\]\((?:<([^>]+)>|([^\s)]+))(?:\s+\"[^\"]*\")?\)", line):
+                target = urlsplit(match[1] or match[2])
+                if target.scheme or target.netloc or not target.path:
+                    continue
+                path = unquote(target.path)
+                base = root if path.startswith("/") else page.parent
+                dest = (base / path.lstrip("/")).resolve()
+                if not dest.is_relative_to(root) or not dest.exists():
+                    raise ValueError(f"{page.relative_to(root)}:{number}: missing repo link {path}")
+
+
+def project_version(root: Path, tag: str | None) -> str | None:
+    config = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    if "project" not in config:
+        if tag or "build-system" in config or (root / "src/harness").exists():
+            raise ValueError("Package or release checks require [project] with a version")
+        return None
+    version = config["project"].get("version")
+    if not isinstance(version, str) or not version:
+        raise ValueError("Declare a static project version for wheel verification")
+    if tag and (not re.fullmatch(r"v\d+\.\d+\.\d+", tag) or tag != f"v{version}"):
+        raise ValueError(f"Release tag {tag!r} must match project version {version!r}")
+    return version
+
+
+def smoke_wheel(root: Path, temp: Path, version: str) -> Path:
+    wheels = temp / "wheelhouse"
+    run(
+        sys.executable,
+        "-I",
+        "-m",
+        "pip",
+        "wheel",
+        "--no-deps",
+        "--no-build-isolation",
+        "--wheel-dir",
+        wheels,
+        root,
+        cwd=temp,
+    )
+    (wheel,) = wheels.glob("*.whl")
+    env = temp / "installed"
+    EnvBuilder(with_pip=True).create(env)
+    python = env / "bin/python"
+    run(python, "-I", "-m", "pip", "install", "--disable-pip-version-check", wheel, cwd=temp)
+    run(python, "-I", "-m", "pip", "check", cwd=temp)
+    name = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["name"]
+    run(
+        python,
+        "-I",
+        "-c",
+        "from importlib.metadata import version; import sys; "
+        "sys.exit(version(sys.argv[1]) != sys.argv[2])",
+        name,
+        version,
+        cwd=temp,
+    )
+    run(env / "bin/harness", "--help", cwd=temp)
+    return wheel
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--release-tag", help="verify vX.Y.Z and place the tested wheel in dist/")
+    args = parser.parse_args()
+    version = project_version(ROOT, args.release_tag)
+    if args.release_tag and subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT):
+        raise ValueError("Build a release candidate from a clean checkout")
+    run(sys.executable, "-I", "-m", "ruff", "format", "--check", ".")
+    run(sys.executable, "-I", "-m", "ruff", "check", ".")
+    run("git", "show", "--format=", "--check", "HEAD")
+    run("git", "diff", "--check", "HEAD", "--")
+    check_doc_links(ROOT)
+    run(sys.executable, "-I", "-m", "pytest", "-q")
+    if version is None:
+        print("Scaffold checks passed. Wheel checks start with the first package.")
+        return
+    with tempfile.TemporaryDirectory(prefix="harness-ci-") as scratch:
+        temp = Path(scratch)
+        source = ROOT
+        if args.release_tag:
+            source = temp / "source"
+            source.mkdir()
+            archive = temp / "source.tar"
+            run("git", "archive", "--format=tar", "-o", archive, "HEAD")
+            run("tar", "-xf", archive, "-C", source)
+        wheel = smoke_wheel(source, temp, version)
+        if args.release_tag:
+            dist = ROOT / "dist" / args.release_tag
+            dist.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(wheel, dist / wheel.name)
+            digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+            (dist / "SHA256SUMS").write_text(f"{digest}  {wheel.name}\n", encoding="utf-8")
+            print(f"Verified release candidate in {dist.relative_to(ROOT)}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f"CI failed: {error}")
