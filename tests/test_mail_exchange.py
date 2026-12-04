@@ -1,0 +1,401 @@
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from threading import Barrier
+
+import pytest
+
+from harness import dispatch, mail, store
+from harness.config import compile_config, preset_files
+
+DEPLOYMENT_ID = "mail-exchange-fixture"
+
+
+@dataclass(frozen=True)
+class Team:
+    directory: Path
+    engine: mail.Root
+    review: mail.Root
+
+    def connect(self, *, readonly=False):
+        return store.connect(self.directory, DEPLOYMENT_ID, readonly=readonly)
+
+
+def bind(db, alias, spec, directory):
+    reservation = store.reserve_launch(
+        db,
+        alias,
+        expected_epoch=0,
+        config_digest="fixture-spec",
+        role_revision=spec["role_revision"],
+        worktree=str(directory),
+        spec=spec,
+    )
+    return commit_binding(db, reservation, alias)
+
+
+def commit_binding(db, reservation, alias):
+    epoch = reservation["epoch"]
+    thread = f"fixture-{alias}-{epoch}"
+    store.launch_attempt(db, reservation)
+    store.commit_binding(
+        db,
+        reservation,
+        parent=thread,
+        endpoint=f"fixture-endpoint-{alias}",
+        policy={"source": "synthetic-fixture"},
+        children=[],
+    )
+    return mail.Root(reservation["lineage"], epoch, thread)
+
+
+def advance_fixture_epoch(db, root, alias):
+    """Stage the successor rows with SQLite because refresh belongs to S06."""
+    epoch = root.epoch + 1
+    reservation = {
+        "intent": store.new_id(),
+        "lineage": root.lineage,
+        "epoch": epoch,
+        "nonce": f"fixture-{alias}-successor",
+    }
+    with store.transaction(db):
+        previous = db.execute(
+            "SELECT id FROM launch_intents WHERE lineage=? AND epoch=?", (root.lineage, root.epoch)
+        ).fetchone()
+        db.execute(
+            "UPDATE generations SET phase='superseded' WHERE lineage=? AND epoch=?",
+            (root.lineage, root.epoch),
+        )
+        db.execute(
+            """INSERT INTO generations(lineage,epoch,phase,config_digest,role_revision,worktree)
+                    SELECT lineage,?,'reserved',config_digest,role_revision,worktree FROM generations
+                    WHERE lineage=? AND epoch=?""",
+            (epoch, root.lineage, root.epoch),
+        )
+        db.execute("UPDATE lineages SET epoch=? WHERE id=?", (epoch, root.lineage))
+        db.execute(
+            "INSERT INTO launch_intents VALUES(?,?,?,?, 'reserved')",
+            (reservation["intent"], root.lineage, epoch, store.fingerprint(reservation["nonce"])),
+        )
+        db.execute(
+            "INSERT INTO launch_specs SELECT ?,spec,cli_version FROM launch_specs WHERE intent=?",
+            (reservation["intent"], previous["id"]),
+        )
+    return commit_binding(db, reservation, alias)
+
+
+@pytest.fixture
+def team(tmp_path):
+    directory = tmp_path / "deployment"
+    directory.mkdir(mode=0o700)
+    store.initialize(directory, DEPLOYMENT_ID)
+    manifest = compile_config(preset_files("small-team"))
+    with store.connect(directory, DEPLOYMENT_ID) as db:
+        engine = bind(db, "engine", manifest["roots"]["engine"], tmp_path)
+        review = bind(db, "review", manifest["roots"]["review"], tmp_path)
+        mail.approve_roles(db, manifest["routes"]["by_role"])
+    return Team(directory, engine, review)
+
+
+def request(db, team, *, message_id="request-1", body=None, expires=None):
+    return mail.publish(
+        db,
+        team.directory,
+        team.engine,
+        to="review",
+        kind="decision",
+        body={"options": ["blue", "green"]} if body is None else body,
+        message_id=message_id,
+        expires=expires,
+    )
+
+
+def publish_reply(db, team, root, request_id):
+    return mail.publish(
+        db,
+        team.directory,
+        root,
+        to="engine",
+        kind="decision-reply",
+        body={"decision": "green"},
+        message_id=f"reply-{request_id}",
+        reply_to=request_id,
+    )
+
+
+def test_correlated_exchange_preserves_immutable_ids_and_deduplicates_replays(team):
+    with team.connect() as db:
+        assert [row["alias"] for row in mail.peers(db, "engine")] == ["review"]
+        outgoing = request(db, team)
+        assert (
+            outgoing["recipient"] == team.review.lineage
+            and outgoing["recipient_epoch"] == team.review.epoch
+        )
+        assert request(db, team) == outgoing
+        with pytest.raises(store.StateConflict, match="different request"):
+            request(db, team, body={"different": "payload"})
+        with pytest.raises(store.StateConflict, match="claim before reply"):
+            publish_reply(db, team, team.review, outgoing["id"])
+
+    with team.connect() as db:
+        incoming = mail.claim(db, team.review, outgoing["id"])
+        assert incoming["owner"] == team.review.thread
+        assert mail.claim(db, team.review, outgoing["id"]) is None
+        assert mail.read_claim(
+            db, team.directory, team.review, incoming["owner"], incoming["claim"]
+        ) == {"options": ["blue", "green"]}
+        assert mail.acknowledge(db, team.review, incoming["owner"], incoming["claim"])
+        requester = advance_fixture_epoch(db, team.engine, "engine")
+        reply = publish_reply(db, team, team.review, outgoing["id"])
+        assert reply["reply_to"] == outgoing["id"]
+        assert reply["recipient"] == outgoing["sender"] == requester.lineage
+        assert reply["recipient_epoch"] == requester.epoch
+        assert publish_reply(db, team, team.review, outgoing["id"]) == reply
+
+    with team.connect() as db:
+        incoming_reply = mail.claim(db, requester, reply["id"])
+        assert mail.read_claim(
+            db, team.directory, requester, incoming_reply["owner"], incoming_reply["claim"]
+        ) == {"decision": "green"}
+        assert mail.acknowledge(db, requester, incoming_reply["owner"], incoming_reply["claim"])
+        assert mail.claim(db, requester, reply["id"]) is None
+        assert db.execute("SELECT COUNT(*) FROM claims").fetchone()[0] == 2
+        assert db.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 2
+
+
+def test_distinct_connections_racing_claim_persist_only_one_owner(team):
+    with team.connect() as db:
+        envelope = request(db, team)
+    barrier = Barrier(2)
+
+    def compete():
+        barrier.wait(timeout=3)
+        with team.connect() as db:
+            return mail.claim(db, team.review, envelope["id"])
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        futures = [workers.submit(compete) for _ in range(2)]
+        outcomes = [future.result(timeout=7) for future in futures]
+    assert outcomes.count(None) == 1
+    winner = next(outcome for outcome in outcomes if outcome is not None)
+    with team.connect(readonly=True) as db:
+        receipt = db.execute(
+            "SELECT id,owner FROM claims WHERE message=?", (envelope["id"],)
+        ).fetchone()
+        assert dict(receipt) == {"id": winner["claim"], "owner": team.review.thread}
+
+
+@pytest.mark.parametrize("notice_before_refresh", [False, True])
+def test_pending_mail_crosses_recipient_epoch_but_notice_attempts_stay_pinned(
+    team, notice_before_refresh
+):
+    attempts = []
+
+    def send(reservation):
+        attempts.append(reservation)
+        return dispatch.NoticeReceipt(dispatch.NoticeOutcome.DELIVERED, "fixture-receipt")
+
+    with team.connect() as db:
+        envelope = request(db, team)
+    old_endpoint = dispatch.NoticeEndpoint(
+        team.review.thread, team.review.epoch, dispatch.EndpointState.IDLE
+    )
+    if notice_before_refresh:
+        assert (
+            mail.attempt_notice(
+                team.connect, team.engine, envelope["id"], old_endpoint, sender=send
+            ).outcome
+            is dispatch.NoticeOutcome.DELIVERED
+        )
+    with team.connect() as db:
+        successor = advance_fixture_epoch(db, team.review, "review")
+    assert (
+        mail.attempt_notice(
+            team.connect, team.engine, envelope["id"], old_endpoint, sender=send
+        ).outcome
+        is dispatch.NoticeOutcome.NOT_RESERVED
+    )
+    if notice_before_refresh:
+        new_endpoint = dispatch.NoticeEndpoint(
+            successor.thread, successor.epoch, dispatch.EndpointState.IDLE
+        )
+        assert (
+            mail.attempt_notice(
+                team.connect, team.engine, envelope["id"], new_endpoint, sender=send
+            ).outcome
+            is dispatch.NoticeOutcome.NOT_RESERVED
+        )
+    with team.connect() as db:
+        with pytest.raises(store.StateConflict, match="owns this binding"):
+            mail.claim(db, team.review, envelope["id"])
+        assert mail.claim(db, successor, envelope["id"])["owner"] == successor.thread
+        assert mail.inbox(db, "review")[0]["recipient_epoch"] == team.review.epoch
+        records = db.execute("SELECT parent,epoch FROM delivery_attempts").fetchall()
+        assert [tuple(row) for row in records] == (
+            [(team.review.thread, team.review.epoch)] if notice_before_refresh else []
+        )
+    assert len(attempts) == int(notice_before_refresh)
+
+
+def test_sender_epoch_change_holds_existing_claim_actions(team):
+    with team.connect() as db:
+        envelope = request(db, team)
+        claim = mail.claim(db, team.review, envelope["id"])
+        advance_fixture_epoch(db, team.engine, "engine")
+
+    with team.connect() as db:
+        for action in (
+            lambda: mail.read_claim(
+                db, team.directory, team.review, claim["owner"], claim["claim"]
+            ),
+            lambda: mail.acknowledge(db, team.review, claim["owner"], claim["claim"]),
+        ):
+            try:
+                outcome = action()
+            except store.StateConflict:
+                pass
+            else:
+                assert outcome is None or outcome is False
+        assert mail.inbox(db, "review")[0]["status"] in {"claimed", "held"}
+        assert (
+            db.execute("SELECT sender_epoch FROM claims WHERE id=?", (claim["claim"],)).fetchone()[
+                0
+            ]
+            == 1
+        )
+
+
+def test_successor_cannot_reply_against_unresolved_predecessor_claim(team):
+    with team.connect() as db:
+        envelope = request(db, team)
+        claim = mail.claim(db, team.review, envelope["id"])
+        successor = advance_fixture_epoch(db, team.review, "review")
+        with pytest.raises(store.StateConflict):
+            mail.read_claim(db, team.directory, successor, claim["owner"], claim["claim"])
+        assert mail.claim(db, successor, envelope["id"]) is None
+        with pytest.raises(store.StateConflict):
+            publish_reply(db, team, successor, envelope["id"])
+        assert mail.inbox(db, "engine") == []
+
+
+def test_revoked_request_route_holds_reply_even_with_reverse_route_approved(team):
+    with team.connect() as db:
+        envelope = request(db, team)
+        claim = mail.claim(db, team.review, envelope["id"])
+        mail.approve_roles(db, {"integrator": ["engineer"]})
+        with pytest.raises(store.StateConflict):
+            publish_reply(db, team, team.review, envelope["id"])
+        assert not mail.acknowledge(db, team.review, claim["owner"], claim["claim"])
+        assert mail.inbox(db, "review")[0]["status"] == "held"
+        assert mail.inbox(db, "engine") == []
+
+
+class SimulatedInterruption(BaseException):
+    """The process stops between the adapter action and its receipt write."""
+
+
+def test_interrupted_notice_preserves_unknown_reservation_and_never_sends_again(team):
+    calls = []
+    endpoint = dispatch.NoticeEndpoint(
+        team.review.thread, team.review.epoch, dispatch.EndpointState.IDLE
+    )
+
+    def interrupt(attempt):
+        calls.append(attempt.attempt_id)
+        with team.connect(readonly=True) as observer:
+            row = observer.execute(
+                "SELECT outcome FROM delivery_attempts WHERE id=?", (attempt.attempt_id,)
+            ).fetchone()
+            assert row["outcome"] == "unknown"
+        raise SimulatedInterruption
+
+    with team.connect() as db:
+        envelope = request(db, team)
+    with pytest.raises(SimulatedInterruption):
+        mail.attempt_notice(team.connect, team.engine, envelope["id"], endpoint, sender=interrupt)
+    result = mail.attempt_notice(
+        team.connect, team.engine, envelope["id"], endpoint, sender=interrupt
+    )
+    assert result.outcome is dispatch.NoticeOutcome.NOT_RESERVED
+    with team.connect() as db:
+        assert dict(db.execute("SELECT id,outcome FROM delivery_attempts").fetchone()) == {
+            "id": calls[0],
+            "outcome": "unknown",
+        }
+        assert mail.claim(db, team.review, envelope["id"]) is not None
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("state", "receipt", "expected", "attempts", "message_state"),
+    [
+        (dispatch.EndpointState.BUSY, None, dispatch.NoticeOutcome.BUSY, 0, "pending"),
+        (
+            dispatch.EndpointState.DISCONNECTED,
+            None,
+            dispatch.NoticeOutcome.DISCONNECTED,
+            0,
+            "pending",
+        ),
+        (dispatch.EndpointState.DENIED, None, dispatch.NoticeOutcome.DENIED, 0, "held"),
+        (
+            dispatch.EndpointState.IDLE,
+            dispatch.NoticeOutcome.DISCONNECTED,
+            dispatch.NoticeOutcome.DISCONNECTED,
+            1,
+            "pending",
+        ),
+        (
+            dispatch.EndpointState.IDLE,
+            dispatch.NoticeOutcome.DENIED,
+            dispatch.NoticeOutcome.DENIED,
+            1,
+            "held",
+        ),
+        (
+            dispatch.EndpointState.IDLE,
+            dispatch.NoticeOutcome.AMBIGUOUS,
+            dispatch.NoticeOutcome.AMBIGUOUS,
+            1,
+            "pending",
+        ),
+    ],
+)
+def test_transport_outcomes_keep_authorized_inbox_work_and_hold_policy_denials(
+    team, state, receipt, expected, attempts, message_state
+):
+    def send(attempt):
+        assert receipt is not None
+        return dispatch.NoticeReceipt(receipt, "fixture-transport-receipt")
+
+    with team.connect() as db:
+        envelope = request(db, team)
+    endpoint = dispatch.NoticeEndpoint(team.review.thread, team.review.epoch, state)
+    result = mail.attempt_notice(team.connect, team.engine, envelope["id"], endpoint, sender=send)
+    assert result.outcome is expected
+    with team.connect() as db:
+        rows = db.execute("SELECT outcome FROM delivery_attempts").fetchall()
+        assert len(rows) == attempts
+        if rows:
+            assert rows[0]["outcome"] == expected.value
+        assert mail.inbox(db, "review")[0]["status"] == message_state
+        claimed = mail.claim(db, team.review, envelope["id"])
+        assert (claimed is None) == (message_state == "held")
+
+
+def test_attachment_digest_is_private_and_checked_on_read(team):
+    body = {"private": "x" * mail.INLINE_LIMIT}
+    with team.connect() as db:
+        envelope = request(db, team, body=body)
+        summary = mail.inbox(db, "review")[0]
+        assert "inline" not in summary and "private" not in summary
+        attachment = team.directory / "attachments" / envelope["digest"]
+        original = attachment.read_bytes()
+        assert original.decode() == store.encoded(body)
+        claim = mail.claim(db, team.review, envelope["id"])
+        assert (
+            mail.read_claim(db, team.directory, team.review, claim["owner"], claim["claim"]) == body
+        )
+        attachment.write_bytes(original.replace(b"x", b"y", 1))
+        with pytest.raises(store.StateConflict, match="digest"):
+            mail.read_claim(db, team.directory, team.review, claim["owner"], claim["claim"])

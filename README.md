@@ -54,7 +54,7 @@ GitHub Actions invokes the same command on Ubuntu with Python 3.11 and macOS wit
 
 ## First prototype
 
-The first working prototype is **v0.0.1**. The exact wheel opened two independently observed interactive root sessions from linked worktrees on macOS. A duplicate launch returned a conflict and preserved both reservations. Binding and child READY remain unverified in the operator-only ledger. [Release source](https://github.com/ddy6/headless_harness/tree/v0.0.1) · [Prototype verification](docs/compatibility/codex-0.173.0-macos.md#installed-v001-prototype)
+The first working prototype is **v0.0.1**. The exact wheel opened two independently observed interactive root sessions from linked worktrees on macOS. A duplicate launch returned a conflict and preserved both reservations. Binding and child READY remain unverified in the operator-only ledger. [Release wheel and checksum](https://github.com/ddy6/headless_harness/releases/tag/v0.0.1) · [Prototype verification](docs/compatibility/codex-0.173.0-macos.md#installed-v001-prototype)
 
 To prepare the wheel for the prototype gate, run the local candidate build from the clean candidate commit.
 
@@ -63,3 +63,16 @@ To prepare the wheel for the prototype gate, run the local candidate build from 
 ```
 
 The candidate build checks that the proposed tag name matches the package version and writes the tested wheel and its SHA-256 checksum to `dist/v0.0.1/`. Use that exact wheel for the two-terminal test and record its digest. Verify hosted CI on the same commit before public distribution. If a later build produces a different digest, qualify that artifact before distribution.
+
+## Peer work on the development branch
+
+`harness peers` lists adopted roots, and `harness peers --from engine` shows the
+directional routes from an adopted engine seat. `harness inbox list [seat] --json`
+shows envelope metadata and claim status. Bodies stay in private deployment
+storage. Use `harness doctor --migrate` to upgrade an existing private ledger
+when your worktree has local configuration edits.
+
+Runtime publication, claim and acknowledgment require authenticated native
+actors. On the qualified operator-only topology those commands report
+`unavailable`. The SQLite exchange tests exercise delivery, interruption and
+recovery with fixture bindings.

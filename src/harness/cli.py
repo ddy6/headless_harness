@@ -6,9 +6,9 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from . import __version__, host, launch, store
-from .actor import ACTOR_MODE, ActorUnavailable
-from .config import compile_config, read_config
+from . import __version__, host, launch, mail, store
+from .actor import ACTOR_MODE, ActorUnavailable, require_actor
+from .config import compile_config, preset_files, read_config
 from .discovery import DiscoveryConflict, deployment_for, discover, rebind_deployment
 from .install import InstallConflict, install
 
@@ -70,14 +70,87 @@ def parser() -> argparse.ArgumentParser:
         "--host", action="store_true", help="inspect the local host and installed binary"
     )
     output_flag(doctor)
+    doctor.add_argument(
+        "--migrate", action="store_true", help="upgrade the registered private ledger"
+    )
+    peers = commands.add_parser("peers", help="inspect registered peers and directional routes")
+    peers.add_argument("--from", dest="source", help="show routes from a specific seat")
+    output_flag(peers)
+    send = (
+        commands.add_parser("mail", help="publish authenticated peer work")
+        .add_subparsers(dest="action", required=True)
+        .add_parser("send")
+    )
+    send.add_argument("--to", required=True)
+    send.add_argument("--kind", required=True)
+    send.add_argument("--file", required=True, type=Path)
+    send.add_argument("--id")
+    send.add_argument("--reply-to")
+    output_flag(send)
+    box = commands.add_parser("inbox", help="inspect and process peer work").add_subparsers(
+        dest="action", required=True
+    )
+    listing = box.add_parser("list", help="inspect envelope metadata")
+    listing.add_argument("alias", nargs="?")
+    listing.add_argument("--limit", type=int, default=100)
+    output_flag(listing)
+    for action, key in (("claim", "message_id"), ("ack", "claim_id")):
+        mutation = box.add_parser(action)
+        mutation.add_argument(key)
+        if action == "ack":
+            mutation.add_argument(
+                "--disposition", choices=("handled", "declined", "held"), default="handled"
+            )
+        output_flag(mutation)
     return cli
 
 
 def dispatch(args: argparse.Namespace) -> dict:
-    if args.command == "doctor":
+    if args.command == "doctor" and not args.migrate:
         return {"host": host.host_report()}
+    runtime_mail = args.command == "mail" or (args.command == "inbox" and args.action != "list")
+    if runtime_mail:
+        actor = require_actor()
     repo = discover(Path.cwd())
     project = repo.worktree
+    if runtime_mail:
+        deploy = deployment_for(repo)
+        if deploy is None:
+            raise store.StateConflict("The actor requires a registered deployment.")
+        with store.connect(deploy.directory, deploy.id) as db:
+            if args.action == "send":
+                with args.file.open("rb") as stream:
+                    raw = stream.read(mail.PAYLOAD_LIMIT + 1)
+                if len(raw) > mail.PAYLOAD_LIMIT:
+                    raise ValueError("Message exceeds the private payload limit.")
+                result = mail.publish(
+                    db,
+                    deploy.directory,
+                    actor,
+                    to=args.to,
+                    kind=args.kind,
+                    body=json.loads(raw),
+                    message_id=args.id,
+                    reply_to=args.reply_to,
+                )
+            elif args.action == "claim":
+                result = mail.claim(db, actor, args.message_id)
+            else:
+                result = mail.acknowledge(
+                    db, actor, actor.thread, args.claim_id, disposition=args.disposition
+                )
+            return {"result": result}
+    if args.command in {"doctor", "peers", "inbox"}:
+        deploy = deployment_for(repo)
+        if deploy is None:
+            raise store.StateConflict("Run harness init to register this deployment.")
+        if args.command == "doctor":
+            store.initialize(deploy.directory, deploy.id)
+            return {"deployment": deploy.id, "message": "Private ledger reconciled."}
+        with store.connect(deploy.directory, deploy.id, readonly=True) as db:
+            if args.command == "peers":
+                return {"peers": mail.peers(db, args.source)}
+            return {"messages": mail.inbox(db, args.alias, limit=args.limit)}
     if args.command in {"status", "root"}:
         return launch.roster(repo, recover_status=args.command == "status")
     if args.command == "launch":
@@ -95,6 +168,10 @@ def dispatch(args: argparse.Namespace) -> dict:
         if not args.dry_run:
             deploy = deployment_for(repo, create=True)
             store.initialize(deploy.directory, deploy.id)
+            with store.connect(deploy.directory, deploy.id) as db:
+                mail.approve_roles(
+                    db, compile_config(preset_files(args.template))["routes"]["by_role"]
+                )
         return {
             **result,
             "deployment": deploy.id if deploy else None,
@@ -137,6 +214,24 @@ def render(payload: dict, machine: bool) -> None:
                 file=stream,
             )
         print(f"Return: {payload['wake_mode']}   Jobs: {payload['job_mode']}", file=stream)
+    if "result" in payload:
+        print(json.dumps(payload["result"], sort_keys=True), file=stream)
+    for group in ("peers", "messages"):
+        if group in payload:
+            if not payload[group]:
+                print(f"No {group}.", file=stream)
+            for row in payload[group]:
+                print(
+                    "  ".join(
+                        str(row[k])
+                        for k in (
+                            ("alias", "lineage", "availability")
+                            if group == "peers"
+                            else ("id", "kind", "sender", "recipient", "status")
+                        )
+                    ),
+                    file=stream,
+                )
     if "argv" in payload:
         print(f"{payload['alias']} in {payload['worktree']}", file=stream)
         spec = payload["resolved"]

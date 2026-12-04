@@ -13,6 +13,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import __version__
+from .mail_schema import SCHEMA as MAIL_SCHEMA
 
 
 class StateConflict(ValueError):
@@ -62,6 +63,7 @@ MIGRATIONS = (
             intent TEXT PRIMARY KEY REFERENCES launch_intents(id),
             spec TEXT NOT NULL, cli_version TEXT)""",
     ),
+    MAIL_SCHEMA,
 )
 
 
@@ -266,7 +268,7 @@ def _connection(directory: Path, deployment_id: str, *, readonly: bool):
         wal = path.with_name(path.name + "-wal")
         if wal.exists() and wal.stat().st_size:
             raise UnresolvedEffect(
-                "The ledger has a pending WAL checkpoint. Run harness init to reconcile it."
+                "The ledger has a pending WAL checkpoint. Run harness doctor --migrate to reconcile it."
             )
     uri = path.as_uri() + ("?mode=ro&immutable=1" if readonly else "?mode=rw")
     with closing(sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)) as db:
@@ -274,7 +276,7 @@ def _connection(directory: Path, deployment_id: str, *, readonly: bool):
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("PRAGMA busy_timeout=5000")
         if db.execute("PRAGMA user_version").fetchone()[0] != len(MIGRATIONS):
-            raise StateConflict("Run harness init to reconcile the database schema.")
+            raise StateConflict("Run harness doctor --migrate to reconcile the database schema.")
         ids = db.execute("SELECT id FROM deployment").fetchall()
         if [row["id"] for row in ids] != [deployment_id]:
             raise StateConflict("The registered deployment does not match this database.")

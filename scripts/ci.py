@@ -163,6 +163,10 @@ def verify_config_cli(cli: Path, temp: Path, version: str) -> None:
         raise ValueError("Installed CLI could not read back the team roles")
     if any(row["action"] != "unchanged" for row in command("init")["files"]):
         raise ValueError("Installed CLI rewrote an unchanged team")
+    if command("peers")["peers"] or command("inbox", "list")["messages"]:
+        raise ValueError("A new deployment has unexpected peer or mail records")
+    command("inbox", "claim", "fixture", expected=4)
+    command("mail", "send", "--to", "review", "--kind", "review", "--file", "absent", expected=4)
     roster = command("root", "list")
     if set(roster["roots"]) != {"engine", "review"}:
         raise ValueError("Installed root list did not show both seats")
