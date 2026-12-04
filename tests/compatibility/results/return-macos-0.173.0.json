@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "source": "native-observation",
+  "mode": "manual",
+  "seats": 2,
+  "guard_trial": {
+    "notices_submitted": 1,
+    "notice_delivered_in_existing_human_turn": true,
+    "automatic_idle_only_return_permitted": false
+  },
+  "marker_jobs_finished": 2,
+  "observed_direct_waits_to_bound_child": 2,
+  "exact_parent_zero_time_idle_checks": 2,
+  "wake_attempts": 0,
+  "matching_manual_results_reported": 2,
+  "independently_verified_first_inspections": 0,
+  "due_check_lateness_ms": [
+    9810,
+    5476
+  ],
+  "ordered_seats": [
+    "engine",
+    "review"
+  ],
+  "native_audit_sha256": "615b04b0b8b5b65e18449f2243500ce38bfcc6ea2fc877984e8f96c2ef195001"
+}

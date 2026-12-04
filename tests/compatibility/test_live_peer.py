@@ -1,8 +1,9 @@
 import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from os import environ
 from pathlib import Path
-from subprocess import run
+from subprocess import DEVNULL, PIPE, run
 from sys import executable
 from threading import Barrier
 
@@ -11,13 +12,17 @@ import pytest
 from . import live_peer
 
 
-@pytest.fixture
-def mailbox(tmp_path):
+def create_mailbox(tmp_path, intent):
     directory = tmp_path / "private"
     directory.mkdir(mode=0o700)
     path = directory / "peer.sqlite"
-    live_peer.initialize(path, "test-intent", "root-engine", "root-review")
+    live_peer.initialize(path, intent, "root-engine", "root-review")
     return path
+
+
+@pytest.fixture
+def mailbox(tmp_path):
+    return create_mailbox(tmp_path, "test-intent")
 
 
 def as_seat(monkeypatch, mailbox, seat, step, **kwargs):
@@ -168,3 +173,101 @@ def test_cli_applies_context_check(mailbox, monkeypatch):
     monkeypatch.setenv("CODEX_THREAD_ID", "root-engine")
     accepted = run(command, capture_output=True, text=True, check=True)
     assert json.loads(accepted.stdout)["event"]["seat"] == "engine"
+
+
+def run_peer_process(mailbox, seat, step, *options, drop_receipt=False, check=True):
+    driver = Path(__file__).with_name("live_peer.py")
+    return run(
+        [executable, driver, "--db", mailbox, step, "--seat", seat, *options],
+        env={**environ, "CODEX_THREAD_ID": f"root-{seat}"},
+        stdout=DEVNULL if drop_receipt else PIPE,
+        stderr=PIPE,
+        text=True,
+        timeout=8,
+        check=check,
+    )
+
+
+def test_review_process_can_leave_before_claim_and_cannot_reclaim_after_commit(mailbox):
+    run_peer_process(mailbox, "engine", "join", "--turn-id", "turn-engine")
+    run_peer_process(mailbox, "review", "join", "--turn-id", "turn-review")
+    parked = run_peer_process(mailbox, "review", "claim", "--turn-id", "turn-review")
+    assert json.loads(parked.stdout)["state"] == "pending"
+    assert [event["step"] for event in live_peer.inspect(mailbox)["events"]] == ["join", "join"]
+
+    run_peer_process(mailbox, "engine", "publish", "--turn-id", "turn-engine")
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        claims = [
+            workers.submit(
+                run_peer_process,
+                mailbox,
+                "review",
+                "claim",
+                "--turn-id",
+                "turn-review",
+                "--wait",
+                "1",
+            )
+            for _ in range(2)
+        ]
+        responses = [json.loads(claim.result().stdout) for claim in claims]
+    observed = next(response for response in responses if response["state"] == "recorded")
+    retry = next(response for response in responses if response["state"] == "already-recorded")
+    assert observed["request"] == live_peer.REQUEST
+    assert retry == {"state": "already-recorded", "step_id": observed["event"]["step_id"]}
+
+    other_turn = run_peer_process(
+        mailbox, "review", "claim", "--turn-id", "turn-review-changed", check=False
+    )
+    assert other_turn.returncode == 2
+    assert json.loads(other_turn.stdout)["state"] == "error"
+    ledger = live_peer.inspect(mailbox)["events"]
+    assert [event for event in ledger if event["step"] == "claim"] == [observed["event"]]
+
+
+@pytest.mark.parametrize("lost_step", ["publish", "claim", "reply", "consume"])
+def test_commit_with_lost_output_can_be_reconciled_by_step_id_in_a_separate_intent(
+    tmp_path, lost_step
+):
+    intent = f"lost-{lost_step}"
+    mailbox = create_mailbox(tmp_path, intent)
+    dialogue = [
+        ("engine", "join", ()),
+        ("review", "join", ()),
+        ("engine", "publish", ()),
+        ("engine", "progress", ()),
+        ("review", "claim", ()),
+        ("review", "reply", ("--choice", "green")),
+        ("engine", "consume", ()),
+    ]
+    for seat, step, options in dialogue:
+        options += ("--turn-id", f"turn-{seat}")
+        if step == lost_step:
+            lost = run_peer_process(mailbox, seat, step, *options, drop_receipt=True)
+            assert lost.stdout is None
+            before = live_peer.inspect(mailbox)["events"]
+            replay = run_peer_process(mailbox, seat, step, *options)
+            assert json.loads(replay.stdout) == {
+                "state": "already-recorded",
+                "step_id": f"{intent}:{seat}:{step}",
+            }
+            assert live_peer.inspect(mailbox)["events"] == before
+        else:
+            completed = run_peer_process(mailbox, seat, step, *options)
+            assert json.loads(completed.stdout)["state"] == "recorded"
+
+    result = live_peer.inspect(mailbox)
+    assert result["intent_id"] == intent
+    events = result["events"]
+    assert [event["step"] for event in events] == [
+        "join",
+        "join",
+        "publish",
+        "progress",
+        "claim",
+        "decision",
+        "reply",
+        "consume",
+    ]
+    assert events[-2]["message_id"] == events[-1]["message_id"] == f"{intent}:reply"
+    assert events[-2]["request_id"] == events[-1]["request_id"] == f"{intent}:request"

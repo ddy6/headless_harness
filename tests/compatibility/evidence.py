@@ -444,8 +444,15 @@ def evaluate_wake(trace: Trace) -> Record:
         require(
             receipt_outcome not in {"busy", "denied", "rejected"}, "turn contradicts wake receipt"
         )
+    automatic_inspection = False
+    manual_inspection = False
+    inspection_result = None
     if inspected is not None:
         require(text(inspected.data, "job_id") == job, "inspection addressed the wrong job")
+        require(
+            changed is None or inspected.index < changed.index,
+            "inspection used a superseded parent generation",
+        )
         require(number(inspected.data, "operation_index", 1) == 1, "job inspection must be first")
         require(
             not any(
@@ -456,11 +463,22 @@ def evaluate_wake(trace: Trace) -> Record:
             ),
             "job inspection followed another operation in its turn",
         )
-        if returned is not None:
-            require(
-                before[inspected.index] == returned.data["turn_id"],
-                "inspection was in the wrong turn",
-            )
+        inspection_turn = next(
+            event for event in starts if event.data["turn_id"] == before[inspected.index]
+        )
+        automatic_inspection = inspection_turn is returned
+        manual_inspection = inspection_turn.data.get("cause") == "operator"
+        require(
+            returned is None or automatic_inspection or manual_inspection,
+            "inspection was in the wrong turn",
+        )
+        inspection_result = (
+            text(inspected.data, "result") if "result" in inspected.data else "unverified"
+        )
+        require(
+            inspection_result in {"recovered", "failed", "unverified"},
+            "unsupported job inspection result",
+        )
     if closed is not None:
         require(
             inspected is not None and inspected.index < closed.index,
@@ -469,20 +487,30 @@ def evaluate_wake(trace: Trace) -> Record:
 
     turn_started_late = returned is not None and returned.at_ms >= expiry
     job_inspected_late = inspected is not None and inspected.at_ms >= expiry
-    if turn_started_late or (attempted is not None and job_inspected_late):
+    delivered_inspection = automatic_inspection and receipt_outcome == "delivered"
+    if turn_started_late or (automatic_inspection and job_inspected_late):
         outcome = "late-return"
-    elif returned is not None and receipt_outcome == "delivered" and closed is not None:
+    elif delivered_inspection and inspection_result != "recovered":
+        outcome = (
+            "automatic-inspection-failed"
+            if inspection_result == "failed"
+            else "automatic-result-unverified"
+        )
+    elif delivered_inspection and closed is not None:
         competing = any(parent_end.index < event.index < returned.index for event in starts)
         require(not competing, "automatic return had an intervening parent turn")
         outcome = "exact-parent-return"
-    elif inspected is not None and returned is None:
-        outcome = "manual-return"
     elif receipt_outcome in {"busy", "queued", "denied", "rejected"}:
         outcome = {"busy": "busy-race", "queued": "queue-only"}.get(
             receipt_outcome, receipt_outcome
         )
     elif attempted is not None and receipt_outcome in {None, "unknown"}:
         outcome = "unknown-return"
+    elif manual_inspection:
+        if attempted is None:
+            outcome = "manual-return"
+        else:
+            outcome = "delivered-without-wake" if returned is None else "wake-without-inspection"
     elif status in {"busy", "stale", "unknown"}:
         outcome = f"status-{status}"
     else:
@@ -496,6 +524,8 @@ def evaluate_wake(trace: Trace) -> Record:
         "receipt_id": receipt.data["receipt_id"] if receipt is not None else None,
         "turn_started": returned is not None,
         "job_inspected": inspected is not None,
+        "manual_inspection_observed": manual_inspection,
+        "job_inspection_result": inspection_result,
         "turn_started_late": turn_started_late,
         "job_inspected_late": job_inspected_late,
     }
@@ -540,6 +570,8 @@ def public_summary(audit: Record) -> Record:
         "receipt",
         "turn_started",
         "job_inspected",
+        "manual_inspection_observed",
+        "job_inspection_result",
         "turn_started_late",
         "job_inspected_late",
     )
@@ -571,7 +603,7 @@ def check_file(path: Path, *, private_audit: bool) -> tuple[Record, int]:
 
 
 PEER_CASES = {"happy", "later-turn"}
-WAKE_CASES = {"happy", "busy-race", "queue-only", "unknown", "stale"}
+WAKE_CASES = {"happy", "busy-race", "queue-only", "unknown", "stale", "manual"}
 
 
 def example_trace(scenario: str, git_format: str, case: str = "happy") -> Record:
@@ -643,14 +675,15 @@ def example_trace(scenario: str, git_format: str, case: str = "happy") -> Record
         append("turn_ended", 2, turn_id="turn-A1")
         if case == "stale":
             append("generation_changed", 89999, new_epoch=2, new_root_id="root-A-successor")
-        append(
-            "status_checked",
-            90000,
-            outcome="stale" if case == "stale" else "idle",
-            timeout_ms=0,
-            **cycle,
-            **clock,
-        )
+        if case != "manual":
+            append(
+                "status_checked",
+                90000,
+                outcome="stale" if case == "stale" else "idle",
+                timeout_ms=0,
+                **cycle,
+                **clock,
+            )
         if case == "busy-race":
             append(
                 "turn_started",
@@ -659,18 +692,18 @@ def example_trace(scenario: str, git_format: str, case: str = "happy") -> Record
                 writer_id="writer-A",
                 cause="operator",
             )
-        if case != "stale":
+        if case not in {"stale", "manual"}:
             append("wake_attempted", 90002, writer_guard=True, **cycle)
-        if case not in {"unknown", "stale"}:
+        if case not in {"unknown", "stale", "manual"}:
             outcome = {"busy-race": "busy", "queue-only": "queued"}.get(case, "delivered")
             append("wake_receipt", 90003, receipt_id="transport-1", outcome=outcome, **cycle)
-        if case == "happy":
+        if case in {"happy", "manual"}:
             append(
                 "turn_started",
                 90004,
                 turn_id="turn-A2",
                 writer_id="writer-A",
-                cause="wake",
+                cause="wake" if case == "happy" else "operator",
                 cycle_id="cycle-1",
             )
             append(
@@ -680,6 +713,7 @@ def example_trace(scenario: str, git_format: str, case: str = "happy") -> Record
                 cycle_id="cycle-1",
                 job_id="marker-1",
                 operation_index=1,
+                result="recovered",
             )
             append("wait_closed", 90006, cycle_id="cycle-1")
 

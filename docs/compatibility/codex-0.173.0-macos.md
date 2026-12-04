@@ -12,8 +12,27 @@ The test used macOS 26.2 on arm64, Apple Git 2.50.1, a disposable SHA-256 reposi
 | Message from an outside controller | Both fixture roots received the kickoff. The engine held the requested mailbox operation for operator authorization. Review declined an assignment outside its startup scope. The mailbox contained zero events for this intent. |
 | In-turn request and reply | Observed on a fresh operator-started fixture intent. The operator started each turn independently. Both original turns were active at publication. Review claimed once, chose green and published a correlated reply. Engine recorded independent work after publication and consumed that reply once in its original turn. There was no operator relay or wake. The reply had already been published when engine recorded its independent progress. |
 | Authenticated actor and exclusive writer | Unqualified. The cooperative fixture checks a shell-provided thread hint against a registered seat. Native observations corroborate the tested turns. A privileged product mutation needs an authenticated channel and loaded-policy proof. |
+| Delivery after a competing human turn starts | The controller sampled the review parent idle. The human then started a turn and authorized one no-op notice. The controller observed the turn active, sent the notice once and received a success receipt before the turn ended. The same turn contains the incoming delegation and the terminal's acknowledgment. This adapter can deliver into an active human turn. Automatic idle-only return is disabled on this topology. |
+| WAIT and manual return | Each original parent started one 90-second marker job, assigned its own bound child and ended its turn. Each child verified the boot UUID, reached the monotonic deadline and sampled its exact parent idle once, with zero automatic pushes. After the operator returned, both parents reported their original shell session, exit 0 and matching finished marker. The operator saw the final results. The exported native turns omit the handle-inspection tool call, so first-operation order remains unverified for both. |
 
 The request was claimed about 11 ms after publication. Engine consumed the reply about 11 seconds after review published it. These are observations of this single run. The export carries the digest of the private input for reconciliation. [Redacted peer result](../../tests/compatibility/results/peer-macos-0.173.0.json)
+
+The engine child's due check started about 9.8 seconds after its deadline and the review child's about 5.5 seconds after its deadline. Both fell within their original expiry. The timings use each job's captured wall/monotonic anchor and the native status-call timestamp. [Redacted return result](../../tests/compatibility/results/return-macos-0.173.0.json)
+
+## Supported scope for this build
+
+Use the operator's interactive terminal for launch and manual return. Metadata can corroborate the observations above. Privileged runtime actions need additional host capabilities.
+
+| Operation | Scope and evidence required for broader support |
+| --- | --- |
+| Launch, reserve, inspect | The local launcher can replace itself with the normal interactive client and hold a per-seat advisory lock. Keep a production reservation visible as unverified until its actor, writer and loaded policy can be independently bound. |
+| Peer work and handler selection | Two operator-authorized turns exercised a cooperative inbox. Production dispatch, role fallbacks, demand slots, a third adopted root and pickup across a refresh need authenticated bindings and claims fenced to the current generation. The two-seat result only covers the original turns. |
+| Exact-parent return | A bounded native WAIT and zero-time check worked in both seats. Use manual re-entry on this adapter. Enabling automatic return requires an authenticated caller, a delivery operation that atomically refuses a competing writer, and a trace connecting a successful return to its first owned inspection. |
+| Refresh, resume, retire | The generated protocol advertises thread start, resume and fork. Native ownership transfer, alias reuse and predecessor fencing across a Harness refresh are untested. Resume and fork alone supply no handoff receipt. |
+| Close or archive | The protocol advertises archive, unarchive and close notifications. The fixture did not exercise an owner-verified terminal closure. Keep closure and capacity release unverified. |
+| Durable job control | Two jobs completed in their original sessions. The app-server command protocol scopes process handles to a connection. Control across a successor requires the same fenced controller, workload and grants, with the predecessor unable to act. Keep these jobs session-local. |
+
+The stable schema gives `turn/steer` an expected active turn ID. Its `turn/start` form requires a thread ID and input and exposes no conditional idle-writer reservation. A fresh server's history response also lacks the live writer signal observed in the terminal. A future adapter can qualify against the same competing-turn and first-inspection experiments.
 
 ### Reproduce the setup
 
@@ -27,3 +46,5 @@ python3 tests/compatibility/host_probe.py handshake /path/to/new-fixture
 In two ordinary terminals, run `python3 tests/compatibility/terminal_seat.py /path/to/new-fixture engine` and the same command with `review`. Let the operator authorize subsequent test work in those terminals. The pre-exec receipt and seat lock describe the local launcher. Verify native launch and READY separately.
 
 Use the [live peer fixture](../../tests/compatibility/live_peer.md) for the disposable exchange and the [evidence checker](../../tests/compatibility/README.md) for the event trace. Raw receipts belong in private run storage. Synthetic checker examples exercise the validator independently of native observations.
+
+The [return experiment](../../tests/compatibility/live_wake.md) covers the separate competing-turn probe and inspection of a timed job in its original terminal.

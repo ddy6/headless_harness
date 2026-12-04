@@ -7,7 +7,7 @@ from sys import executable
 import pytest
 
 from . import marker_job
-from .evidence import EvidenceError, evaluate, example_trace
+from .evidence import EvidenceError, evaluate, example_trace, public_summary
 
 
 def event(trace, name):
@@ -30,6 +30,7 @@ def duplicate(trace, name):
         ("wake", "queue-only", "queue-only"),
         ("wake", "unknown", "unknown-return"),
         ("wake", "stale", "status-stale"),
+        ("wake", "manual", "manual-return"),
     ],
 )
 def test_synthetic_cases_are_separate_from_witnessed_evidence(git_format, scenario, case, expected):
@@ -205,6 +206,55 @@ def test_wake_receipt_cannot_stand_in_for_turn_or_job_inspection():
     assert result["outcome"] == "incomplete"
 
 
+@pytest.mark.parametrize(
+    ("inspection_result", "expected"),
+    [
+        (None, "automatic-result-unverified"),
+        ("unverified", "automatic-result-unverified"),
+        ("failed", "automatic-inspection-failed"),
+    ],
+)
+def test_automatic_first_inspection_requires_a_recovered_result_for_primary_success(
+    inspection_result, expected
+):
+    trace = example_trace("wake", "sha256")
+    inspection = event(trace, "job_inspected")
+    if inspection_result is None:
+        del inspection["result"]
+    else:
+        inspection["result"] = inspection_result
+    audit = evaluate(trace)
+    summary = public_summary(audit)
+    assert summary["outcome"] == expected
+    assert summary["receipt"] == "delivered"
+    assert summary["turn_started"] and summary["job_inspected"]
+    assert summary["job_inspection_result"] == (inspection_result or "unverified")
+    assert not summary["primary_pattern_complete"]
+    assert not summary["manual_inspection_observed"]
+
+
+def test_default_wake_demo_records_recovery_and_wait_closure(tmp_path):
+    checker = Path(__file__).with_name("evidence.py")
+    generated = run(
+        [executable, checker, "demo", "wake"], capture_output=True, text=True, check=True
+    )
+    trace = json.loads(generated.stdout)
+    assert event(trace, "job_inspected")["result"] == "recovered"
+    path = tmp_path / "wake.json"
+    path.write_text(generated.stdout, encoding="utf-8")
+    observed = run([executable, checker, "check", path], capture_output=True, text=True, check=True)
+    summary = json.loads(observed.stdout)
+    assert summary["outcome"] == "exact-parent-return"
+    assert summary["primary_pattern_complete"]
+    assert summary["job_inspection_result"] == "recovered"
+
+    trace["events"].remove(event(trace, "wait_closed"))
+    incomplete = evaluate(trace)
+    assert incomplete["outcome"] == "incomplete"
+    assert incomplete["job_inspection_result"] == "recovered"
+    assert not incomplete["primary_pattern_complete"]
+
+
 @pytest.mark.parametrize("turn_late", [False, True])
 def test_timely_push_with_late_return_stays_reconcilable(turn_late):
     trace = example_trace("wake", "sha256")
@@ -243,6 +293,124 @@ def test_wake_needs_owned_inspection_as_first_reentry_operation():
     del trace["events"][-3:-1]
     with pytest.raises(EvidenceError, match="closed before owned inspection"):
         evaluate(trace)
+
+
+@pytest.mark.parametrize("result", [None, "failed", "recovered"])
+def test_manual_first_inspection_and_result_are_separate(result):
+    trace = example_trace("wake", "sha256", "manual")
+    inspection = event(trace, "job_inspected")
+    if result is None:
+        del inspection["result"]
+    else:
+        inspection["result"] = result
+    audit = evaluate(trace)
+    assert audit["outcome"] == "manual-return"
+    assert audit["manual_inspection_observed"]
+    assert audit["job_inspected"]
+    assert audit["job_inspection_result"] == (result or "unverified")
+    assert not audit["turn_started"]
+    assert not audit["primary_pattern_complete"]
+
+
+def test_manual_inspection_requires_known_operator_cause_for_qualification():
+    trace = example_trace("wake", "sha256", "manual")
+    operator_turn = next(entry for entry in trace["events"] if entry.get("cause") == "operator")
+    del operator_turn["cause"]
+    result = evaluate(trace)
+    assert result["outcome"] == "incomplete"
+    assert result["job_inspected"]
+    assert not result["manual_inspection_observed"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "reason"),
+    [
+        ("root_id", "different-root", "wrong root"),
+        ("epoch", 2, "stale epoch"),
+        ("writer_id", "different-writer", "competing writer"),
+    ],
+)
+def test_manual_operator_turn_matches_original_binding(field, value, reason):
+    trace = example_trace("wake", "sha256", "manual")
+    operator_turn = next(entry for entry in trace["events"] if entry.get("cause") == "operator")
+    operator_turn[field] = value
+    with pytest.raises(EvidenceError, match=reason):
+        evaluate(trace)
+
+
+def test_manual_inspection_rejects_prior_operation_or_superseded_parent():
+    trace = example_trace("wake", "sha256", "manual")
+    inspection = event(trace, "job_inspected")
+    prior = {**inspection, "event": "operation"}
+    trace["events"].insert(trace["events"].index(inspection), prior)
+    with pytest.raises(EvidenceError, match="followed another operation"):
+        evaluate(trace)
+    trace["events"].remove(prior)
+
+    changed = event(example_trace("wake", "sha256", "stale"), "generation_changed")
+    trace["events"].insert(4, changed)
+    with pytest.raises(EvidenceError, match="superseded parent generation"):
+        evaluate(trace)
+
+
+@pytest.mark.parametrize(
+    ("receipt", "expected"),
+    [
+        ("busy", "busy-race"),
+        ("queued", "queue-only"),
+        ("denied", "denied"),
+        ("rejected", "rejected"),
+        ("unknown", "unknown-return"),
+        (None, "unknown-return"),
+        ("delivered", "delivered-without-wake"),
+    ],
+)
+def test_manual_recovery_preserves_prior_automatic_disposition(receipt, expected):
+    trace = example_trace("wake", "sha256", "busy-race" if receipt == "busy" else "queue-only")
+    attempt_receipt = event(trace, "wake_receipt")
+    if receipt is None:
+        trace["events"].remove(attempt_receipt)
+    else:
+        attempt_receipt["outcome"] = receipt
+    manual_events = example_trace("wake", "sha256", "manual")["events"][4:]
+    if receipt == "busy":
+        manual_events = manual_events[1:]
+        manual_events[0]["turn_id"] = "turn-A-human"
+    manual_events[-2]["at_ms"] = 110001
+    manual_events[-1]["at_ms"] = 110002
+    trace["events"].extend(manual_events)
+
+    audit = evaluate(trace)
+    assert audit["outcome"] == expected
+    assert audit["receipt_id"] == ("transport-1" if receipt else None)
+    assert audit["manual_inspection_observed"]
+    assert audit["job_inspected_late"]
+    report = public_summary(audit)
+    assert report["receipt"] == receipt
+    assert report["push_attempts"] == 1
+    assert report["manual_inspection_observed"]
+    assert report["job_inspection_result"] == "recovered"
+    assert "transport-1" not in json.dumps(report)
+
+
+def test_manual_inspection_after_automatic_turn_keeps_incomplete_automatic_outcome():
+    trace = example_trace("wake", "sha256")
+    automatic_start = next(entry for entry in trace["events"] if entry.get("cause") == "wake")
+    trace["events"] = trace["events"][: trace["events"].index(automatic_start) + 1]
+    trace["events"].append({**automatic_start, "event": "turn_ended", "at_ms": 90005})
+    manual_events = example_trace("wake", "sha256", "manual")["events"][4:]
+    for entry in manual_events:
+        entry["at_ms"] += 2
+        if "turn_id" in entry:
+            entry["turn_id"] = "turn-A-human"
+    trace["events"].extend(manual_events)
+
+    audit = evaluate(trace)
+    assert audit["outcome"] == "wake-without-inspection"
+    assert audit["turn_started"]
+    assert audit["manual_inspection_observed"]
+    assert audit["receipt"] == "delivered"
+    assert not audit["primary_pattern_complete"]
 
 
 def test_offline_cli_round_trip(tmp_path):
