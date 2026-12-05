@@ -48,6 +48,28 @@ def test_launch_preview_creates_no_files_and_redacts_instructions(project, monke
     assert json.loads(capsys.readouterr().out)["roots"]["engine"]["phase"] == "unlaunched"
 
 
+def test_one_seat_status_reports_only_requested_scope(project, monkeypatch, capsys):
+    monkeypatch.setattr(launch.host, "host_report", lambda: pytest.fail("status contacted Codex"))
+    assert main(["status", "review", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert not {"roots", "held", "pending_returns", "pending_transitions"} & result.keys()
+    assert (result["actor_mode"], result["wake_mode"], result["job_mode"]) == (
+        "operator-only",
+        "manual",
+        "session-local",
+    )
+    seat = result["seat"]
+    assert seat["alias"] == "review" and seat["phase"] == "unlaunched" and seat["epoch"] is None
+    assert seat["settings_source"] == "configuration"
+    assert set(seat["startup_slots"]) == {"reviewer", "relay"}
+    assert main(["status", "review"]) == 0
+    output = capsys.readouterr().out
+    assert "gpt-6.2-astra" in output and "high (configuration)" in output
+    assert "relay (communicator): unverified (0/1 recorded)" in output
+    assert main(["status", "unknown", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["category"] == "validation"
+
+
 def test_other_clone_cannot_take_seat(project, tmp_path, capsys):
     foreign = tmp_path / "foreign"
     subprocess.run(["git", "init", "-q", foreign], check=True)
@@ -91,6 +113,8 @@ def test_definite_exec_failure_can_retry_without_reusing_uncertain_attempt(
     assert main(["status", "--json"]) == 0
     engine = json.loads(capsys.readouterr().out)["roots"]["engine"]
     assert engine["epoch"] == 2 and engine["binding"] == "unverified"
+    assert main(["status", "engine", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["seat"] == engine
     assert (
         engine["launch_state"] == "attempted"
         and engine["startup_slots"]["reviewer"]["ready"] == "unverified"

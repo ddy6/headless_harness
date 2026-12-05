@@ -149,6 +149,7 @@ def _startup_packet(spec: Mapping, role_paths: Mapping, alias: str) -> dict:
     if type(cap) is not int or cap < 0 or not isinstance(slots, Mapping):
         raise ValueError("Launch spec needs slots and a nonnegative native_slot_cap")
     startup = []
+    reader = [sys.executable, "-I", str(Path(__file__).resolve().with_name("__main__.py"))]
     planned = 0
     for name, slot in slots.items():
         _token(name, "slot name", _ROLE_NAME)
@@ -174,10 +175,7 @@ def _startup_packet(spec: Mapping, role_paths: Mapping, alias: str) -> dict:
                     "instruction_path": instructions,
                     "instruction_sha256": spec.get("instruction_digests", {}).get(child_role),
                     "parent_read_argv": [
-                        sys.executable,
-                        "-I",
-                        "-m",
-                        "harness.cli",
+                        *reader,
                         "child",
                         "instructions",
                         "--seat",
@@ -192,6 +190,7 @@ def _startup_packet(spec: Mapping, role_paths: Mapping, alias: str) -> dict:
         raise ValueError("The declared roster exceeds its launch-spec child capacity")
     return {
         "seat": _token(alias, "seat alias", _ROLE_NAME),
+        "seat_status_argv": [*reader, "status", alias, "--json"],
         "root_role": role,
         "root_instruction_path": root_instructions,
         "planned_child_capacity": cap,
@@ -206,6 +205,8 @@ Follow the inherited permissions and approval policy. The packet and its profile
 For each listed startup slot, use direct native child spawn with clean context (fork_turns none), the exact requested model and reasoning effort, and the slot count. Use the default native agent type where the tool requires a type. Before spawning, read the slot's pinned instructions in this parent terminal using parent_read_argv or the recorded snapshot. Compare the instruction bytes to instruction_sha256 when present. Include the full verified instruction text verbatim in the direct native assignment, with its role and a request to report READY and end the turn. A clean child can read this assignment without filesystem access. If an existing child reported a missing file, use its actual native task identity for one direct follow-up carrying the same verified text. Preserve the original child reservation. Use actual native results and report missing or unverified identity, model and effort accurately. If the tool, required clean context, exact settings or instruction access is unavailable, report the limitation and stop startup.
 
 Leave demand slots unused. Keep work within this terminal and its new children. Automatic wake, dispatch and background jobs are outside this startup assignment. After reporting READY or the actual limitation, end this turn and leave the terminal open for the operator.
+
+For a later operator-authorized job, use seat_status_argv from the worktree to inspect the recorded generation, binding, startup slots and return mode. If the parent or its reviewer binding is unverified, retain the original job handle, leave the guarded WAIT unassigned and report manual return to the operator. On manual return inspect the original handle first.
 
 Startup packet follows.
 """

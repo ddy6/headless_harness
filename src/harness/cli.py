@@ -73,6 +73,7 @@ def parser() -> argparse.ArgumentParser:
     start.add_argument("--effort")
     output_flag(start)
     status = commands.add_parser("status", help="read the local deployment and reservation state")
+    status.add_argument("seat", nargs="?", help="inspect one seat and its startup slots")
     output_flag(status)
     doctor = commands.add_parser("doctor", help="inspect local Codex capabilities")
     doctor.add_argument(
@@ -328,7 +329,9 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
     ):
         return config_cli.run(repo, args, native=native)
     if args.command in {"status", "root"}:
-        return launch.roster(repo, recover_status=args.command == "status")
+        return launch.roster(
+            repo, recover_status=args.command == "status", seat=getattr(args, "seat", None)
+        )
     if args.command == "launch":
         return launch.launch(
             repo, args.alias, dry_run=args.dry_run, model=args.model, effort=args.effort
@@ -405,6 +408,34 @@ def render(payload: dict, machine: bool) -> None:
                 file=stream,
             )
         print(f"Return: {payload['wake_mode']}   Jobs: {payload['job_mode']}", file=stream)
+    if payload["command"] == "status" and "seat" in payload:
+        row = payload["seat"]
+        print(
+            f"{row['alias']}  {row['role']}  {row['phase']}  binding {row['binding']}", file=stream
+        )
+        print(f"Worktree: {row['worktree']}", file=stream)
+        if row["epoch"] is not None:
+            print(f"Generation: {row['epoch']}   Lineage: {row['lineage']}", file=stream)
+        if row["model"] or row["effort"]:
+            print(
+                f"Model: {row['model']}   Effort: {row['effort']} ({row['settings_source']})",
+                file=stream,
+            )
+        for name, slot in row["startup_slots"].items():
+            print(
+                f"{name} ({slot['role']}): {slot['ready']} ({slot['observed']}/{slot['count']} recorded)",
+                file=stream,
+            )
+        print(
+            f"Actors: {payload['actor_mode']}   Return: {payload['wake_mode']}   Jobs: {payload['job_mode']}",
+            file=stream,
+        )
+        if row["next_action"]:
+            print(row["next_action"], file=stream)
+        if payload["configuration_error"]:
+            print(
+                f"Configuration requires attention: {payload['configuration_error']}", file=stream
+            )
     for item in payload.get("held", []):
         print(f"{item['kind']} {item['id']} ({item['state']}): {item['next_action']}", file=stream)
     if "result" in payload:

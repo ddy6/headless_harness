@@ -155,7 +155,7 @@ def launch(
     raise RuntimeError("Interactive exec returned unexpectedly.")
 
 
-def roster(repo: Repository, *, recover_status: bool = False) -> dict:
+def roster(repo: Repository, *, recover_status: bool = False, seat: str | None = None) -> dict:
     deploy = deployment_for(repo)
     config_error = None
     try:
@@ -174,9 +174,10 @@ def roster(repo: Repository, *, recover_status: bool = False) -> dict:
     settings = {}
     if deploy:
         with store.connect(deploy.directory, deploy.id, readonly=True) as db:
-            held = maintenance.holds(db) if recover_status else []
-            pending_waits = store.pending_returns(db)
-            transitions = store.pending_transitions(db)
+            if seat is None:
+                held = maintenance.holds(db) if recover_status else []
+                pending_waits = store.pending_returns(db)
+                transitions = store.pending_transitions(db)
             settings = {
                 (r["lineage"], r["epoch"]): dict(r)
                 for r in db.execute("SELECT * FROM observed_settings")
@@ -193,7 +194,13 @@ def roster(repo: Repository, *, recover_status: bool = False) -> dict:
             ):
                 uncertain[effect["lineage"]] = effect["n"]
     roots = {}
-    for alias in sorted(compiled["roots"].keys() | rows.keys()):
+    aliases = compiled["roots"].keys() | rows.keys()
+    if seat is not None and seat not in aliases:
+        if config_error:
+            raise ConfigError(config_error)
+        raise ValueError(f"Unknown seat {seat!r}. Run harness status to list the seats.")
+    selected = [seat] if seat is not None else sorted(aliases)
+    for alias in selected:
         current = rows.get(alias)
         requested = (current["spec"] or {}) if current else compiled["roots"][alias]
         slots = requested.get("slots", {})
@@ -246,16 +253,26 @@ def roster(repo: Repository, *, recover_status: bool = False) -> dict:
             "unresolved_effect_count": uncertain.get(current["lineage"], 0) if current else 0,
             "next_action": next_action,
         }
+    summary = {
+        "deployment": deploy.id if deploy else None,
+        "configuration_error": config_error,
+        "actor_mode": ACTOR_MODE,
+        "wake_mode": "manual",
+        "job_mode": "session-local",
+    }
+    if seat is not None:
+        row = roots[seat]
+        if row["epoch"] is None:
+            row["settings_source"] = "configuration"
+        elif row["model"] is None and row["effort"] is None:
+            row["settings_source"] = "unavailable"
+        return {**summary, "seat": row}
     return {
+        **summary,
         "held": held,
         "pending_returns": pending_waits,
         "pending_transitions": transitions,
         "team": compiled["team"],
-        "configuration_error": config_error,
-        "deployment": deploy.id if deploy else None,
-        "actor_mode": ACTOR_MODE,
-        "wake_mode": "manual",
-        "job_mode": "session-local",
         "roots": roots,
     }
 

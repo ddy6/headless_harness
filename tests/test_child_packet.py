@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -149,13 +150,9 @@ def test_startup_argv_reveals_assignment_only_via_parent_reader(attempted, capsy
     assert (reviewer["slot"], reviewer["count"]) == ("reviewer", 1)
     assert reviewer["instruction_sha256"] == ROLE_HASH
     assert reviewer["instruction_path"] == str(snapshot_path(deploy))
-    assert reviewer["parent_read_argv"] == [
-        sys.executable,
-        "-I",
-        "-m",
-        "harness.cli",
-        *READ_REVIEWER,
-    ]
+    reader = [sys.executable, "-I", str(Path(cli.__file__).resolve().with_name("__main__.py"))]
+    assert reviewer["parent_read_argv"] == [*reader, *READ_REVIEWER]
+    assert packet["seat_status_argv"] == [*reader, "status", "engine", "--json"]
     assert "fork_turns none" in instructions
     assert "default native agent type" in instructions
     assert "full verified instruction text verbatim" in instructions

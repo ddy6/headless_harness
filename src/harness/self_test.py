@@ -38,6 +38,18 @@ def fixture_host():
     else:
         packet = json.loads(args[-1].split("Startup packet follows.\n", 1)[1])
         alias = packet["seat"]
+        status = json.loads(run_command(packet["seat_status_argv"], os.getcwd(), os.environ))
+        seat = status["seat"]
+        require(
+            status["ok"]
+            and seat["alias"] == alias
+            and seat["worktree"] == os.getcwd()
+            and seat["launch_state"] == "attempted"
+            and seat["binding"] == "unverified"
+            and status["wake_mode"] == "manual"
+            and "roots" not in status,
+            "Startup packet could not inspect its own reserved seat",
+        )
         ready = {
             "seat": alias,
             "cwd": os.getcwd(),
