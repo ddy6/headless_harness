@@ -74,7 +74,12 @@ def parser() -> argparse.ArgumentParser:
     start.add_argument(
         "--managed",
         action="store_true",
-        help="use the read-only Codex terminal with authenticated root mail (macOS)",
+        help="use the managed Codex terminal with authenticated root mail (macOS)",
+    )
+    start.add_argument(
+        "--workspace-write",
+        action="store_true",
+        help="opt into workspace writes for this new managed generation",
     )
     start.add_argument(
         "--delegate-mail",
@@ -368,6 +373,7 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
             model=args.model,
             effort=args.effort,
             managed=args.managed,
+            workspace_write=args.workspace_write,
             delegate_mail=args.delegate_mail,
         )
     if args.command == "rebind":
@@ -441,6 +447,11 @@ def render(payload: dict, machine: bool) -> None:
                 f"{name:<12} {root['role']}  {root['phase']}  binding {root['binding']}",
                 file=stream,
             )
+            if "workspace_access" in root:
+                print(
+                    f"  Workspace access: {root['workspace_access']} ({root['workspace_policy']})",
+                    file=stream,
+                )
         print(f"Return: {payload['wake_mode']}   Jobs: {payload['job_mode']}", file=stream)
     if payload["command"] == "status" and "seat" in payload:
         row = payload["seat"]
@@ -457,6 +468,11 @@ def render(payload: dict, machine: bool) -> None:
             )
         if "mail_channel" in row:
             print(f"Managed mail channel: {row['mail_channel']}", file=stream)
+        if "workspace_access" in row:
+            print(
+                f"Workspace access: {row['workspace_access']} ({row['workspace_policy']})",
+                file=stream,
+            )
         for name, slot in row["startup_slots"].items():
             print(
                 f"{name} ({slot['role']}): {slot['ready']} ({slot['observed']}/{slot['count']} recorded)",
@@ -509,6 +525,16 @@ def render(payload: dict, machine: bool) -> None:
             f"Children: {spec['native_slot_cap']} requested   Policy: {payload['policy_source']}   Return: {payload['wake_mode']}",
             file=stream,
         )
+        if payload.get("workspace_mode"):
+            print(f"Workspace access: {payload['workspace_mode']}", file=stream)
+            if payload.get("managed"):
+                print(
+                    "Workspace-write opt-in: "
+                    + ("available" if payload["workspace_write_available"] else "unavailable"),
+                    file=stream,
+                )
+        if payload.get("launch_problem"):
+            print(payload["launch_problem"], file=stream)
         print(f"Arguments: {json.dumps(payload['argv'])}", file=stream)
     for cycle in payload.get("pending_returns", []):
         print(

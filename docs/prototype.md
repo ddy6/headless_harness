@@ -48,6 +48,19 @@ To supply the first turn in the command itself, use `harness resume review --man
 
 New managed threads offer `harness_mail` with `{"action":"pickup","id":"MESSAGE_ID"}`. The root receives the message body and its claim ID in one call. Repeating pickup before acknowledgment recovers that claim. After handling the message, use `{"action":"ack","claim_id":"CLAIM_ID"}`. Previously launched threads retain their registered tool schema and can use `claim` followed by `read`.
 
+### Writable managed root
+
+Use a new seat when combining worktree edits with authenticated root mail. Preview the exact seat and then launch it in its own terminal.
+
+```sh
+harness launch engine --managed --workspace-write --dry-run
+harness launch engine --managed --workspace-write
+```
+
+The root can edit files in the selected worktree and use its enrolled mailbox. An operator can inspect the recorded scope with `harness status engine`. Worktree permission is selected at the original launch. `harness resume engine --managed` reconnects the original thread with that scope. An existing read-only seat resumes read-only.
+
+The profile protects Git metadata, Harness configuration and Codex configuration, excludes system temp directories, and keeps on-request approvals. A role’s ordinary native children can inherit its worktree access. Use a read-only managed peer for delegated mail handlers.
+
 ### Change a root’s model or reasoning
 
 The role's model and effort set the launch defaults. In the root’s Codex terminal, use `/model` to select an available model and reasoning level. For example, `/model --reasoning=high` changes effort and `/model gpt-6.2-astra --reasoning=high` changes both. The selection applies to subsequent turns. On a managed root, `harness status SEAT --json` reports the observed pair after Codex confirms the change. A managed reconnect uses the last verified pair for that generation. Child slots retain their own pinned configurations. [Codex slash commands](https://developers.openai.com/codex/cli/slash-commands)

@@ -92,6 +92,136 @@ def test_managed_is_explicit_and_unsupported_host_never_reserves(project, capsys
     assert json.loads(capsys.readouterr().out)["seat"]["phase"] == "unlaunched"
 
 
+def test_workspace_write_requires_managed_and_is_visible_in_preview(project, monkeypatch, capsys):
+    from harness import managed
+
+    monkeypatch.setattr(managed, "availability", lambda report: None)
+    before = {path: path.read_bytes() for path in project.parent.rglob("*") if path.is_file()}
+    assert main(["launch", "engine", "--workspace-write", "--dry-run", "--json"]) == 2
+    assert "--managed" in json.loads(capsys.readouterr().out)["message"]
+
+    assert main(["launch", "engine", "--managed", "--dry-run", "--json"]) == 0
+    readonly = json.loads(capsys.readouterr().out)
+    assert readonly["workspace_mode"] == "read-only"
+    assert readonly["workspace_write_requested"] is False
+    assert readonly["resolved"]["managed_workspace_write"] is False
+    assert "read-only" in readonly["policy_source"]
+
+    incompatible = ["launch", "engine", "--managed", "--workspace-write", "--delegate-mail"]
+    assert main([*incompatible, "--dry-run", "--json"]) == 0
+    refused = json.loads(capsys.readouterr().out)
+    assert not refused["cli_available"] and "read-only peer" in refused["launch_problem"]
+    assert main([*incompatible, "--json"]) == 4
+    assert "read-only peer" in json.loads(capsys.readouterr().out)["message"]
+
+    assert main(["launch", "engine", "--managed", "--workspace-write", "--dry-run", "--json"]) == 0
+    writable = json.loads(capsys.readouterr().out)
+    assert writable["workspace_mode"] == "workspace-write"
+    assert writable["workspace_write_requested"] is True
+    assert writable["workspace_write_available"] is True
+    assert writable["resolved"]["managed_workspace_write"] is True
+    assert "explicit opt-in" in writable["policy_source"]
+    assert main(["launch", "engine", "--managed", "--workspace-write", "--dry-run"]) == 0
+    rendered_preview = capsys.readouterr().out
+    assert "Workspace access: workspace-write" in rendered_preview
+    assert "Workspace-write opt-in: available" in rendered_preview
+    assert {
+        path: path.read_bytes() for path in project.parent.rglob("*") if path.is_file()
+    } == before
+
+
+def test_workspace_write_unavailable_host_dry_runs_but_does_not_reserve(
+    project, monkeypatch, capsys
+):
+    from harness import managed
+
+    monkeypatch.setattr(
+        managed,
+        "availability",
+        lambda report: "workspace-write is unavailable on this Codex host",
+    )
+    assert main(["launch", "engine", "--managed", "--workspace-write", "--dry-run", "--json"]) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["workspace_mode"] == "workspace-write"
+    assert preview["workspace_write_available"] is False
+    assert "unavailable" in preview["launch_problem"]
+    assert main(["launch", "engine", "--managed", "--workspace-write", "--json"]) == 4
+    capsys.readouterr()
+    assert main(["status", "engine", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["seat"]["phase"] == "unlaunched"
+
+
+def test_workspace_write_is_pinned_and_managed_resume_does_not_upgrade_old_rows(
+    project, monkeypatch, capsys
+):
+    from harness import managed
+
+    monkeypatch.setattr(managed, "availability", lambda report: None)
+    monkeypatch.setattr(
+        launch.host,
+        "host_report",
+        lambda: {
+            "cli_path": "/fixture/codex",
+            "cli_version": "0.173.0",
+            "models": {},
+            "native_launch_available": True,
+        },
+    )
+    monkeypatch.setattr(os, "isatty", lambda _: True)
+    calls = []
+
+    def fake_run(deployment, reservation, alias, worktree, spec, argv, *, previous=None):
+        calls.append((dict(spec), previous))
+        return {
+            "workspace_mode": "workspace-write"
+            if spec.get("managed_workspace_write")
+            else "read-only"
+        }
+
+    monkeypatch.setattr(managed, "run", fake_run)
+    assert main(["launch", "engine", "--managed", "--workspace-write", "--json"]) == 0
+    capsys.readouterr()
+    stored, _ = calls[-1]
+    assert stored["managed_workspace_write"] is True
+    deployment = deployment_for(discover(project))
+    with store.connect(deployment.directory, deployment.id) as db:
+        row = next(item for item in store.seats(db) if item["alias"] == "engine")
+        assert row["spec"]["managed_workspace_write"] is True
+        db.execute(
+            "UPDATE generations SET phase='active',native_thread=?,endpoint=? WHERE lineage=? AND epoch=?",
+            ("old-thread", "managed-mail:disconnected", row["lineage"], row["epoch"]),
+        )
+
+    assert main(["status", "engine", "--json"]) == 0
+    status = json.loads(capsys.readouterr().out)["seat"]
+    assert status["workspace_access"] == "workspace-write"
+    assert status["workspace_policy"] == "verified-at-enrollment"
+
+    with store.connect(deployment.directory, deployment.id) as db:
+        row = next(item for item in store.seats(db) if item["alias"] == "engine")
+        old_spec = dict(row["spec"])
+        old_spec.pop("managed_workspace_write")
+        db.execute(
+            "UPDATE launch_specs SET spec=? WHERE intent=(SELECT id FROM launch_intents WHERE lineage=? AND epoch=?)",
+            (store.encoded(old_spec), row["lineage"], row["epoch"]),
+        )
+
+    assert main(["status", "engine", "--json"]) == 0
+    status = json.loads(capsys.readouterr().out)["seat"]
+    assert status["workspace_access"] == "read-only"
+    assert status["workspace_policy"] == "verified-at-enrollment"
+    assert main(["status", "engine"]) == 0
+    assert "Workspace access: read-only (verified-at-enrollment)" in capsys.readouterr().out
+    assert main(["resume", "engine", "--managed", "--workspace-write", "--json"]) == 2
+    capsys.readouterr()
+
+    assert main(["resume", "engine", "--managed", "--json"]) == 0
+    capsys.readouterr()
+    resumed, previous = calls[-1]
+    assert "managed_workspace_write" not in resumed
+    assert previous.thread == "old-thread"
+
+
 def test_delegated_mail_requires_a_managed_launch_and_pins_its_handlers(project, capsys):
     assert main(["launch", "engine", "--delegate-mail", "--dry-run", "--json"]) == 2
     assert "--managed" in json.loads(capsys.readouterr().out)["message"]

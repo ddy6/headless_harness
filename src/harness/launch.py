@@ -57,8 +57,11 @@ def launch(
     model: str | None = None,
     effort: str | None = None,
     managed: bool = False,
+    workspace_write: bool = False,
     delegate_mail: bool = False,
 ) -> dict:
+    if workspace_write and not managed:
+        raise ValueError("--workspace-write requires --managed.")
     if delegate_mail and not managed:
         raise ValueError("--delegate-mail requires --managed.")
     files = read_config(repo.worktree / ".harness")
@@ -99,7 +102,19 @@ def launch(
         from . import managed as supervisor
 
         managed_problem = supervisor.availability(report)
-        if delegate_mail:
+        if workspace_write and delegate_mail:
+            managed_problem = supervisor.WRITABLE_HANDLER_LIMIT
+        elif workspace_write and not managed_problem:
+            from .managed_policy import runtime_controls
+
+            try:
+                runtime_controls(path, report.get("cli_path") or "/codex", selected.common_dir)
+            except ValueError as error:
+                managed_problem = str(error)
+        # This request is immutable per launch. The managed transport separately
+        # verifies the effective native policy before admitting mailbox calls.
+        spec["managed_workspace_write"] = workspace_write
+        if delegate_mail and not workspace_write:
             from . import managed_delegation
 
             spec["managed_mail_handlers"] = managed_delegation.profile_names(spec)
@@ -125,10 +140,24 @@ def launch(
             "catalog_source": resolved["catalog_source"],
             "argv": preview,
             "actor_mode": supervisor.MODE if managed else ACTOR_MODE,
+            "managed": managed,
             "wake_mode": "manual",
-            "policy_source": "Codex :read-only, on-request approvals"
-            if managed
-            else "inherited from Codex",
+            "policy_source": (
+                "Worktree-scoped Codex profile, on-request approvals (explicit opt-in)"
+                if managed and workspace_write
+                else "Codex :read-only, on-request approvals"
+                if managed
+                else "inherited from Codex"
+            ),
+            "workspace_mode": (
+                "workspace-write"
+                if managed and workspace_write
+                else "read-only"
+                if managed
+                else "operator-controlled"
+            ),
+            "workspace_write_requested": bool(managed and workspace_write),
+            "workspace_write_available": bool(managed and not managed_problem),
             "cli_version": report.get("cli_version"),
             "cli_available": report["native_launch_available"] and not managed_problem,
             "launch_problem": managed_problem or report.get("launch_problem"),
@@ -275,6 +304,18 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
             "unresolved_effect_count": uncertain.get(current["lineage"], 0) if current else 0,
             "next_action": next_action,
         }
+        if current and (
+            "managed_workspace_write" in requested
+            or (current.get("endpoint") or "").startswith("managed-mail:")
+        ):
+            workspace_write = requested.get("managed_workspace_write") is True
+            roots[alias]["workspace_access"] = "workspace-write" if workspace_write else "read-only"
+            roots[alias]["workspace_policy"] = (
+                "verified-at-enrollment"
+                if current.get("native_thread")
+                and (current.get("endpoint") or "").startswith("managed-mail:")
+                else "pending-native-verification"
+            )
         if current and (current.get("endpoint") or "").startswith("managed-mail:"):
             roots[alias]["actor_mode"] = "managed-root-mail"
             if requested.get("managed_mail_handlers"):

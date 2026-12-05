@@ -15,11 +15,16 @@ from pathlib import Path
 
 from . import dispatch, mail, store
 from .actor import ActorUnavailable
+from .managed_policy import RootPermissions, runtime_controls
 
 TOOL = "harness_mail"
 MODE = "managed-root-mail"
 ENDPOINT_PREFIX = "managed-mail:"
 DISCONNECTED = "managed-mail:disconnected"
+WRITABLE_HANDLER_LIMIT = (
+    "Codex children inherit a writable root's filesystem access. "
+    "Launch the writable root without --delegate-mail and delegate on a read-only peer."
+)
 _FIELDS = {
     "list": (set(), set()),
     "send": ({"to", "body", "id"}, {"kind", "reply_to"}),
@@ -113,12 +118,16 @@ class ManagedMailbox:
         previous=None,
         *,
         start_settings=None,
+        permissions=None,
     ):
         self.deployment = deployment
         self.reservation = reservation
         self.alias = alias
         self.worktree = worktree
         self.spec = spec
+        self.permissions = permissions or RootPermissions.for_generation(
+            worktree, reservation, spec
+        )
         self.start_settings = start_settings or (spec.get("model"), spec.get("effort"))
         self.endpoint = endpoint
         self.previous = previous
@@ -143,8 +152,7 @@ class ManagedMailbox:
             or thread.get("parentThreadId")
             or thread.get("cwd") != str(self.worktree)
             or (result.get("model"), result.get("reasoningEffort")) != self.start_settings
-            or (result.get("sandbox") or {}).get("type") != "readOnly"
-            or (result.get("activePermissionProfile") or {}).get("id") != ":read-only"
+            or not self.permissions.matches_start(result)
             or result.get("approvalPolicy") != "on-request"
         ):
             raise ActorUnavailable("Codex did not attest the requested managed root and policy.")
@@ -157,7 +165,11 @@ class ManagedMailbox:
             if self.root is None:
                 if self.transport.writer_for(thread, turn) != "terminal":
                     raise ActorUnavailable("The original interactive turn has not been verified.")
-                policy = {"profile": ":read-only", "approval": "on-request", "actor_mode": MODE}
+                policy = {
+                    **self.permissions.binding(),
+                    "approval": "on-request",
+                    "actor_mode": MODE,
+                }
                 with self.connect() as db:
                     if self.previous:
                         with store.transaction(db):
@@ -454,11 +466,11 @@ def run(deployment, reservation, alias, worktree, spec, argv, *, previous=None):
         raise store.UnresolvedEffect(f"Managed terminal connection stopped: {error}") from error
 
 
-def _resume_settings(deployment, previous, defaults):
+def _resume_settings(deployment, previous, defaults, *, binding):
     """Resolve the original generation after taking its managed seat lock."""
     with store.connect(deployment.directory, deployment.id, readonly=True) as db:
         row = db.execute(
-            """SELECT g.endpoint,o.model,o.effort FROM lineages l JOIN generations g
+            """SELECT g.endpoint,g.policy,o.model,o.effort FROM lineages l JOIN generations g
             ON g.lineage=l.id AND g.epoch=l.epoch LEFT JOIN observed_settings o
             ON o.lineage=g.lineage AND o.epoch=g.epoch
             WHERE l.id=? AND l.retired=0 AND g.epoch=? AND g.native_thread=? AND g.phase='active'""",
@@ -466,12 +478,27 @@ def _resume_settings(deployment, previous, defaults):
         ).fetchone()
     if row is None or not (row["endpoint"] or "").startswith(ENDPOINT_PREFIX):
         raise store.StateConflict("This seat has no current managed generation to resume.")
+    policy = json.loads(row["policy"] or "{}")
+    if not isinstance(policy, dict) or any(policy.get(k) != v for k, v in binding.items()):
+        raise store.StateConflict(
+            "The managed permission profile differs from the original binding."
+        )
     return (row["model"], row["effort"]) if row["model"] is not None else defaults
 
 
 def _run_session(deployment, reservation, alias, worktree, spec, argv, previous):
     from .managed_transport import ManagedTransport
 
+    control_dirs = ()
+    if spec.get("managed_workspace_write") is True:
+        if spec.get("managed_mail_handlers"):
+            raise store.StateConflict(WRITABLE_HANDLER_LIMIT)
+        from .discovery import discover
+
+        control_dirs = runtime_controls(worktree, argv[0], discover(worktree).common_dir)
+    permissions = RootPermissions.for_generation(
+        worktree, reservation, spec, control_dirs=control_dirs
+    )
     with ExitStack() as stack:
         store.private_dir(deployment.directory)
         lock_path = deployment.directory / f"managed-{reservation['lineage']}.lock"
@@ -485,7 +512,9 @@ def _run_session(deployment, reservation, alias, worktree, spec, argv, previous)
             ) from error
         settings = spec["model"], spec["effort"]
         if previous:
-            settings = _resume_settings(deployment, previous, settings)
+            settings = _resume_settings(
+                deployment, previous, settings, binding=permissions.binding()
+            )
             argv = [
                 *argv[:2],
                 "--model",
@@ -509,6 +538,7 @@ def _run_session(deployment, reservation, alias, worktree, spec, argv, previous)
             ENDPOINT_PREFIX + str(path),
             previous,
             start_settings=settings,
+            permissions=permissions,
         )
         stack.callback(mailbox.disconnected)
         options = {}
@@ -537,6 +567,7 @@ def _run_session(deployment, reservation, alias, worktree, spec, argv, previous)
                 on_event=mailbox.event,
                 on_tool=mailbox.tool,
                 on_admitted=mailbox.admitted,
+                root_permissions=mailbox.permissions,
                 **options,
             )
         )
@@ -555,7 +586,6 @@ def _run_session(deployment, reservation, alias, worktree, spec, argv, previous)
                     "model": settings[0],
                     "config": {"model_reasoning_effort": settings[1]},
                     "ephemeral": False,
-                    "permissions": ":read-only",
                     "approvalPolicy": "on-request",
                     "dynamicTools": [spec_tool],
                 },

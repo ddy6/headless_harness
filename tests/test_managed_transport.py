@@ -8,6 +8,7 @@ from uuid import uuid4
 import pytest
 
 from harness import managed_wire as wire
+from harness.managed_policy import RootPermissions, runtime_controls
 from harness.managed_transport import (
     ManagedRPCError,
     ManagedTransport,
@@ -860,6 +861,120 @@ def test_settings_command_can_only_change_permitted_root_pair(tmp_path):
     with pytest.raises(ManagedRPCError):
         broker.request("thread/settings/update", {"threadId": broker.thread, "model": "next"})
     assert broker.native == before
+
+
+def workspace_start(tmp_path):
+    policy = RootPermissions.for_generation(
+        tmp_path, {"lineage": "engine", "epoch": 3}, {"managed_workspace_write": True}
+    )
+    broker = Broker(tmp_path, root_permissions=policy)
+    reply = broker.start_result() | {
+        "runtimeWorkspaceRoots": [str(tmp_path)],
+        "activePermissionProfile": {"id": policy.name, "extends": ":read-only"},
+        "sandbox": {
+            "type": "workspaceWrite",
+            "writableRoots": [],
+            "networkAccess": False,
+            "excludeSlashTmp": True,
+            "excludeTmpdirEnvVar": True,
+        },
+    }
+    return broker, reply
+
+
+def test_writable_root_protects_nested_runtime_and_separate_git_metadata(tmp_path, monkeypatch):
+    tree = tmp_path / "repo"
+    tree.mkdir()
+    nested = [tree / ".venv", tree / "saved-git", tree / "codex-state"]
+    monkeypatch.setenv("CODEX_HOME", str(nested[2]))
+    controls = runtime_controls(tree, nested[0] / "codex", nested[1])
+    root = RootPermissions.for_generation(
+        tree,
+        {"lineage": "seat", "epoch": 1},
+        {"managed_workspace_write": True},
+        control_dirs=controls,
+    )
+    profile = root.start_params({})["config"]["permissions"][root.name]
+    for directory in nested:
+        assert profile["filesystem"][str(directory)] == "read"
+    assert str(tmp_path / "external") not in profile["filesystem"]
+    with pytest.raises(ValueError, match="runtime control"):
+        runtime_controls(tree, tree / "codex", nested[1])
+
+
+def test_workspace_policy_is_fixed_for_start_resume_and_later_turns(tmp_path):
+    for resume in (False, True):
+        broker, reply = workspace_start(tmp_path)
+        if resume:
+            broker._resume_id = broker.thread
+        method = "thread/resume" if resume else "thread/start"
+        broker.terminal_request(
+            method,
+            {
+                "threadId": broker.thread,
+                "permissions": ":workspace",
+                "runtimeWorkspaceRoots": ["/"],
+            },
+        )
+        fixed = broker.native[-1]["params"]
+        assert fixed["runtimeWorkspaceRoots"] == [str(tmp_path)]
+        name = broker.root_permissions.name
+        assert fixed["permissions"] == name
+        profile = fixed["config"]["permissions"][name]
+        assert profile["extends"] == ":read-only"
+        assert profile["filesystem"][str(tmp_path)] == "write"
+        assert all(
+            profile["filesystem"][str(tmp_path / path)] == "read"
+            for path in (".git", ".codex", ".agents", ".harness")
+        )
+        broker.native_reply(reply)
+        broker.drain_actions()
+        broker.turn_start("original")
+        assert broker.writer_for(broker.thread, "original") == "terminal"
+        broker.event(
+            "thread/settings/updated",
+            threadSettings={
+                "cwd": str(tmp_path),
+                "approvalPolicy": "on-request",
+                "model": "next",
+                "effort": "high",
+                "sandboxPolicy": reply["sandbox"],
+                "activePermissionProfile": reply["activePermissionProfile"],
+            },
+        )
+        assert broker.root_settings(broker.thread) == ("next", "high")
+        broker.terminal_request(
+            "turn/start",
+            {
+                "threadId": broker.thread,
+                "input": [],
+                "runtimeWorkspaceRoots": [str(tmp_path), str(tmp_path.parent)],
+            },
+        )
+        assert "error" in broker.front.messages[-1]
+        assert not broker.admitted_turn(broker.thread, "original")
+
+
+@pytest.mark.parametrize(
+    "field,change",
+    [
+        ("runtimeWorkspaceRoots", []),
+        ("runtimeWorkspaceRoots", ["/"]),
+        ("activePermissionProfile", {"id": ":workspace", "extends": None}),
+        ("sandbox", {"excludeSlashTmp": False}),
+        ("sandbox", {"excludeTmpdirEnvVar": False}),
+        ("sandbox", {"writableRoots": ["/"]}),
+        ("sandbox", {"networkAccess": True}),
+    ],
+)
+def test_managed_workspace_refuses_wider_native_start(tmp_path, field, change):
+    broker, reply = workspace_start(tmp_path)
+    reply[field] = reply[field] | change if field == "sandbox" else change
+    broker.terminal_request("thread/start", {})
+    broker.native_reply(reply)
+    broker.drain_actions()
+    assert "error" in broker.front.messages[-1]
+    assert not broker.committed
 
 
 def test_settings_storage_failure_is_reported_before_frontend_delivery(tmp_path):

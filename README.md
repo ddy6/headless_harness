@@ -99,6 +99,8 @@ operations and `harness doctor --migrate` for a ledger upgrade or WAL recovery.
 The SQLite exchange tests exercise delivery, interruption and recovery with
 fixture bindings. [Recovery guide](docs/recovery.md)
 
+To let a new managed root edit its worktree and send peer mail, launch it with `harness launch engine --managed --workspace-write`. Existing processes keep their launch permissions. Ordinary Codex children can inherit the root’s write access. A separate read-only managed peer can use `--delegate-mail` for its enrolled handlers. [Writable managed root](docs/prototype.md#writable-managed-root)
+
 ## Returning to a running job
 
 Keep a terminal job's session handle in the parent that started it. After the

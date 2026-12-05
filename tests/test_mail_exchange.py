@@ -10,6 +10,7 @@ import pytest
 from harness import cli, dispatch, mail, managed, managed_delegation, store, waits
 from harness.config import compile_config, preset_files
 from harness.discovery import Deployment
+from harness.managed_policy import RootPermissions
 
 DEPLOYMENT_ID = "mail-exchange-fixture"
 
@@ -168,8 +169,13 @@ def test_managed_settings_observation_preserves_binding_and_claim(team):
 
     with team.connect() as db:
         db.execute(
-            "UPDATE generations SET endpoint=? WHERE lineage=? AND epoch=?",
-            (endpoint, team.review.lineage, team.review.epoch),
+            "UPDATE generations SET endpoint=?,policy=? WHERE lineage=? AND epoch=?",
+            (
+                endpoint,
+                store.encoded({"profile": ":read-only"}),
+                team.review.lineage,
+                team.review.epoch,
+            ),
         )
         envelope = request(db, team)
         claim = mail.claim(db, team.review, envelope["id"])
@@ -177,7 +183,12 @@ def test_managed_settings_observation_preserves_binding_and_claim(team):
             db.execute("SELECT * FROM claims WHERE id=?", (claim["claim"],)).fetchone()
         )
         seats = store.seats(db)
-    assert managed._resume_settings(deployment, team.review, initial) == initial
+    assert (
+        managed._resume_settings(
+            deployment, team.review, initial, binding={"profile": ":read-only"}
+        )
+        == initial
+    )
 
     mailbox.event({**event, "params": {"threadId": team.engine.thread}})
     verified = (current[0], None)
@@ -188,7 +199,12 @@ def test_managed_settings_observation_preserves_binding_and_claim(team):
     verified = current
     mailbox.event(event)
     mailbox.event(event)
-    assert managed._resume_settings(deployment, team.review, initial) == current
+    assert (
+        managed._resume_settings(
+            deployment, team.review, initial, binding={"profile": ":read-only"}
+        )
+        == current
+    )
     with team.connect() as db:
         assert store.seats(db) == seats
         assert tuple(
@@ -204,16 +220,33 @@ def test_managed_settings_observation_preserves_binding_and_claim(team):
 
     verified = initial
     mailbox.event(event)
-    assert managed._resume_settings(deployment, team.review, initial) == current
+    assert (
+        managed._resume_settings(
+            deployment, team.review, initial, binding={"profile": ":read-only"}
+        )
+        == current
+    )
     with team.connect() as db:
         successor = advance_fixture_epoch(db, team.review, "review")
         db.execute(
-            "UPDATE generations SET endpoint=? WHERE lineage=? AND epoch=?",
-            (endpoint, successor.lineage, successor.epoch),
+            "UPDATE generations SET endpoint=?,policy=? WHERE lineage=? AND epoch=?",
+            (
+                endpoint,
+                store.encoded({"profile": ":read-only"}),
+                successor.lineage,
+                successor.epoch,
+            ),
         )
     with pytest.raises(store.StateConflict, match="no current managed generation"):
-        managed._resume_settings(deployment, team.review, initial)
-    assert managed._resume_settings(deployment, successor, initial) == initial
+        managed._resume_settings(
+            deployment, team.review, initial, binding={"profile": ":read-only"}
+        )
+    with pytest.raises(store.StateConflict, match="permission profile"):
+        managed._resume_settings(deployment, successor, initial, binding={"profile": "another"})
+    assert (
+        managed._resume_settings(deployment, successor, initial, binding={"profile": ":read-only"})
+        == initial
+    )
     mailbox.event(event)
     with team.connect() as db:
         assert [
@@ -240,6 +273,34 @@ def test_root_pickup_recovers_one_claim_and_defers_ack(team):
     assert mailbox.operate(team.review, {"action": "ack", "claim_id": received["claim_id"]})
     with pytest.raises(store.StateConflict):
         mailbox.operate(team.review, args)
+
+
+def test_workspace_resume_checks_control_paths_before_reopening(team):
+    deployment = Deployment(DEPLOYMENT_ID, team.directory)
+    owner = {"lineage": team.review.lineage, "epoch": team.review.epoch}
+    spec = {"managed_workspace_write": True}
+    pinned = RootPermissions.for_generation(
+        team.directory, owner, spec, control_dirs=[team.directory / "local-runtime"]
+    )
+    current = RootPermissions.for_generation(team.directory, owner, spec)
+    assert pinned.name == current.name
+    with team.connect() as db:
+        db.execute(
+            "UPDATE generations SET policy=?,endpoint=? WHERE lineage=? AND epoch=?",
+            (
+                store.encoded(pinned.binding()),
+                "managed-mail:disconnected",
+                team.review.lineage,
+                team.review.epoch,
+            ),
+        )
+    defaults = ("fixture-model", "medium")
+    assert (
+        managed._resume_settings(deployment, team.review, defaults, binding=pinned.binding())
+        == defaults
+    )
+    with pytest.raises(store.StateConflict, match="permission profile"):
+        managed._resume_settings(deployment, team.review, defaults, binding=current.binding())
 
 
 def test_delegated_checkpoint_pins_original_child_claim_and_refuses_wrong_actors(team, monkeypatch):

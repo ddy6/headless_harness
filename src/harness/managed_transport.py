@@ -23,12 +23,12 @@ from pathlib import Path
 from uuid import UUID
 
 from . import managed_wire as wire
+from .managed_policy import READ_ONLY, RootPermissions
 
 _RPC_TIMEOUT = 8
 _PROOF_TIMEOUT = 2
 _FRONT_CONNECT_TIMEOUT = 30
 _FRONT_EXIT_GRACE = 1
-_POLICY = ":read-only"
 _APPROVAL = "on-request"
 _SERVER_FEATURES = {"multi_agent_v2", "multi_agent_v2_dynamic_tools"}
 _ROLE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,95}")
@@ -275,7 +275,7 @@ class _Participant:
             "profile": self.profile,
             "model": self.spawn.model,
             "effort": self.spawn.effort,
-            "permission_profile": _POLICY,
+            "permission_profile": READ_ONLY,
             "approval_policy": _APPROVAL,
             "spawn_turn": self.spawn.turn,
             "spawn_item": self.spawn.item,
@@ -324,6 +324,7 @@ class ManagedTransport:
         role_files: Mapping[str, Path] | None = None,
         env: Mapping[str, str] | None = None,
         settings=(),
+        root_permissions=None,
     ):
         if not Path(codex).is_absolute() or not Path(worktree).is_absolute():
             raise ValueError("Managed Codex executable and worktree must be absolute")
@@ -337,6 +338,9 @@ class ManagedTransport:
         if len(self._role_files) > _CHILD_LIMIT:
             raise ValueError("Too many managed native role snapshots")
         self.codex, self.worktree = str(codex), Path(worktree).resolve(strict=True)
+        self.root_permissions = root_permissions or RootPermissions(self.worktree)
+        if self.root_permissions.worktree != self.worktree:
+            raise ValueError("Managed root permissions must match the selected worktree")
         self.env = None if env is None else dict(env)
         self.settings = tuple(dict.fromkeys(settings))
         self.on_tool, self.on_event, self.on_admitted = on_tool, on_event, on_admitted
@@ -648,7 +652,7 @@ class ManagedTransport:
             or not all(_identifier(value) for value in (spawn_turn, spawn_item, boot_turn))
             or spawn_turn == boot_turn
             or (row.get("model"), row.get("effort")) != (snapshot.model, snapshot.effort)
-            or row.get("permission_profile") != _POLICY
+            or row.get("permission_profile") != READ_ONLY
             or row.get("approval_policy") != _APPROVAL
         ):
             return None
@@ -805,7 +809,7 @@ class ManagedTransport:
             not self._child_view(result.get("thread", {}), *expected)
             or result.get("model") != snapshot.model
             or result.get("reasoningEffort") != snapshot.effort
-            or (result.get("activePermissionProfile") or {}).get("id") != _POLICY
+            or (result.get("activePermissionProfile") or {}).get("id") != READ_ONLY
             or (result.get("sandbox") or {}).get("type") != "readOnly"
             or result.get("approvalPolicy") != _APPROVAL
             or not snapshot.current()
@@ -832,30 +836,28 @@ class ManagedTransport:
         fixed = copy.deepcopy(dict(start_params))
         if (
             "sandbox" in fixed
-            or fixed.get("permissions", _POLICY) != _POLICY
+            or fixed.get("permissions", self.root_permissions.name) != self.root_permissions.name
             or fixed.get("approvalPolicy", _APPROVAL) != _APPROVAL
             or fixed.get("ephemeral", False) is not False
             or Path(fixed.get("cwd", self.worktree)).resolve() != self.worktree
             or not _identifier(fixed.get("model"))
         ):
-            raise ValueError("Managed Codex requires an exact read-only on-request worktree")
+            raise ValueError("Managed Codex requires the selected profile and on-request worktree")
         fixed.update(
-            cwd=str(self.worktree), permissions=_POLICY, approvalPolicy=_APPROVAL, ephemeral=False
+            cwd=str(self.worktree),
+            approvalPolicy=_APPROVAL,
+            ephemeral=False,
         )
+        fixed.update(self.root_permissions.start_params(fixed.get("config", {})))
         return fixed
 
     def _accept_start(self, reply, fixed, *, resumed=False):
         thread = reply.get("thread", {})
-        profile = reply.get("activePermissionProfile")
-        sandbox = reply.get("sandbox")
         if not (
             _thread_uuid(thread.get("id"))
             and Path(thread.get("cwd", "")).resolve() == self.worktree
             and Path(reply.get("cwd", "")).resolve() == self.worktree
-            and isinstance(profile, dict)
-            and profile.get("id") == _POLICY
-            and isinstance(sandbox, dict)
-            and sandbox.get("type") == "readOnly"
+            and self.root_permissions.matches_start(reply)
             and reply.get("approvalPolicy") == _APPROVAL
             and reply.get("model") == fixed.get("model")
             and (
@@ -1049,6 +1051,7 @@ class ManagedTransport:
                             "model",
                             "config",
                             "modelProvider",
+                            "runtimeWorkspaceRoots",
                         )
                         if key in self._start_params
                     }
@@ -1167,7 +1170,7 @@ class ManagedTransport:
             "approvalPolicy": _APPROVAL,
             "approvalsReviewer": self._scope.get("approvalsReviewer"),
             "sandboxPolicy": self._scope.get("sandbox"),
-            "permissions": _POLICY,
+            "permissions": self.root_permissions.name,
             "model": self._scope.get("model"),
             "effort": self._scope.get("reasoningEffort"),
         }
@@ -1405,8 +1408,9 @@ class ManagedTransport:
                     or settings.get("approvalPolicy") != _APPROVAL
                     or settings.get("approvalsReviewer") != self._scope.get("approvalsReviewer")
                     or settings.get("sandboxPolicy") != self._scope.get("sandbox")
-                    or not isinstance(settings.get("activePermissionProfile"), dict)
-                    or settings["activePermissionProfile"].get("id") != _POLICY
+                    or not self.root_permissions.matches_profile(
+                        settings.get("activePermissionProfile")
+                    )
                     or settings.get("modelProvider") != self._scope.get("modelProvider")
                     or not _identifier(settings.get("model"))
                     or not _identifier(settings.get("effort"))
