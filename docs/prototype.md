@@ -1,0 +1,37 @@
+# Run the 0.0.3 CLI prototype
+
+Use macOS or Linux with Python 3.11 or newer and Git with SHA-256 repository support. The terminal self-test uses POSIX pseudo-terminals. For the live launch, install Codex and sign in on the deployment host. The CLI also works with SHA-1 worktrees.
+
+## Install and test
+
+From the directory containing the prepared wheel and `SHA256SUMS`, verify the bytes and install into a dedicated environment. On Linux, use `sha256sum -c SHA256SUMS` for the checksum step.
+
+```sh
+shasum -a 256 -c SHA256SUMS &&
+python3 -m venv "$HOME/.local/share/headless-harness-0.0.3" &&
+"$HOME/.local/share/headless-harness-0.0.3/bin/python" -I -m pip install --no-index --no-deps ./headless_harness-0.0.3-py3-none-any.whl
+export PATH="$HOME/.local/share/headless-harness-0.0.3/bin:$PATH"
+harness --version
+harness doctor --self-test
+```
+
+The self-test drives the installed CLI through setup, two simultaneous terminal launches, independent input, a duplicate launch refusal, pinned child instructions, and an authenticated-actor refusal. It creates its own Git repositories and deployment state and removes them on exit. A local stand-in receives the launch arguments, so this test requires no account. The JSON form is `harness doctor --self-test --json`.
+
+To reproduce the wheel from a clean checkout of the matching source, run `.venv/bin/python -I scripts/ci.py --release-tag v0.0.3` with the development requirements installed. The wheel and checksum are written under `dist/v0.0.3/`.
+
+## Launch in a live repository
+
+In the trusted Git worktree where you want to configure the team, run these commands. Each launch takes over its own terminal.
+
+```sh
+harness doctor --host
+harness init --template small-team --dry-run
+harness init --template small-team
+harness launch engine --dry-run
+harness launch review --dry-run
+harness launch engine
+```
+
+In a **second terminal**, use the same installed CLI, configured worktree and state home, then run `harness launch review`. For independent source editing, select an existing linked worktree with `harness root set review --worktree ../review` before previewing or launching. In a third shell, `harness status` shows the seats and `harness doctor --ledger` shows held operations.
+
+The prototype supports operator-owned launches, role and team configuration, and backup and recovery. A successful launch keeps a reservation with unverified native binding. Closing a terminal can leave that seat occupied. Operator-only deployments use manual return to the original terminal for session-local jobs. Authenticated peer mail, automatic wake and transfer of running jobs require host capabilities that remain unqualified. The optional MCP server exposes read-only deployment summaries. [Operations and recovery](recovery.md) · [MCP setup](../README.md#inspect-a-deployment-with-mcp)

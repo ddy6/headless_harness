@@ -127,6 +127,7 @@ def smoke_wheel(
     if name == "headless-harness":
         run(sys.executable, "-I", ROOT / "scripts/scan_wheel.py", wheel, "--source", root, cwd=temp)
         verify_config_cli(env / "bin/harness", temp, version)
+        run(env / "bin/harness", "doctor", "--self-test", "--json", cwd=temp)
         if qualification:
             with qualification.open("w", encoding="utf-8") as output:
                 subprocess.run(

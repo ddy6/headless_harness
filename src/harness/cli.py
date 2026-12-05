@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -83,6 +84,11 @@ def parser() -> argparse.ArgumentParser:
     )
     doctor.add_argument(
         "--ledger", action="store_true", help="inspect held work in this deployment"
+    )
+    doctor.add_argument(
+        "--self-test",
+        action="store_true",
+        help="exercise the installed CLI in two disposable terminals using a fixture host",
     )
     save = commands.add_parser("backup", help="snapshot the private deployment and portable files")
     save.add_argument("--to", type=Path, required=True)
@@ -176,6 +182,16 @@ def parser() -> argparse.ArgumentParser:
 
 
 def dispatch(args: argparse.Namespace, *, native=None) -> dict:
+    if args.command == "doctor" and args.self_test:
+        if args.ledger or args.host or args.migrate:
+            raise ValueError("Run doctor --self-test separately from host and ledger checks.")
+        if os.name != "posix":
+            raise launch.LaunchUnavailable(
+                "The terminal self-test requires POSIX pseudo-terminals."
+            )
+        from . import self_test
+
+        return {"self_test": self_test.run()}
     if args.command == "restore":
         return {"result": maintenance.restore(args.snapshot, args.to)}
     if args.command == "recovery" and args.action == "inspect":
@@ -437,6 +453,14 @@ def render(payload: dict, machine: bool) -> None:
         print(f"Codex: {report.get('cli_version') or 'unavailable'}", file=stream)
         print(f"Bundled models: {len(report.get('models') or {})}", file=stream)
         print("Runtime actors: operator-only   Return: manual   Jobs: session-local", file=stream)
+    if "self_test" in payload:
+        print(
+            "CLI self-test passed. Engine and review used separate fixture terminals.", file=stream
+        )
+        print(
+            "Verified linked worktrees, pinned instructions, duplicate-launch refusal and preserved state.",
+            file=stream,
+        )
 
 
 def main(argv: list[str] | None = None) -> int:

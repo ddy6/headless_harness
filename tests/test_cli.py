@@ -14,6 +14,14 @@ def test_machine_usage_error(capsys):
     assert json.loads(capsys.readouterr().out)["category"] == "validation"
 
 
+def test_self_test_refuses_combined_ledger_command_before_discovery(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    assert main(["doctor", "--self-test", "--migrate", "--json"]) == 2
+    response = json.loads(capsys.readouterr().out)
+    assert response["category"] == "validation" and "separately" in response["message"]
+    assert not list(tmp_path.iterdir())
+
+
 def test_cli_from_subdirectory_and_drift(tmp_path, monkeypatch, capsys):
     state = tmp_path / "private"
     monkeypatch.setenv("XDG_STATE_HOME", str(state))
