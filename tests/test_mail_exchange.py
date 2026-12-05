@@ -152,7 +152,7 @@ def test_managed_root_uses_bound_turn_and_can_recover_its_claim(team):
     assert not mailbox.tool(params)["success"]
 
 
-def test_delegated_checkpoint_pins_original_child_claim_and_refuses_wrong_actors(team):
+def test_delegated_checkpoint_pins_original_child_claim_and_refuses_wrong_actors(team, monkeypatch):
     root = team.review
     with team.connect() as db, store.transaction(db):
         spec = json.loads(mail._actor(db, root)["spec"])
@@ -166,7 +166,8 @@ def test_delegated_checkpoint_pins_original_child_claim_and_refuses_wrong_actors
         Deployment(DEPLOYMENT_ID, team.directory), {}, "review", team.directory, spec, "fixture"
     )
     box.root = root
-    box.turn_started = 0.0
+    monkeypatch.setattr(managed, "time", SimpleNamespace(monotonic=lambda: 130.0))
+    box.turn_started = 10.0
     slot = spec["slots"]["reviewer"]
     participant = {
         "child": "native-reviewer",
