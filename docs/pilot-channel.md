@@ -1,0 +1,49 @@
+# Run development teams from a local pilot channel
+
+One installation serves multiple trusted Git repositories. Each unrelated repository gets its own deployment and ledger. Linked worktrees share their Git repository’s deployment. Harness finds the correct deployment from your current directory and state home. Keep the same state home across terminals for a team.
+
+## Install a qualified wheel
+
+Use a dedicated channel directory outside your Git worktrees. From the development checkout, give the installer the exact wheel and the SHA-256 recorded in its qualification report. The command creates a versioned virtual environment, installs offline, and exercises the installed CLI before selecting it.
+
+~~~sh
+channel="$HOME/.local/share/headless-harness-pilot"
+python3.11 -I scripts/pilot_channel.py --home "$channel" install "$wheel" --sha256 "$digest"
+export PATH="$channel/bin:$PATH"
+harness --version
+~~~
+
+Here `wheel` is the path to the qualified wheel file and `digest` is its 64-character SHA-256. Add the channel's bin directory to your usual shell path once, or link its `harness` executable into a directory already on that path. Run `harness doctor --host` to inspect the local Codex version.
+
+## Start a team
+
+In a new trusted Git worktree, run the commands below. Review the preview before applying the preset. In an existing deployment, begin with `harness status` and check seat availability before launching.
+
+~~~sh
+harness init --template small-team --dry-run
+harness init --template small-team
+harness launch engine --dry-run
+harness launch review --dry-run
+~~~
+
+Run `harness launch engine` and `harness launch review` in separate terminals. The default launcher uses the operator’s Codex workspace permissions. For independent editing, create a linked review worktree, then use `harness root set review --worktree /absolute/path/to/review` before launching. Repeat initialization in an unrelated repository for a separate team. The opt-in managed launcher supports authenticated mail on macOS with Codex 0.173.0 and uses read-only filesystem access. Job return remains manual. [Launcher modes](prototype.md)
+
+## Ship an update locally
+
+Give each pilot build a new package version. Commit the source and run the following from the clean development checkout. The build produces a wheel, `SHA256SUMS` and its installed qualification report under `dist/vVERSION/`.
+
+~~~sh
+.venv/bin/python -I scripts/ci.py --pilot-wheel
+~~~
+
+Check that hosted CI passed for that commit, compare both hosted wheel digests to the local build, and exercise the feature through the installed candidate. For a behavior change affecting active teams, exercise the old and new versions against representative disposable deployment state. Promote the verified wheel with the same `install` command used for bootstrap. This switches the shared executable atomically. Everyone using the channel gets the update on their next CLI invocation. Running processes and startup packets keep their version-specific interpreters. There is no polling service or package index.
+
+The selector checks the registry and ledger schema definitions. If either differs, use an isolated state copy to test the migration and arrange a deployment cutover. A matching schema still requires testing any changed behavior or saved-record format. Use the retained executable for a live team that needs the previous behavior.
+
+~~~sh
+python3.11 -I scripts/pilot_channel.py --home "$channel" status
+"$channel/versions/$version/bin/harness" --version
+python3.11 -I scripts/pilot_channel.py --home "$channel" rollback "$version"
+~~~
+
+Rollback selects a previously installed executable. Deployment data stays at its current revision. Confirm that the older version can read the current deployment state before rollback. Keep a matching backup for any data recovery. Public tagged releases have their own qualification and publication step. [Recovery](recovery.md) · [Release installation](operator-guide.md)

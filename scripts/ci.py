@@ -1,6 +1,7 @@
 """Run local and hosted checks, then smoke-test the distributable wheel."""
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -275,9 +276,55 @@ def verify_config_cli(cli: Path, temp: Path, version: str) -> None:
     )
 
 
+def save_pilot_wheel(dist: Path, wheel: Path, qualification: Path) -> None:
+    digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    sums = f"{digest}  {wheel.name}\n"
+
+    def qualified(path):
+        report = json.loads(path.read_text())
+        return (
+            report.get("schema") == 1
+            and report.get("version") == dist.name.removeprefix("v")
+            and report.get("outcome") == "reduced-fixture-passed"
+            and report.get("wheel_sha256") == digest
+            and report.get("installed_payload_verified") is True
+        )
+
+    if not qualified(qualification):
+        raise ValueError(
+            "Pilot wheel requires a passing installed qualification for its version and digest"
+        )
+    dist.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dist.parent) as temporary:
+        staged = Path(temporary) / "release"
+        staged.mkdir()
+        shutil.copyfile(wheel, staged / wheel.name)
+        shutil.copyfile(qualification, staged / "qualification.json")
+        (staged / "SHA256SUMS").write_text(sums)
+        try:
+            staged.rename(dist)
+        except OSError as error:
+            if error.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not dist.is_dir():
+                raise
+            if (dist / "SHA256SUMS").read_text() != sums or (
+                hashlib.sha256((dist / wheel.name).read_bytes()).hexdigest() != digest
+            ):
+                raise ValueError("Pilot version already has different bytes. Assign a new version.")
+            try:
+                os.link(staged / "qualification.json", dist / "qualification.json")
+            except FileExistsError:
+                if not qualified(dist / "qualification.json"):
+                    raise ValueError("Retained pilot report differs from its wheel qualification.")
+    print(f"Qualified pilot wheel in {dist}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--release-tag", help="verify vX.Y.Z and place the tested wheel in dist/")
+    outputs = parser.add_mutually_exclusive_group()
+    outputs.add_argument(
+        "--pilot-wheel", action="store_true", help="retain the qualified wheel in dist/vVERSION"
+    )
+    outputs.add_argument("--release-tag", help="verify vX.Y.Z and place the tested wheel in dist/")
     parser.add_argument("--stage", choices=("all", "source", "wheel"), default="all")
     parser.add_argument(
         "--measurements",
@@ -288,11 +335,13 @@ def main() -> None:
         "--qualification", type=Path, help="run the disposable pilot and write its JSON report"
     )
     args = parser.parse_args()
-    if args.stage == "source" and (args.release_tag or args.measurements or args.qualification):
+    if args.stage == "source" and (
+        args.release_tag or args.pilot_wheel or args.measurements or args.qualification
+    ):
         parser.error("The selected options require the wheel stage")
     check_revision(ROOT, os.environ.get("GITHUB_SHA"))
     version = project_version(ROOT, args.release_tag)
-    frozen = args.release_tag or args.qualification
+    frozen = args.release_tag or args.pilot_wheel or args.qualification
     if frozen and subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT):
         raise ValueError("Build a release candidate from a clean checkout")
     if args.stage in {"source", "all"}:
@@ -319,14 +368,19 @@ def main() -> None:
         epoch = subprocess.check_output(
             ["git", "show", "-s", "--format=%ct", "HEAD"], cwd=ROOT, text=True
         ).strip()
+        qualification = args.qualification
+        if args.pilot_wheel and qualification is None:
+            qualification = temp / "qualification.json"
         wheel = smoke_wheel(
             source,
             temp,
             version,
             source_epoch=epoch,
             measurements=args.measurements,
-            qualification=args.qualification,
+            qualification=qualification,
         )
+        if args.pilot_wheel:
+            save_pilot_wheel(ROOT / "dist" / f"v{version}", wheel, qualification)
         if args.release_tag:
             dist = ROOT / "dist" / args.release_tag
             dist.mkdir(parents=True, exist_ok=True)

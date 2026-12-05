@@ -171,9 +171,9 @@ def wheel_digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def verify_install(pilot, wheel):
+def verify_install(pilot, wheel, version=VERSION):
     fields = "installed-wheel-payload"
-    metadata = f"headless_harness-{VERSION}.dist-info"
+    metadata = f"headless_harness-{version}.dist-info"
     try:
         with ZipFile(wheel) as archive:
             names = [item.filename for item in archive.infolist() if not item.is_dir()]
@@ -211,7 +211,7 @@ def verify_install(pilot, wheel):
         stdin=json.dumps(list(expected)).encode(),
     )
     actual = parse(raw.stdout, fields)
-    check(actual.get("version") == VERSION and actual.get("files") == expected, fields)
+    check(actual.get("version") == version and actual.get("files") == expected, fields)
     check(
         actual.get("package") == sorted(name for name in expected if name.startswith("harness/")),
         fields,
@@ -613,6 +613,9 @@ def main(argv=None):
         "--python", type=Path, required=True, help="interpreter with exactly this wheel installed"
     )
     parser.add_argument("--wheel", type=Path, required=True)
+    parser.add_argument(
+        "--verify-payload-version", help="only compare this installed version against its wheel"
+    )
     source = parser.add_mutually_exclusive_group()
     source.add_argument(
         "--codex", type=Path, help="absolute path to a local Codex executable for passive probing"
@@ -634,6 +637,10 @@ def main(argv=None):
                 codex=args.codex,
                 use_host_codex=not args.no_codex,
             )
+            if args.verify_payload_version:
+                verify_install(pilot, wheel, args.verify_payload_version)
+                print("Verified installed pilot payload")
+                return 0
             report.update(qualify(pilot, wheel))
         check(report["wheel_sha256"] == wheel_digest(wheel), "wheel-changed-during-qualification")
         report["outcome"] = "reduced-fixture-passed"

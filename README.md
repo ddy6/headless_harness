@@ -10,6 +10,8 @@ The 0.0.3 CLI prototype adds an unattended two-terminal check. Run `harness doct
 
 In the development checkout, `harness status engine` inspects the engine seat. It shows the recorded generation and binding, the source of its model and effort settings, each startup slot's recorded readiness, and the return mode. Use `harness status engine --json` for scripts. A new launch packet includes the exact command for its seat so a root can use the same installation from its worktree. The 0.0.3 wheel provides the whole-deployment view with `harness status --json`.
 
+For a local rolling pilot, use a dedicated installation shared by your repositories. Each qualified update selects a new version for future CLI invocations. Running terminals retain their original installation. [Local pilot installation and updates](docs/pilot-channel.md)
+
 ## Inspect a deployment with MCP
 
 Version 0.0.3 includes an optional local stdio server. From the wheel directory, install it with `python -m pip install './headless_harness-0.0.3-py3-none-any.whl[mcp]'`. From the source checkout, use `python -m pip install '.[mcp]'`. Configure your MCP client to launch the installed `harness-mcp` executable with arguments `["--worktree", "/absolute/path/to/worktree"]`. Supply the same `XDG_STATE_HOME` as the CLI if you use a custom state directory. Initialize the deployment with the CLI before connecting.
