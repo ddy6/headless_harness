@@ -4,6 +4,16 @@ from pathlib import Path
 import pytest
 
 from scripts.ci import check_doc_links, check_revision, project_version, smoke_wheel
+from scripts.scan_wheel import WEBSOCKET_GUID_DECLARATION, has_private_content
+
+
+def test_wheel_scanner_recognizes_only_the_protocol_constant():
+    name = "harness/managed_wire.py"
+    declaration = WEBSOCKET_GUID_DECLARATION
+    assert not has_private_content(name, declaration + b"\n")
+    assert has_private_content("harness/other.py", declaration)
+    assert has_private_content(name, declaration + b" # /home/operator/private")
+    assert has_private_content(name, declaration + b"\n# /home/operator/private")
 
 
 @pytest.mark.parametrize("object_format", ["sha1", "sha256"])

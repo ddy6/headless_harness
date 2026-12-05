@@ -17,6 +17,16 @@ PRIVATE = re.compile(
     rb"-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----|"
     rb"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}))"
 )
+# RFC 6455 section 4.2.2 defines this public WebSocket handshake constant.
+WEBSOCKET_GUID_DECLARATION = b'_WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"'
+
+
+def has_private_content(name, data):
+    if name == "harness/managed_wire.py":
+        return any(
+            PRIVATE.search(line) for line in data.splitlines() if line != WEBSOCKET_GUID_DECLARATION
+        )
+    return PRIVATE.search(data) is not None
 
 
 def scan(wheel, source):
@@ -47,7 +57,7 @@ def scan(wheel, source):
             raise ValueError("Wheel RECORD member mismatch")
         for name, checksum, size in rows:
             data = archive.read(name)
-            if PRIVATE.search(data):
+            if has_private_content(name, data):
                 raise ValueError(f"Private content signature in {name}")
             if name in allowed and data != allowed[name].read_bytes():
                 raise ValueError(f"Package member differs from source: {name}")
