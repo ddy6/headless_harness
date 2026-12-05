@@ -20,6 +20,10 @@ printf '%s\n' "$harness_demo"
 
 Use this state home throughout the walkthrough, including in the second terminal. Existing `pipx` or `uv` users can install the same checked wheel with `pipx install --python python3 ./headless_harness-0.0.2-py3-none-any.whl` or `uv tool install --python python3 ./headless_harness-0.0.2-py3-none-any.whl` instead.
 
+### Upgrading a v0.0.1 deployment
+
+After installing the verified v0.0.2 wheel, run `harness --version` and `harness status --json` from the registered worktree with its original state home. A schema-3 deployment reports that it needs migration. Run `harness doctor --migrate --json` to create a pre-migration ledger backup and advance to schema 9. Run `harness doctor --ledger --json` to inspect the held operations. Reinstalling the v0.0.1 executable leaves the ledger at schema 9, which v0.0.1 cannot open. Retain the original wheel, managed files and matching state backup for rollback. [Recovery procedure](recovery.md)
+
 ## Configure and preview a disposable team
 
 Create a new Git repository and a linked review worktree. These commands use SHA-256, with SHA-1 also supported for user repositories.

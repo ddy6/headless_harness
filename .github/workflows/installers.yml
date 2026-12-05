@@ -1,0 +1,73 @@
+name: CLI installers
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/installers.yml
+      - scripts/qualify_installers.py
+      - tests/test_qualify_installers.py
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/installers.yml
+      - scripts/qualify_installers.py
+      - tests/test_qualify_installers.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  installers:
+    name: pipx and uv (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: "3.11"
+          - os: macos-15
+            python: "3.12"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Provision isolated installers
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/harness-installers"
+          "$RUNNER_TEMP/harness-installers/bin/python" -I -m pip --isolated install \
+            --only-binary=:all: pipx==1.14.0 uv==0.9.28
+          "$RUNNER_TEMP/harness-installers/bin/python" -I -m pip --isolated download \
+            --only-binary=:all: --no-deps --dest "$RUNNER_TEMP" pip==26.0.1
+      - name: Fetch the two pinned public releases
+        shell: bash
+        run: |
+          set -euo pipefail
+          for version in 0.0.1 0.0.2; do
+            wheel="headless_harness-$version-py3-none-any.whl"
+            curl --fail --location --silent --show-error --retry 2 \
+              "https://github.com/ddy6/headless_harness/releases/download/v$version/$wheel" \
+              --output "$RUNNER_TEMP/$wheel"
+          done
+      - name: Exercise both installers and the pinned upgrade
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/harness-installers/bin"
+          "$tools/python" -I scripts/qualify_installers.py \
+            --pipx "$tools/pipx" --uv "$tools/uv" \
+            --old-wheel "$RUNNER_TEMP/headless_harness-0.0.1-py3-none-any.whl" \
+            --new-wheel "$RUNNER_TEMP/headless_harness-0.0.2-py3-none-any.whl" \
+            --pip-seed-wheel "$RUNNER_TEMP/pip-26.0.1-py3-none-any.whl" \
+            --output "$RUNNER_TEMP/installer-qualification.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: installer-qualification-${{ matrix.os }}
+          path: ${{ runner.temp }}/installer-qualification.json
+          if-no-files-found: ignore
