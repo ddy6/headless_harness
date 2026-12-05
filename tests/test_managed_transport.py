@@ -8,9 +8,16 @@ from uuid import uuid4
 import pytest
 
 from harness import managed_wire as wire
-from harness.managed_transport import ManagedRPCError, ManagedTransport, _foreground_terminal
+from harness.managed_transport import (
+    ManagedRPCError,
+    ManagedTransport,
+    ManagedTransportError,
+    _foreground_terminal,
+)
 
 TOOL = {"name": "fixture_mailbox", "inputSchema": {"type": "object"}}
+ROLE = "harness_mail_pinned"
+CHILD_TOOL = "harness_mail"
 
 
 class Terminal:
@@ -22,11 +29,13 @@ class Terminal:
 
 
 class Broker(ManagedTransport):
-    def __init__(self, worktree):
+    def __init__(self, worktree, **options):
         self.native = []
         self.committed = []
         self.invoked = []
-        super().__init__("/bin/codex", worktree, on_admitted=self.admit, on_tool=self.tool)
+        super().__init__(
+            "/bin/codex", worktree, on_admitted=self.admit, on_tool=self.tool, **options
+        )
         self._server = object()
         self._initialize = {"userAgent": "fixture", "platformFamily": "unix"}
         self._front = self.front = Terminal()
@@ -123,6 +132,518 @@ class Broker(ManagedTransport):
         )
         self.drain_actions()
         return self.native[-1]["result"]["success"]
+
+
+class ChildBroker(Broker):
+    def __init__(self, worktree):
+        self.profile = worktree.resolve() / "role.toml"
+        self.profile.write_text(
+            'model = "luna"\nmodel_reasoning_effort = "medium"\n'
+            'sandbox_mode = "read-only"\ndeveloper_instructions = "pinned"\n'
+        )
+        self.profile.chmod(0o600)
+        self.child = str(uuid4())
+        self.calls = []
+        self.child_invocations = []
+        self.child_status = "idle"
+        self.child_role = ROLE
+        self.child_parent = None
+        self.child_model = "luna"
+        self.child_effort = "medium"
+        self.permission = ":read-only"
+        self.latest_child_turn = None
+        self.persisted_items = []
+        self.boot = {
+            "id": "boot",
+            "status": "completed",
+            "items": [{"type": "agentMessage", "text": "READY"}],
+        }
+        super().__init__(
+            worktree, role_files={ROLE: self.profile}, on_child_tool=self.handle_child_mail
+        )
+        self._approved_tools.add((None, CHILD_TOOL))
+        self.child_parent = self.thread
+        self.enroll()
+        self.turn_start("root-checkpoint")
+        self.spawn(self.child)
+
+    def handle_child_mail(self, params, participant):
+        self.child_invocations.append((params, participant))
+        return {"success": True, "contentItems": []}
+
+    def spawn(self, child, *, slot_path="/root/reviewer"):
+        self.event(
+            "item/completed",
+            turnId="root-checkpoint",
+            item=self.spawn_item(child, slot_path=slot_path),
+        )
+
+    @staticmethod
+    def spawn_item(child, *, slot_path="/root/reviewer"):
+        return {
+            "type": "subAgentActivity",
+            "kind": "started",
+            "id": f"spawn-{child}",
+            "agentThreadId": child,
+            "agentPath": slot_path,
+            "model": "luna",
+            "reasoningEffort": "medium",
+        }
+
+    def child_view(self):
+        return {
+            "id": self.child,
+            "parentThreadId": self.child_parent,
+            "agentRole": self.child_role,
+            "model": self.child_model,
+            "reasoningEffort": self.child_effort,
+            "status": {"type": self.child_status},
+        }
+
+    def _request(self, method, params=None, **kwargs):
+        self.calls.append((method, params))
+        if method == "thread/list":
+            return {"data": [self.child_view()]}
+        if method == "thread/read":
+            assert params == {"threadId": self.child, "includeTurns": False}
+            return {"thread": self.child_view()}
+        if method == "thread/items/read":
+            return {"data": self.persisted_items}
+        assert method == "thread/turns/list"
+        sort = params["sortDirection"]
+        assert params == {"threadId": self.child, "limit": 1, "sortDirection": sort}
+        assert sort in {"asc", "desc"}
+        return {"data": [self.boot if sort == "asc" else self.latest_child_turn]}
+
+    def _send(self, row):
+        super()._send(row)
+        if row.get("method") == "thread/resume":
+            self.calls.append(("thread/resume", row["params"]))
+            if self.child_status == "notLoaded":
+                self.child_status = "idle"
+            self.native_reply(
+                {
+                    "thread": self.child_view(),
+                    "model": self.child_model,
+                    "reasoningEffort": self.child_effort,
+                    "approvalPolicy": "on-request",
+                    "sandbox": {"type": "readOnly"},
+                    "activePermissionProfile": {"id": self.permission},
+                }
+            )
+
+    def child_event(self, method, *, child=None, **params):
+        self._handle_server(
+            {
+                "method": method,
+                "params": {"threadId": child or self.child, **params},
+            }
+        )
+
+    def child_start(self, turn, *, child=None):
+        self.child_status = "active"
+        if child is None or child == self.child:
+            self.latest_child_turn = {"id": turn, "status": "inProgress"}
+        self.child_event("turn/started", child=child, turn={"id": turn})
+
+    def child_callback(self, turn, call, args, *, child=None, item_args=None, tool=CHILD_TOOL):
+        child = child or self.child
+        self.child_event(
+            "item/started",
+            child=child,
+            turnId=turn,
+            item={
+                "type": "dynamicToolCall",
+                "id": call,
+                "tool": tool,
+                "arguments": args if item_args is None else item_args,
+            },
+        )
+        self._handle_server(
+            {
+                "id": f"child-{call}",
+                "method": "item/tool/call",
+                "params": {
+                    "threadId": child,
+                    "turnId": turn,
+                    "callId": call,
+                    "tool": tool,
+                    "arguments": args,
+                },
+            }
+        )
+        self.drain_actions()
+        return self.native[-1]["result"]["success"]
+
+
+def test_child_ready_checkpoint_then_only_native_read_or_ack(tmp_path, monkeypatch):
+    monkeypatch.setattr("harness.managed_transport._PROOF_TIMEOUT", 0.01)
+    broker = ChildBroker(tmp_path)
+    read = {"action": "read", "claim_id": "owned"}
+    ack = {"action": "ack", "claim_id": "owned", "disposition": "handled"}
+    broker.child_start("boot")
+    assert not broker.child_callback("boot", "first", read)
+    assert not broker.ready_participants()
+    broker.child_event("turn/completed", turn={"id": "boot", "status": "completed"})
+    broker.child_status = "idle"
+
+    [participant] = broker.ready_participants()
+    assert participant == {
+        "parent": broker.thread,
+        "child": broker.child,
+        "task_path": "/root/reviewer",
+        "profile": ROLE,
+        "model": "luna",
+        "effort": "medium",
+        "permission_profile": ":read-only",
+        "approval_policy": "on-request",
+        "spawn_turn": "root-checkpoint",
+        "spawn_item": f"spawn-{broker.child}",
+        "boot_turn": "boot",
+    }
+    assert [params for method, params in broker.calls if method == "thread/resume"] == [
+        {"threadId": broker.child}
+    ]
+    assert broker.ready_participants() == [participant]
+    assert not broker.child_callback("boot", "replayed-boot", read)
+    broker.child_start("next")
+    assert broker.child_callback("next", "read", read)
+    assert not broker.child_callback("next", "read", read)
+    assert broker.child_callback("next", "ack", ack)
+    assert not broker.child_callback("next", "list", {"action": "list"})
+    assert not broker.child_callback("next", "claim", {"action": "claim", "claim_id": "owned"})
+    assert not broker.child_callback("next", "match", read, item_args=ack)
+    assert not broker.child_callback("next", "extra", read | {"thread_id": broker.thread})
+    assert broker.child_invocations[0][1] == participant
+    broker.child_event("turn/completed", turn={"id": "next", "status": "completed"})
+    assert not broker.child_callback("next", "after", read)
+    assert len(broker.child_invocations) == 2
+
+
+@pytest.mark.parametrize("condition", ["canceled", "missing-ready", "changed-policy", "two-spawns"])
+def test_unqualified_boot_or_slot_never_grants_child_mail(tmp_path, condition):
+    broker = ChildBroker(tmp_path)
+    if condition == "canceled":
+        broker.boot["status"] = "interrupted"
+    elif condition == "missing-ready":
+        broker.boot["items"][0]["text"] = "READY for something else"
+    elif condition == "changed-policy":
+        broker.permission = ":workspace-write"
+    else:
+        broker.spawn(str(uuid4()), slot_path="reviewer")
+    assert broker.ready_participants() == []
+    resumes = [params for method, params in broker.calls if method == "thread/resume"]
+    assert len(resumes) == int(condition == "changed-policy")
+    broker.child_start("next")
+    assert not broker.child_callback("next", "read", {"action": "read", "claim_id": "owned"})
+    assert not broker.child_invocations
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("child_role", "different"),
+        ("child_model", "other-luna"),
+        ("child_effort", "high"),
+        ("child_parent", "other-parent"),
+    ],
+)
+def test_changed_live_child_metadata_refuses_and_revokes_grant(tmp_path, field, value):
+    broker = ChildBroker(tmp_path)
+    assert len(broker.ready_participants()) == 1
+    broker.child_start("next")
+    setattr(broker, field, value)
+    assert not broker.child_callback("next", "read", {"action": "read", "claim_id": "owned"})
+    assert not broker.child_invocations
+    assert broker._children[broker.child].participant is None
+
+
+def test_forked_child_and_role_snapshot_drift_refuse_in_current_lifetime(tmp_path):
+    broker = ChildBroker(tmp_path)
+    assert len(broker.ready_participants()) == 1
+    fork = str(uuid4())
+    claim = {"action": "read", "claim_id": "owned"}
+    broker.child_start("fork", child=fork)
+    assert not broker.child_callback("fork", "fork", claim, child=fork)
+    broker.profile.write_text(broker.profile.read_text() + "\n# changed")
+    broker.child_start("exact-child")
+    assert not broker.child_callback("exact-child", "drift", claim)
+    assert not broker.child_invocations
+    assert broker._children[broker.child].participant is None
+
+
+def test_attestation_race_holds_and_never_resumes_a_child_observed_active(tmp_path):
+    broker = ChildBroker(tmp_path)
+    original = broker._request
+
+    def concurrent_inputs(method, params=None, **kwargs):
+        result = original(method, params, **kwargs)
+        if method == "thread/turns/list":
+            broker.child_start("racing")
+        return result
+
+    broker._request = concurrent_inputs
+    assert broker.ready_participants() == []
+    assert all(method != "thread/resume" for method, _ in broker.calls)
+
+
+def test_registered_role_argv_uses_a_single_file_without_instruction_content(tmp_path, monkeypatch):
+    role_file = tmp_path / 'role with "quote".toml'
+    role_file.write_text(
+        'model = "luna"\nmodel_reasoning_effort = "medium"\ndeveloper_instructions = "pinned"\n'
+    )
+    role_file.chmod(0o600)
+    recorded = []
+
+    def start(argv, **kwargs):
+        recorded.append(argv)
+        raise OSError("fixture stops before native startup")
+
+    monkeypatch.setattr("harness.managed_transport.subprocess.Popen", start)
+    with pytest.raises(ManagedTransportError):
+        with ManagedTransport("/bin/codex", tmp_path, role_files={ROLE: role_file}):
+            raise AssertionError("fixture never enters")
+    assert recorded == [
+        [
+            "/bin/codex",
+            "app-server",
+            "--strict-config",
+            "--listen",
+            "stdio://",
+            "-c",
+            f'agents.{ROLE}.description="Managed Harness peer-mail role"',
+            "-c",
+            f"agents.{ROLE}.config_file={json.dumps(str(role_file.resolve()))}",
+        ]
+    ]
+
+
+def test_managed_native_role_rejects_an_unowned_mode_or_indirect_file(tmp_path):
+    role_file = tmp_path / "spec.toml"
+    role_file.write_text('model = "luna"\nmodel_reasoning_effort = "medium"\n')
+    role_file.chmod(0o644)
+    with pytest.raises(ValueError, match="role snapshot"):
+        ManagedTransport("/bin/codex", tmp_path, role_files={ROLE: role_file})
+    role_file.chmod(0o600)
+    link = tmp_path / "role-link.toml"
+    link.symlink_to(role_file)
+    with pytest.raises(ValueError, match="role snapshot"):
+        ManagedTransport("/bin/codex", tmp_path, role_files={ROLE: link})
+
+
+def test_unjoined_child_activity_during_resume_does_not_grant(tmp_path):
+    broker = ChildBroker(tmp_path)
+    native_send = broker._send
+
+    def send_with_activity(row):
+        if row.get("method") == "thread/resume":
+            broker.child_start("raced")
+            broker.child_status = "idle"
+        native_send(row)
+
+    broker._send = send_with_activity
+    assert broker.ready_participants() == []
+    assert broker._children[broker.child].resume_attempted
+    assert broker._children[broker.child].participant is None
+
+
+def test_joined_spawn_remains_eligible_after_parent_turn_cache_rotates(tmp_path):
+    broker = ChildBroker(tmp_path)
+    broker.event("turn/completed", turn={"id": "root-checkpoint"})
+    for index in range(136):
+        turn_id = f"parent-turn-{index}"
+        broker.turn_start(turn_id)
+        broker.event("turn/completed", turn={"id": turn_id})
+    broker.turn_start("new-root-checkpoint")
+    assert broker.writer_for(broker.thread, "root-checkpoint") is None
+    assert len(broker.ready_participants()) == 1
+    assert broker._children[broker.child].spawn_joined
+
+
+def test_spawn_activity_before_native_root_response_waits_for_join(tmp_path):
+    broker = ChildBroker(tmp_path)
+    broker._children.clear()
+    broker.event("turn/completed", turn={"id": "root-checkpoint"})
+    broker.terminal_request("turn/start", {"threadId": broker.thread, "input": []})
+    broker.event("turn/started", turn={"id": "unjoined"})
+    broker.event(
+        "item/completed",
+        turnId="unjoined",
+        item=broker.spawn_item(broker.child),
+    )
+    assert not broker._children[broker.child].spawn_joined
+    assert broker.ready_participants() == []
+    broker.native_reply({"turn": {"id": "unjoined"}})
+    broker.drain_actions()
+    assert broker._children[broker.child].spawn_joined
+    assert len(broker.ready_participants()) == 1
+
+
+def test_rotated_child_history_still_admits_latest_native_turn_only(tmp_path):
+    broker = ChildBroker(tmp_path)
+    claim = {"action": "read", "claim_id": "owned"}
+    assert len(broker.ready_participants()) == 1
+    for index in range(136):
+        turn_id = f"child-turn-{index}"
+        broker.child_start(turn_id)
+        broker.child_event("turn/completed", turn={"id": turn_id, "status": "completed"})
+    child = broker._children[broker.child]
+    assert "child-turn-0" not in child.recent_completed
+    assert len(child.recent_completed) == 128
+    assert child.participant is not None
+
+    broker.child_start("latest-live-turn")
+    assert broker.child_callback("latest-live-turn", "fresh", claim)
+    broker.child_event("turn/started", turn={"id": "child-turn-0"})
+    assert not broker.child_callback("child-turn-0", "old", claim)
+    broker.child_start("another-live-turn")
+    broker.latest_child_turn["status"] = "completed"
+    assert not broker.child_callback("another-live-turn", "completed", claim)
+    assert [params["callId"] for params, _ in broker.child_invocations] == ["fresh"]
+    latest_queries = [
+        params
+        for method, params in broker.calls
+        if method == "thread/turns/list" and params["sortDirection"] == "desc"
+    ]
+    assert len(latest_queries) == 3
+    assert all(
+        query["limit"] == 1 and query["threadId"] == broker.child for query in latest_queries
+    )
+
+
+@pytest.fixture
+def cold_child(tmp_path):
+    broker = ChildBroker(tmp_path)
+    [receipt] = broker.ready_participants()
+    broker._children.clear()
+    broker.calls.clear()
+    broker.native.clear()
+    broker._resume_id = broker.thread
+    broker.child_status = "notLoaded"
+    broker.latest_child_turn = {"id": "last-saved", "status": "completed"}
+    broker.persisted_items.append(
+        {
+            "turnId": receipt["spawn_turn"],
+            "item": broker.spawn_item(broker.child),
+        }
+    )
+    return broker, receipt
+
+
+def test_exact_cold_child_restores_receipt_without_user_input(cold_child):
+    broker, receipt = cold_child
+    assert broker.ready_participants() == []
+    assert not broker.calls
+    assert broker.ready_participants(prior=[receipt]) == [receipt]
+    assert broker.calls == [
+        (
+            "thread/items/read",
+            {
+                "threadId": broker.thread,
+                "turnId": receipt["spawn_turn"],
+                "itemIds": [receipt["spawn_item"]],
+            },
+        ),
+        ("thread/list", {"parentThreadId": broker.thread, "limit": 9}),
+        ("thread/read", {"threadId": broker.child, "includeTurns": False}),
+        ("thread/turns/list", {"threadId": broker.child, "limit": 1, "sortDirection": "asc"}),
+        ("thread/turns/list", {"threadId": broker.child, "limit": 1, "sortDirection": "desc"}),
+        ("thread/resume", {"threadId": broker.child}),
+    ]
+    assert [row["method"] for row in broker.native] == ["thread/resume"]
+    claim = {"action": "read", "claim_id": "prior-claim"}
+    assert not broker.child_callback("last-saved", "old", claim)
+    broker.child_start("fresh-after-cold-resume")
+    assert broker.child_callback("fresh-after-cold-resume", "new", claim)
+    assert broker.child_invocations[0][1] == receipt
+
+
+def test_cold_recovery_refuses_legacy_receipt_duplicate_or_fresh_root(cold_child):
+    broker, receipt = cold_child
+    legacy = {key: value for key, value in receipt.items() if key != "spawn_item"}
+    assert broker.ready_participants(prior=[legacy]) == []
+    assert broker.ready_participants(prior=[receipt, receipt]) == []
+    other = receipt | {"child": str(uuid4())}
+    assert broker.ready_participants(prior=[receipt, other]) == []
+    broker._resume_id = None
+    assert broker.ready_participants(prior=[receipt]) == []
+    assert not broker._children and not broker.calls
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "item-id",
+        "item-turn",
+        "item-kind",
+        "item-path",
+        "item-child",
+        "item-model",
+        "related-role",
+        "boot-id",
+        "canceled-boot",
+        "latest-active",
+        "active-child",
+    ],
+)
+def test_cold_recovery_holds_unmatched_or_active_native_evidence(cold_child, change):
+    broker, receipt = cold_child
+    entry = broker.persisted_items[0]
+    item = entry["item"]
+    if change == "item-id":
+        item["id"] = "wrong"
+    elif change == "item-turn":
+        entry["turnId"] = "wrong"
+    elif change == "item-kind":
+        item["kind"] = "interacted"
+    elif change == "item-path":
+        item["agentPath"] = "/root/another"
+    elif change == "item-child":
+        item["agentThreadId"] = str(uuid4())
+    elif change == "item-model":
+        item["model"] = "wrong"
+    elif change == "related-role":
+        broker.child_role = "default"
+    elif change == "boot-id":
+        broker.boot["id"] = "replacement-ready"
+    elif change == "canceled-boot":
+        broker.boot["status"] = "interrupted"
+    elif change == "latest-active":
+        broker.latest_child_turn["status"] = "inProgress"
+    elif change == "active-child":
+        broker.child_status = "active"
+    assert broker.ready_participants(prior=[receipt]) == []
+    assert not any(method == "thread/resume" for method, _ in broker.calls)
+
+
+def test_cold_prior_recovery_never_selects_live_replacement(cold_child):
+    broker, receipt = cold_child
+    other = str(uuid4())
+    broker.spawn(other, slot_path="/root/other-slot")
+    original = broker._request
+
+    def unrelated_child(method, params=None, **kwargs):
+        if method == "thread/list":
+            return {"data": [broker.child_view() | {"id": other}]}
+        return original(method, params, **kwargs)
+
+    broker._request = unrelated_child
+    assert broker.ready_participants(prior=[receipt]) == []
+    assert all(method != "thread/resume" for method, _ in broker.calls)
+
+
+def test_cold_recovery_refuses_duplicate_native_role_in_same_roster(cold_child):
+    broker, receipt = cold_child
+    original = broker._request
+
+    def duplicate_role(method, params=None, **kwargs):
+        if method == "thread/list":
+            return {"data": [broker.child_view(), broker.child_view() | {"id": str(uuid4())}]}
+        return original(method, params, **kwargs)
+
+    broker._request = duplicate_role
+    assert broker.ready_participants(prior=[receipt]) == []
+    assert all(method != "thread/resume" for method, _ in broker.calls)
 
 
 def test_resumed_root_keeps_native_thread_list_filters(tmp_path):

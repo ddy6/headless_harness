@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from harness import cli, dispatch, mail, managed, store
+from harness import cli, dispatch, mail, managed, managed_delegation, store, waits
 from harness.config import compile_config, preset_files
 from harness.discovery import Deployment
 
@@ -150,6 +150,98 @@ def test_managed_root_uses_bound_turn_and_can_recover_its_claim(team):
     }
     assert mailbox.operate(team.review, {"action": "ack", "claim_id": token}) is True
     assert not mailbox.tool(params)["success"]
+
+
+def test_delegated_checkpoint_pins_original_child_claim_and_refuses_wrong_actors(team):
+    root = team.review
+    with team.connect() as db, store.transaction(db):
+        spec = json.loads(mail._actor(db, root)["spec"])
+        spec["instruction_digests"] = {slot["role"]: "d" * 64 for slot in spec["slots"].values()}
+        spec["managed_mail_handlers"] = managed_delegation.profile_names(spec)
+        db.execute(
+            "UPDATE launch_specs SET spec=? WHERE intent IN (SELECT id FROM launch_intents WHERE lineage=?)",
+            (store.encoded(spec), root.lineage),
+        )
+    box = managed.ManagedMailbox(
+        Deployment(DEPLOYMENT_ID, team.directory), {}, "review", team.directory, spec, "fixture"
+    )
+    box.root = root
+    box.turn_started = 0.0
+    slot = spec["slots"]["reviewer"]
+    participant = {
+        "child": "native-reviewer",
+        "parent": root.thread,
+        "task_path": "/root/reviewer",
+        "profile": spec["managed_mail_handlers"]["reviewer"],
+        "model": slot["model"],
+        "effort": slot["effort"],
+        "permission_profile": ":read-only",
+        "approval_policy": "on-request",
+        "spawn_turn": "initial-parent",
+        "spawn_item": "original-spawn",
+        "boot_turn": "child-ready",
+    }
+    box.transport = SimpleNamespace(ready_participants=lambda: [participant])
+    with team.connect() as db:
+        request(db, team)
+    args = {"action": "checkpoint"}
+    first = box.operate(root, args)
+    assert first["status"] == "claimed" and first["slot"] == "reviewer"
+    token = first["claims"][0]["claim"]
+    repeated = box.operate(root, args)
+    assert repeated["status"] == "already-claimed" and repeated["claims"] == first["claims"]
+    box.previous = root
+
+    def fresh_connection(*, prior):
+        assert prior == [participant | {"slot": "reviewer"}]
+        return [participant]
+
+    box.transport = SimpleNamespace(ready_participants=fresh_connection)
+    assert box.operate(root, args) == repeated
+    box.transport = SimpleNamespace(ready_participants=lambda *, prior: [])
+    assert box.operate(root, args) == {"status": "held", "slot": None, "claims": []}
+    box.previous = None
+    box.transport = SimpleNamespace(ready_participants=lambda: [participant])
+    with pytest.raises(store.StateConflict):
+        box.operate(root, {"action": "read", "claim_id": token})
+
+    def child(action, source=participant, **fields):
+        return box.child_tool(
+            {
+                "tool": "harness_mail",
+                "threadId": source["child"],
+                "arguments": {"action": action, **fields},
+            },
+            source,
+        )
+
+    assert not child("send", to="engine", id="child-send", body="wrong")["success"]
+    assert not child("read", participant | {"child": "different-child"}, claim_id=token)["success"]
+    assert not child("read", participant | {"profile": "default"}, claim_id=token)["success"]
+    assert child("read", claim_id=token)["success"]
+    helper = participant["child"]
+    job = waits.OwnedResult(root.thread, "session", "fixture-job", "running")
+    with team.connect() as db:
+        with store.transaction(db):
+            db.execute("INSERT INTO child_duties VALUES(?,?)", (helper, "wait-owner"))
+        cycle = waits.prepare(
+            db, root, helper, job, clock="fixture", boot="fixture", deadline=100, expires=200
+        )["id"]
+    assert box.operate(root, args)["status"] == "held"
+    assert not child("read", claim_id=token)["success"]
+    assert not child("ack", claim_id=token)["success"]
+    with team.connect() as db:
+        waits.record_turn(db, root, cycle, "manual")
+        waits.inspected(db, root, cycle, job, turn="manual", first_action=True)
+    with team.connect() as db, store.transaction(db):
+        db.execute("DELETE FROM child_duties WHERE child=?", (participant["child"],))
+    assert not child("ack", claim_id=token)["success"]
+    with team.connect() as db, store.transaction(db):
+        db.execute("INSERT INTO child_duties VALUES(?,?)", (participant["child"], "peer-mail"))
+    assert child("ack", claim_id=token)["success"]
+    assert child("ack", claim_id=token)["success"]
+    assert not child("read", claim_id=token)["success"]
+    assert box.operate(root, args)["status"] == "not-due"
 
 
 def test_managed_datagram_only_delivers_authorized_pending_mail_once(team, monkeypatch):

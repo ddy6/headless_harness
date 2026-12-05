@@ -58,7 +58,10 @@ def launch(
     model: str | None = None,
     effort: str | None = None,
     managed: bool = False,
+    delegate_mail: bool = False,
 ) -> dict:
+    if delegate_mail and not managed:
+        raise ValueError("--delegate-mail requires --managed.")
     files = read_config(repo.worktree / ".harness")
     report = host.host_report()
     overrides = {
@@ -92,12 +95,16 @@ def launch(
             for name in names
         },
     }
-    argv = host.launch_argv(report.get("cli_path") or "/codex", path, spec, role_paths, alias=alias)
     managed_problem = None
     if managed:
         from . import managed as supervisor
 
         managed_problem = supervisor.availability(report)
+        if delegate_mail:
+            from . import managed_delegation
+
+            spec["managed_mail_handlers"] = managed_delegation.profile_names(spec)
+    argv = host.launch_argv(report.get("cli_path") or "/codex", path, spec, role_paths, alias=alias)
     existing = None
     if deployment:
         with store.connect(deployment.directory, deployment.id, readonly=True) as db:
@@ -271,6 +278,8 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
         }
         if current and (current.get("endpoint") or "").startswith("managed-mail:"):
             roots[alias]["actor_mode"] = "managed-root-mail"
+            if requested.get("managed_mail_handlers"):
+                roots[alias]["delegated_mail_slots"] = list(requested["managed_mail_handlers"])
             detached = current["endpoint"] == "managed-mail:disconnected"
             roots[alias]["mail_channel"] = "disconnected" if detached else "recorded"
             if detached:

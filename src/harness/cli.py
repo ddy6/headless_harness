@@ -76,6 +76,11 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="use the read-only Codex terminal with authenticated root mail (macOS)",
     )
+    start.add_argument(
+        "--delegate-mail",
+        action="store_true",
+        help="allow an enrolled startup mail handler to read and acknowledge assigned claims",
+    )
     output_flag(start)
     status = commands.add_parser("status", help="read the local deployment and reservation state")
     status.add_argument("seat", nargs="?", help="inspect one seat and its startup slots")
@@ -363,6 +368,7 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
             model=args.model,
             effort=args.effort,
             managed=args.managed,
+            delegate_mail=args.delegate_mail,
         )
     if args.command == "rebind":
         deploy = rebind_deployment(

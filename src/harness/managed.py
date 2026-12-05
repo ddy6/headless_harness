@@ -8,6 +8,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -24,6 +25,7 @@ _FIELDS = {
     "claim": ({"id"}, set()),
     "read": ({"claim_id"}, set()),
     "ack": ({"claim_id"}, {"disposition"}),
+    "checkpoint": (set(), set()),
 }
 TOOL_SPEC = {
     "type": "function",
@@ -36,7 +38,10 @@ TOOL_SPEC = {
     "inputSchema": {
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": list(_FIELDS)},
+            "action": {
+                "type": "string",
+                "enum": [action for action in _FIELDS if action != "checkpoint"],
+            },
             **{
                 name: {"type": "string"}
                 for name in ("to", "body", "id", "kind", "reply_to", "claim_id", "disposition")
@@ -107,6 +112,7 @@ class ManagedMailbox:
         self.root = None
         self.thread = None
         self.active_turn = None
+        self.turn_started = None
         self.lock = threading.RLock()
 
     def connect(self):
@@ -179,6 +185,7 @@ class ManagedMailbox:
                             self.reservation["lineage"], self.reservation["epoch"], thread
                         )
             self.active_turn = turn
+            self.turn_started = time.monotonic()
 
     def disconnected(self):
         if self.root is None:
@@ -197,6 +204,7 @@ class ManagedMailbox:
             with self.lock:
                 if (params.get("turn") or {}).get("id") == self.active_turn:
                     self.active_turn = None
+                    self.turn_started = None
 
     def tool(self, params):
         try:
@@ -221,6 +229,19 @@ class ManagedMailbox:
     def operate(self, root, args):
         action = _arguments(args)
         with self.connect() as db:
+            if action == "checkpoint":
+                if not self.spec.get("managed_mail_handlers") or self.turn_started is None:
+                    raise store.StateConflict("This terminal has no active delegated mail grant.")
+                from .managed_delegation import checkpoint
+
+                return checkpoint(
+                    db,
+                    root,
+                    self.spec,
+                    time.monotonic() - self.turn_started,
+                    self.transport,
+                    reconnected=self.previous is not None,
+                )
             if action == "send":
                 result = mail.publish(
                     db,
@@ -258,6 +279,58 @@ class ManagedMailbox:
                 args["claim_id"],
                 disposition=args.get("disposition", "handled"),
             )
+
+    def child_tool(self, params, participant):
+        from .managed_delegation import binding, child_guard
+
+        try:
+            root = self.root
+            if (
+                root is None
+                or params.get("threadId") != participant.get("child")
+                or params.get("tool") != TOOL
+            ):
+                raise ActorUnavailable("The child is outside this managed mailbox.")
+            args = params.get("arguments")
+            action = _arguments(args)
+            if action not in ("read", "ack"):
+                raise ActorUnavailable(
+                    "This child can read or acknowledge its own assigned claims."
+                )
+            child = binding(root, self.spec, participant)
+
+            def verify(db):
+                child_guard(
+                    db, root, child, open_claim_id=args["claim_id"] if action == "read" else None
+                )
+
+            with self.connect() as db:
+                if action == "read":
+                    result = {
+                        "body": mail.read_claim(
+                            db,
+                            self.deployment.directory,
+                            root,
+                            child.child_id,
+                            args["claim_id"],
+                            verify_owner=verify,
+                        )
+                    }
+                else:
+                    result = mail.acknowledge(
+                        db,
+                        root,
+                        child.child_id,
+                        args["claim_id"],
+                        disposition=args.get("disposition", "handled"),
+                        verify_owner=verify,
+                    )
+            return {
+                "success": True,
+                "contentItems": [{"type": "inputText", "text": store.encoded(result)}],
+            }
+        except (ValueError, ActorUnavailable, store.UnresolvedEffect) as exc:
+            return {"success": False, "contentItems": [{"type": "inputText", "text": str(exc)}]}
 
     def receive(self, message_id):
         with self.lock:
@@ -343,6 +416,25 @@ def _run_session(deployment, reservation, alias, worktree, spec, argv, previous)
             deployment, reservation, alias, worktree, spec, ENDPOINT_PREFIX + str(path), previous
         )
         stack.callback(mailbox.disconnected)
+        options = {}
+        spec_tool = TOOL_SPEC
+        if spec.get("managed_mail_handlers"):
+            import copy
+
+            from .managed_delegation import role_files
+
+            options = {
+                "settings": ("multi_agent_v2_dynamic_tools",),
+                "role_files": role_files(deployment.directory, directory, spec),
+                "on_child_tool": mailbox.child_tool,
+            }
+            spec_tool = copy.deepcopy(TOOL_SPEC)
+            spec_tool["inputSchema"]["properties"]["action"]["enum"].append("checkpoint")
+            spec_tool["description"] += (
+                " At an existing work boundary, a root can checkpoint to assign due mail to an "
+                "available enrolled handler. Use the returned slot for a native follow-up carrying "
+                "the claim IDs. A child can only read or acknowledge its assigned claims."
+            )
         transport = stack.enter_context(
             ManagedTransport(
                 argv[0],
@@ -350,6 +442,7 @@ def _run_session(deployment, reservation, alias, worktree, spec, argv, previous)
                 on_event=mailbox.event,
                 on_tool=mailbox.tool,
                 on_admitted=mailbox.admitted,
+                **options,
             )
         )
         mailbox.transport = transport
@@ -369,7 +462,7 @@ def _run_session(deployment, reservation, alias, worktree, spec, argv, previous)
                     "ephemeral": False,
                     "permissions": ":read-only",
                     "approvalPolicy": "on-request",
-                    "dynamicTools": [TOOL_SPEC],
+                    "dynamicTools": [spec_tool],
                 },
                 on_started=mailbox.started,
                 **extra,

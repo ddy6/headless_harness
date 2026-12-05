@@ -92,6 +92,52 @@ def test_managed_is_explicit_and_unsupported_host_never_reserves(project, capsys
     assert json.loads(capsys.readouterr().out)["seat"]["phase"] == "unlaunched"
 
 
+def test_delegated_mail_requires_a_managed_launch_and_pins_its_handlers(project, capsys):
+    assert main(["launch", "engine", "--delegate-mail", "--dry-run", "--json"]) == 2
+    assert "--managed" in json.loads(capsys.readouterr().out)["message"]
+    assert main(["launch", "review", "--managed", "--delegate-mail", "--dry-run", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    profiles = result["resolved"]["managed_mail_handlers"]
+    assert set(profiles) == {"relay", "reviewer"} and len(set(profiles.values())) == 2
+    assert all(p.startswith("harness_mail_") for p in profiles.values())
+    assert "<advisory startup packet>" in result["argv"]
+
+
+def test_delegated_native_role_uses_immutable_snapshot_and_per_session_file(tmp_path):
+    import tomllib
+
+    from harness import managed_delegation, store
+
+    text = 'Use "quotes", Unicode ∆ and a newline.\n'
+    slot = {
+        "role": "luna",
+        "model": "native-model",
+        "effort": "high",
+        "role_revision": "a" * 64,
+        "activation": "startup",
+        "count": 1,
+    }
+    spec = {
+        "slots": {"reviewer": slot},
+        "peer_mail_handlers": ["reviewer"],
+        "instruction_digests": {"luna": store.fingerprint(text)},
+    }
+    spec["managed_mail_handlers"] = managed_delegation.profile_names(spec)
+    snapshot = tmp_path / "role-snapshots" / slot["role_revision"] / "luna.md"
+    snapshot.parent.mkdir(mode=0o700, parents=True)
+    snapshot.write_text(text)
+    scratch = tmp_path / "session"
+    scratch.mkdir(mode=0o700)
+    paths = managed_delegation.role_files(tmp_path, scratch, spec)
+    profile = paths[spec["managed_mail_handlers"]["reviewer"]]
+    assert profile.parent == scratch and profile.stat().st_mode & 0o777 == 0o600
+    settings = tomllib.loads(profile.read_text())
+    assert settings["developer_instructions"] == text and settings["sandbox_mode"] == "read-only"
+    snapshot.write_text("changed")
+    with pytest.raises(store.StateConflict, match="instructions changed"):
+        managed_delegation.role_files(tmp_path, scratch, spec)
+
+
 def test_definite_exec_failure_can_retry_without_reusing_uncertain_attempt(
     project, monkeypatch, capsys
 ):

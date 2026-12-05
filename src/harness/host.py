@@ -166,6 +166,11 @@ def _startup_packet(spec: Mapping, role_paths: Mapping, alias: str) -> dict:
             startup.append(
                 {
                     "slot": name,
+                    **(
+                        {"native_agent_type": spec["managed_mail_handlers"][name]}
+                        if name in spec.get("managed_mail_handlers", {})
+                        else {}
+                    ),
                     "activation": activation,
                     "count": count,
                     "profile_label": _profile_label(child_role, revision, instructions),
@@ -202,7 +207,7 @@ _STARTUP = """Harness operator startup for this interactive terminal.
 
 Follow the inherited permissions and approval policy. The packet and its profile labels are advisory. The planned child capacity is a roster value. Codex controls the effective limit. Read the pinned root role instructions as context for later operator work. This startup assignment authorizes only the listed startup slots.
 
-For each listed startup slot, use direct native child spawn with clean context (fork_turns none), the exact requested model and reasoning effort, and the slot count. Use the default native agent type where the tool requires a type. Before spawning, read the slot's pinned instructions in this parent terminal using parent_read_argv or the recorded snapshot. Compare the instruction bytes to instruction_sha256 when present. Include the full verified instruction text verbatim in the direct native assignment, with its role and a request to report READY and end the turn. A clean child can read this assignment without filesystem access. If an existing child reported a missing file, use its actual native task identity for one direct follow-up carrying the same verified text. Preserve the original child reservation. Use actual native results and report missing or unverified identity, model and effort accurately. If the tool, required clean context, exact settings or instruction access is unavailable, report the limitation and stop startup.
+For each listed startup slot, use direct native child spawn with clean context (fork_turns none), the exact requested model and reasoning effort, and the slot count. {native_role_guidance}Use the default native agent type where the tool requires a type. Before spawning, read the slot's pinned instructions in this parent terminal using parent_read_argv or the recorded snapshot. Compare the instruction bytes to instruction_sha256 when present. Include the full verified instruction text verbatim in the direct native assignment, with its role and a request to report READY and end the turn. A clean child can read this assignment without filesystem access. If an existing child reported a missing file, use its actual native task identity for one direct follow-up carrying the same verified text. Preserve the original child reservation. Use actual native results and report missing or unverified identity, model and effort accurately. If the tool, required clean context, exact settings or instruction access is unavailable, report the limitation and stop startup.
 
 Leave demand slots unused. Keep work within this terminal and its new children. Automatic wake, dispatch and background jobs are outside this startup assignment. After reporting READY or the actual limitation, end this turn and leave the terminal open for the operator.
 
@@ -218,6 +223,15 @@ def launch_argv(
     """Prepare the direct interactive argv without reading assets or changing host policy."""
     packet = _startup_packet(spec, role_paths, alias)
     effort = _token(spec.get("effort"), "root effort")
+    native_role_guidance = ""
+    if spec.get("managed_mail_handlers"):
+        native_role_guidance = (
+            "For a slot with native_agent_type, use that exact native type and the slot name as "
+            "task_name. Its native profile supplies the pinned instructions. Give it a short "
+            "assignment to reply exactly READY and end its turn. For every other startup slot, "
+            "follow the default procedure. "
+        )
+    guidance = _STARTUP.format(native_role_guidance=native_role_guidance)
     return [
         _absolute(cli_path, "Codex executable"),
         "--cd",
@@ -227,12 +241,16 @@ def launch_argv(
         "--config",
         f"model_reasoning_effort={json.dumps(effort)}",
         "--",
-        _STARTUP + json.dumps(packet, indent=2),
+        guidance + json.dumps(packet, indent=2),
     ]
 
 
 def preview_argv(argv: list[str]) -> list[str]:
     """Redact the launch-only startup packet and all pinned instruction paths."""
-    if len(argv) < 2 or argv[-2] != "--" or not argv[-1].startswith(_STARTUP):
+    if (
+        len(argv) < 2
+        or argv[-2] != "--"
+        or not argv[-1].startswith(_STARTUP.partition("{native_role_guidance}")[0])
+    ):
         raise ValueError("Expected an interactive launch argv with an advisory startup packet")
     return [*argv[:-1], "<advisory startup packet>"]

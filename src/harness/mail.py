@@ -365,8 +365,10 @@ def _owned_claim(db, root, owner, token, now):
     return row
 
 
-def read_claim(db, directory, root, owner, token):
+def read_claim(db, directory, root, owner, token, *, verify_owner=None):
     with store.transaction(db):
+        if verify_owner:
+            verify_owner(db)
         row = _owned_claim(db, root, owner, token, time.time())
         if row is None:
             return None
@@ -384,12 +386,16 @@ def read_claim(db, directory, root, owner, token):
         return json.loads(raw)
 
 
-def acknowledge(db, root, owner, token, *, effect=None, disposition="handled", now=None):
+def acknowledge(
+    db, root, owner, token, *, effect=None, disposition="handled", now=None, verify_owner=None
+):
     statuses = {"handled": "acked", "declined": "declined", "held": "held"}
     if disposition not in statuses:
         raise ValueError("Choose handled, declined or held.")
     now = time.time() if now is None else now
     with store.transaction(db):
+        if verify_owner:
+            verify_owner(db)
         saved = _claim_owner(db, root, owner, token)
         if saved["acked"] is not None:
             row = _message(db, saved["message"])
@@ -519,7 +525,8 @@ def boundary(db, root, active_seconds, *, observe, wait_owner=waits.mail_owner, 
         bound = {
             r["child"]: r
             for r in db.execute(
-                "SELECT * FROM child_bindings WHERE lineage=? AND epoch=? AND parent=?",
+                """SELECT b.* FROM child_bindings b JOIN child_duties d ON d.child=b.child
+                WHERE b.lineage=? AND b.epoch=? AND b.parent=? AND d.duty='peer-mail'""",
                 (root.lineage, root.epoch, root.thread),
             )
         }

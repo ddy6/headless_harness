@@ -481,45 +481,50 @@ def bind_in_transaction(db, reservation, *, parent, endpoint, policy, children):
             (parent, endpoint, encoded(policy), lineage, epoch),
         )
         for child in children:
-            if not all(
-                isinstance(child.get(key), str) and child[key].strip()
-                for key in ("parent", "child", "role", "slot", "model", "effort")
-            ):
-                raise StateConflict("The native child receipt is incomplete.")
-            if type(child.get("ordinal")) is not int or child["ordinal"] < 0:
-                raise StateConflict("The native child receipt has an invalid slot index.")
-            if child["parent"] != parent or child["child"] == parent:
-                raise StateConflict("Child receipt belongs to a different native parent.")
-            if db.execute(
-                "SELECT 1 FROM generations WHERE native_thread=? UNION ALL SELECT 1 FROM child_slots WHERE child=?",
-                (child["child"], child["child"]),
-            ).fetchone():
-                raise StateConflict("A native parent identity cannot also occupy a child slot.")
-            db.execute(
-                "INSERT INTO child_bindings VALUES(?,?,?,?,?,?,?,?,?)",
-                (
-                    child["child"],
-                    parent,
-                    lineage,
-                    epoch,
-                    child["slot"],
-                    child["ordinal"],
-                    child["role"],
-                    child["model"],
-                    child["effort"],
-                ),
-            )
-            duties = child.get("duties", [])
-            if not isinstance(duties, list) or not all(
-                isinstance(d, str) and 0 < len(d) <= 128 for d in duties
-            ):
-                raise StateConflict("Invalid effective child duty receipt.")
-            db.executemany(
-                "INSERT INTO child_duties VALUES(?,?)", [(child["child"], d) for d in duties]
-            )
+            bind_child_in_transaction(db, lineage, epoch, parent, child)
     except sqlite3.IntegrityError as error:
         raise StateConflict("Native identities or slot reservations conflict.") from error
     event(db, "binding-committed", lineage, epoch, {"children": len(children)})
+
+
+def bind_child_in_transaction(db, lineage, epoch, parent, child):
+    """Persist a verified child and its scoped duties with the caller's generation check."""
+    if not db.in_transaction:
+        raise StateConflict("A child receipt requires a generation transaction.")
+    if not all(
+        isinstance(child.get(key), str) and child[key].strip()
+        for key in ("parent", "child", "role", "slot", "model", "effort")
+    ):
+        raise StateConflict("The native child receipt is incomplete.")
+    if type(child.get("ordinal")) is not int or child["ordinal"] < 0:
+        raise StateConflict("The native child receipt has an invalid slot index.")
+    if child["parent"] != parent or child["child"] == parent:
+        raise StateConflict("Child receipt belongs to a different native parent.")
+    if db.execute(
+        "SELECT 1 FROM generations WHERE native_thread=? UNION ALL SELECT 1 FROM child_slots WHERE child=?",
+        (child["child"], child["child"]),
+    ).fetchone():
+        raise StateConflict("A native parent identity cannot also occupy a child slot.")
+    db.execute(
+        "INSERT INTO child_bindings VALUES(?,?,?,?,?,?,?,?,?)",
+        (
+            child["child"],
+            parent,
+            lineage,
+            epoch,
+            child["slot"],
+            child["ordinal"],
+            child["role"],
+            child["model"],
+            child["effort"],
+        ),
+    )
+    duties = child.get("duties", [])
+    if not isinstance(duties, list) or not all(
+        isinstance(d, str) and 0 < len(d) <= 128 for d in duties
+    ):
+        raise StateConflict("Invalid effective child duty receipt.")
+    db.executemany("INSERT INTO child_duties VALUES(?,?)", [(child["child"], d) for d in duties])
 
 
 def seats(db) -> list[dict]:

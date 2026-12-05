@@ -8,14 +8,17 @@ import queue
 import re
 import select
 import socket
+import stat
 import subprocess
 import tempfile
 import termios
 import threading
 import time
+import tomllib
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 from uuid import UUID
 
@@ -28,6 +31,11 @@ _FRONT_EXIT_GRACE = 1
 _POLICY = ":read-only"
 _APPROVAL = "on-request"
 _SERVER_FEATURES = {"multi_agent_v2", "multi_agent_v2_dynamic_tools"}
+_ROLE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,95}")
+_DIRECT_TASK = re.compile(r"(?:/root/)?([A-Za-z0-9][A-Za-z0-9_-]{0,63})")
+_CHILD_LIMIT = 8
+_CHILD_TURN_LIMIT = 128
+_CHILD_MAIL = "harness_mail"
 _GLOBAL_READS = {
     "account/bedrock/checkGovCloudRequirements",
     "account/read",
@@ -133,6 +141,53 @@ def _tool_identity(item):
     return item.get("namespace"), item.get("tool"), hashlib.sha256(args.encode()).digest()
 
 
+def _profile_bytes(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+            or info.st_size > wire.MAX_MESSAGE
+        ):
+            raise ValueError("Managed native role snapshot is not an owner-only regular file")
+        value = stream.read(wire.MAX_MESSAGE + 1)
+    if len(value) > wire.MAX_MESSAGE:
+        raise ValueError("Managed native role snapshot is too large")
+    return value
+
+
+@dataclass(frozen=True)
+class _RoleFile:
+    path: Path
+    digest: bytes
+    model: str
+    effort: str
+
+    @classmethod
+    def load(cls, path):
+        path = Path(path)
+        try:
+            if not path.is_absolute() or path.is_symlink():
+                raise ValueError("Managed native role snapshot needs an absolute file path")
+            path = path.resolve(strict=True)
+            raw = _profile_bytes(path)
+            settings = tomllib.loads(raw.decode("utf-8"))
+            model, effort = settings.get("model"), settings.get("model_reasoning_effort")
+            if not _identifier(model) or not _identifier(effort):
+                raise ValueError("Managed native role snapshot needs pinned model and effort")
+        except (OSError, ValueError):
+            raise ValueError("Managed native role snapshot is unavailable or invalid") from None
+        return cls(path, hashlib.sha256(raw).digest(), model, effort)
+
+    def current(self):
+        try:
+            return hashlib.sha256(_profile_bytes(self.path)).digest() == self.digest
+        except (OSError, ValueError):
+            return False
+
+
 def _stop_process(process):
     if process is None:
         return
@@ -186,6 +241,70 @@ class _Turn:
     seen_calls: set = field(default_factory=set)
 
 
+@dataclass(frozen=True)
+class _Spawn:
+    turn: str
+    item: str
+    task_path: str
+    model: str
+    effort: str
+
+
+@dataclass(frozen=True)
+class _PriorChild:
+    child: str
+    spawn: _Spawn
+    profile: str
+    boot_turn: str
+
+
+@dataclass(frozen=True)
+class _Participant:
+    parent: str
+    child: str
+    spawn: _Spawn
+    profile: str
+    boot_turn: str
+    lifetime: object
+
+    def projection(self):
+        return {
+            "parent": self.parent,
+            "child": self.child,
+            "task_path": self.spawn.task_path,
+            "profile": self.profile,
+            "model": self.spawn.model,
+            "effort": self.spawn.effort,
+            "permission_profile": _POLICY,
+            "approval_policy": _APPROVAL,
+            "spawn_turn": self.spawn.turn,
+            "spawn_item": self.spawn.item,
+            "boot_turn": self.boot_turn,
+        }
+
+
+@dataclass
+class _Child:
+    spawn: _Spawn
+    spawn_joined: bool = False
+    prior: _PriorChild | None = None
+    participant: _Participant | None = None
+    resume_attempted: bool = False
+    ambiguous: bool = False
+    active: tuple[str, _Turn] | None = None
+    recent_completed: dict[str, None] = field(default_factory=dict)
+    history_rotated: bool = False
+    sequence: int = 0
+
+    def remember_completed(self, turn_id):
+        if turn_id in self.recent_completed:
+            return
+        if len(self.recent_completed) >= _CHILD_TURN_LIMIT:
+            self.recent_completed.pop(next(iter(self.recent_completed)))
+            self.history_rotated = True
+        self.recent_completed[turn_id] = None
+
+
 class ManagedTransport:
     """Own an expiring app-server and single kernel-enrolled frontend.
 
@@ -201,6 +320,8 @@ class ManagedTransport:
         on_tool=None,
         on_event=None,
         on_admitted=None,
+        on_child_tool=None,
+        role_files: Mapping[str, Path] | None = None,
         env: Mapping[str, str] | None = None,
         settings=(),
     ):
@@ -208,10 +329,18 @@ class ManagedTransport:
             raise ValueError("Managed Codex executable and worktree must be absolute")
         if set(settings) - _SERVER_FEATURES:
             raise ValueError("Unknown managed Codex feature")
+        self._role_files = {}
+        for role, path in (role_files or {}).items():
+            if not isinstance(role, str) or not _ROLE_NAME.fullmatch(role):
+                raise ValueError("Invalid managed native role name")
+            self._role_files[role] = _RoleFile.load(path)
+        if len(self._role_files) > _CHILD_LIMIT:
+            raise ValueError("Too many managed native role snapshots")
         self.codex, self.worktree = str(codex), Path(worktree).resolve(strict=True)
         self.env = None if env is None else dict(env)
         self.settings = tuple(dict.fromkeys(settings))
         self.on_tool, self.on_event, self.on_admitted = on_tool, on_event, on_admitted
+        self.on_child_tool = on_child_tool
         self.lifetime = object()
         self._state = threading.Condition()
         self._write_lock = threading.Lock()
@@ -239,6 +368,8 @@ class ManagedTransport:
         self._active_turn = None
         self._turn_opening = None
         self._turn_responses = {}
+        self._children: dict[str, _Child] = {}
+        self._child_overflow = False
 
     def __enter__(self):
         if self._server is not None or self._closing.is_set() or not wire.supported():
@@ -246,6 +377,17 @@ class ManagedTransport:
         args = [self.codex, "app-server", "--strict-config", "--listen", "stdio://"]
         for setting in self.settings:
             args.extend(("--enable", setting))
+        for role, snapshot in self._role_files.items():
+            if not snapshot.current():
+                raise ManagedTransportError("Managed native role snapshot changed before launch")
+            args.extend(
+                (
+                    "-c",
+                    f'agents.{role}.description="Managed Harness peer-mail role"',
+                    "-c",
+                    f"agents.{role}.config_file={json.dumps(str(snapshot.path), ensure_ascii=False)}",
+                )
+            )
         try:
             self._server = subprocess.Popen(
                 args,
@@ -386,6 +528,9 @@ class ManagedTransport:
     def _request(self, method, params=None, *, timeout=_RPC_TIMEOUT):
         request = _Request(method, dict(params or {}), "controller")
         request_id = self._submit(request)
+        return self._await_response(request, request_id, timeout)
+
+    def _await_response(self, request, request_id, timeout):
         if not request.ready.wait(timeout):
             with self._state:
                 self._requests.pop(request_id, None)
@@ -396,8 +541,292 @@ class ManagedTransport:
             self._check()
             raise ManagedTransportError("Managed Codex reply is unavailable")
         if "result" not in response:
-            raise ManagedRPCError(method, response["error"], request.params)
+            raise ManagedRPCError(request.method, response["error"], request.params)
         return response["result"]
+
+    def ready_participants(self, prior=()) -> list[dict]:
+        """Verify idle direct children at the current authenticated root checkpoint."""
+        saved = tuple(islice(prior, _CHILD_LIMIT + 1))
+        with self._state:
+            parent, parent_turn = self._thread, self._active_turn
+            if (
+                not self._role_files
+                or self.on_child_tool is None
+                or self._child_overflow
+                or parent_turn is None
+                or not self.admitted_turn(parent, parent_turn)
+            ):
+                return []
+            if saved and (self._resume_id != parent or len(saved) > _CHILD_LIMIT):
+                return []
+        exact_children = None
+        if saved:
+            exact_children = self._recover_known_children(parent, parent_turn, saved)
+            if not exact_children:
+                return []
+        with self._state:
+            candidates = [
+                (child_id, child, child.sequence)
+                for child_id, child in self._children.items()
+                if not child.ambiguous
+                and child.active is None
+                and child.spawn_joined
+                and (exact_children is None or child_id in exact_children)
+            ]
+        if not candidates:
+            return []
+        try:
+            related = self._request(
+                "thread/list", {"parentThreadId": parent, "limit": _CHILD_LIMIT + 1}
+            )
+        except ManagedRPCError:
+            return []
+        rows = related.get("data")
+        if not isinstance(rows, list) or len(rows) > _CHILD_LIMIT or related.get("nextCursor"):
+            return []
+        listed = {
+            row["id"]: row
+            for row in rows
+            if _thread_uuid(row.get("id")) and row.get("parentThreadId") == parent
+        }
+        if len(listed) != len(rows):
+            return []
+        participants = []
+        for child_id, child, sequence in candidates:
+            view = listed.get(child_id, {})
+            role = view.get("agentRole")
+            snapshot = self._role_files.get(role) if isinstance(role, str) else None
+            if (
+                snapshot is None
+                or not snapshot.current()
+                or (snapshot.model, snapshot.effort) != (child.spawn.model, child.spawn.effort)
+                or (
+                    child.prior is not None
+                    and (
+                        child.prior.profile != role
+                        or sum(row.get("agentRole") == role for row in rows) != 1
+                    )
+                )
+            ):
+                with self._state:
+                    child.participant = None
+                continue
+            try:
+                participant = self._ready_child(
+                    parent, parent_turn, child_id, child, sequence, role, snapshot
+                )
+            except ManagedRPCError:
+                continue
+            if participant is not None:
+                participants.append((child, participant))
+        with self._state:
+            if not self.admitted_turn(parent, parent_turn):
+                return []
+            return [
+                participant.projection()
+                for child, participant in participants
+                if self._child_current(child, participant) and child.active is None
+            ]
+
+    def _prior_child(self, parent, row):
+        if not isinstance(row, Mapping):
+            return None
+        child = row.get("child")
+        role = row.get("profile")
+        snapshot = self._role_files.get(role) if isinstance(role, str) else None
+        path = row.get("task_path")
+        slot = _DIRECT_TASK.fullmatch(path) if isinstance(path, str) else None
+        spawn_turn, spawn_item, boot_turn = (
+            row.get(key) for key in ("spawn_turn", "spawn_item", "boot_turn")
+        )
+        if (
+            row.get("parent") != parent
+            or not _thread_uuid(child)
+            or child == parent
+            or slot is None
+            or snapshot is None
+            or not all(_identifier(value) for value in (spawn_turn, spawn_item, boot_turn))
+            or spawn_turn == boot_turn
+            or (row.get("model"), row.get("effort")) != (snapshot.model, snapshot.effort)
+            or row.get("permission_profile") != _POLICY
+            or row.get("approval_policy") != _APPROVAL
+        ):
+            return None
+        spawn = _Spawn(spawn_turn, spawn_item, f"/root/{slot[1]}", snapshot.model, snapshot.effort)
+        return _PriorChild(child, spawn, role, boot_turn)
+
+    def _recover_known_children(self, parent, parent_turn, rows):
+        prior = [self._prior_child(parent, row) for row in rows]
+        if (
+            any(child is None for child in prior)
+            or len({child.child for child in prior}) != len(prior)
+            or len({child.spawn.task_path for child in prior}) != len(prior)
+            or len({child.profile for child in prior}) != len(prior)
+        ):
+            return set()
+        return {
+            child.child for child in prior if self._recover_known_child(parent, parent_turn, child)
+        }
+
+    def _recover_known_child(self, parent, parent_turn, known):
+        with self._state:
+            if not self.admitted_turn(parent, parent_turn):
+                return False
+            present = self._children.get(known.child)
+            if present is not None:
+                if (
+                    present.ambiguous
+                    or present.spawn != known.spawn
+                    or present.prior not in (None, known)
+                ):
+                    return False
+                if present.participant is not None:
+                    if (
+                        present.participant.boot_turn != known.boot_turn
+                        or present.participant.profile != known.profile
+                    ):
+                        return False
+                    present.prior = known
+                    return True
+                if present.prior is not None:
+                    return True
+        try:
+            response = self._request(
+                "thread/items/read",
+                {
+                    "threadId": parent,
+                    "turnId": known.spawn.turn,
+                    "itemIds": [known.spawn.item],
+                },
+            )
+        except ManagedRPCError:
+            return False
+        entries = response.get("data", [])
+        if not isinstance(entries, list) or len(entries) != 1 or not isinstance(entries[0], dict):
+            return False
+        entry = entries[0]
+        if (
+            entry.get("turnId") != known.spawn.turn
+            or entry.get("outputDeferred") is True
+            or self._spawn_evidence(parent, known.spawn.turn, entry.get("item"))
+            != (known.child, known.spawn)
+        ):
+            return False
+        with self._state:
+            if not self.admitted_turn(parent, parent_turn):
+                return False
+            child = self._record_spawn(known.child, known.spawn, joined=True)
+            if child is None or child.ambiguous or child.prior not in (None, known):
+                return False
+            child.prior = known
+            return True
+
+    @staticmethod
+    def _child_view(thread, parent, child_id, role, model, effort, status):
+        return (
+            thread.get("id") == child_id
+            and thread.get("parentThreadId") == parent
+            and thread.get("agentRole") == role
+            and thread.get("model") == model
+            and thread.get("reasoningEffort") == effort
+            and thread.get("status", {}).get("type") == status
+        )
+
+    def _child_idle_at_checkpoint(self, parent, parent_turn, child, sequence):
+        return (
+            not self._child_overflow
+            and not child.ambiguous
+            and child.active is None
+            and child.sequence == sequence
+            and self.admitted_turn(parent, parent_turn)
+        )
+
+    def _ready_child(self, parent, parent_turn, child_id, child, sequence, role, snapshot):
+        expected = (parent, child_id, role, snapshot.model, snapshot.effort, "idle")
+        current = self._request("thread/read", {"threadId": child_id, "includeTurns": False})
+        native = current.get("thread", {})
+        cold = child.prior is not None and child.participant is None
+        statuses = ("idle", "notLoaded") if cold else ("idle",)
+        status = native.get("status", {}).get("type")
+        if status not in statuses or not self._child_view(native, *expected[:-1], status):
+            with self._state:
+                child.participant = None
+            return None
+        with self._state:
+            if not self._child_idle_at_checkpoint(parent, parent_turn, child, sequence):
+                return None
+            if child.participant is not None:
+                return child.participant if child.participant.profile == role else None
+            if child.resume_attempted:
+                return None
+        history = self._request(
+            "thread/turns/list", {"threadId": child_id, "limit": 1, "sortDirection": "asc"}
+        ).get("data", [])
+        if len(history) != 1:
+            return None
+        boot = history[0]
+        words = [
+            item.get("text") for item in boot.get("items", []) if item.get("type") == "agentMessage"
+        ]
+        if (
+            not _identifier(boot.get("id"))
+            or boot.get("status") != "completed"
+            or not words
+            or not isinstance(words[-1], str)
+            or words[-1].strip() != "READY"
+            or (child.prior is not None and boot["id"] != child.prior.boot_turn)
+        ):
+            return None
+        last_saved_turn = None
+        if cold:
+            latest = self._request(
+                "thread/turns/list", {"threadId": child_id, "limit": 1, "sortDirection": "desc"}
+            ).get("data", [])
+            if (
+                not isinstance(latest, list)
+                or len(latest) != 1
+                or not isinstance(latest[0], dict)
+                or not _identifier(latest[0].get("id"))
+                or latest[0].get("status") not in {"completed", "interrupted", "failed"}
+            ):
+                return None
+            last_saved_turn = latest[0]["id"]
+        with self._state:
+            if (
+                not self._child_idle_at_checkpoint(parent, parent_turn, child, sequence)
+                or child.resume_attempted
+            ):
+                return None
+            child.resume_attempted = True
+            request = _Request("thread/resume", {"threadId": child_id}, "controller")
+            request_id = self._submit(request)
+        result = self._await_response(request, request_id, _RPC_TIMEOUT)
+        if (
+            not self._child_view(result.get("thread", {}), *expected)
+            or result.get("model") != snapshot.model
+            or result.get("reasoningEffort") != snapshot.effort
+            or (result.get("activePermissionProfile") or {}).get("id") != _POLICY
+            or (result.get("sandbox") or {}).get("type") != "readOnly"
+            or result.get("approvalPolicy") != _APPROVAL
+            or not snapshot.current()
+        ):
+            return None
+        with self._state:
+            if not self._child_idle_at_checkpoint(parent, parent_turn, child, sequence):
+                return None
+            child.remember_completed(boot["id"])
+            if last_saved_turn is not None:
+                child.remember_completed(last_saved_turn)
+                child.history_rotated = True
+            child.participant = _Participant(
+                parent,
+                child_id,
+                child.spawn,
+                role,
+                boot["id"],
+                self.lifetime,
+            )
+            return child.participant
 
     def _fixed_start(self, start_params):
         fixed = copy.deepcopy(dict(start_params))
@@ -902,11 +1331,19 @@ class ManagedTransport:
         self._turn_responses.pop(turn_id)
         if turn.writer is None and turn.sequence > request.sequence and self._grants:
             turn.writer = request.writer
+            for child in self._children.values():
+                if child.spawn.turn == turn_id:
+                    child.spawn_joined = True
             self._schedule(self._admit, turn_id)
         self._state.notify_all()
 
     def _observe(self, method, params):
-        if self._thread is None or params.get("threadId") != self._thread:
+        thread_id = params.get("threadId")
+        if self._thread is None:
+            return
+        if thread_id != self._thread:
+            if self._role_files and isinstance(thread_id, str):
+                self._observe_child(method, thread_id, params)
             return
         turn_id = (
             params.get("turn", {}).get("id")
@@ -918,7 +1355,9 @@ class ManagedTransport:
         with self._state:
             self._sequence += 1
             turn = self._turns.get(turn_id)
-            if method == "turn/started":
+            if self._role_files and method == "item/completed":
+                self._remember_spawn(turn_id, params.get("item", {}))
+            elif method == "turn/started":
                 if turn is not None:
                     return
                 if len(self._turns) >= 128:
@@ -939,18 +1378,99 @@ class ManagedTransport:
                 if self._active_turn == turn_id:
                     self._active_turn = None
             elif turn is not None and method == "item/started":
-                item = params.get("item", {})
-                if (
-                    item.get("type") == "dynamicToolCall"
-                    and _identifier(item.get("id"))
-                    and "arguments" in item
-                ):
-                    if len(turn.calls) >= 256:
-                        raise wire.WireError("too many dynamic tool items")
-                    call_id = item["id"]
-                    turn.calls[call_id] = (
-                        _tool_identity(item) if call_id not in turn.calls else None
-                    )
+                self._remember_tool_item(turn, params.get("item", {}))
+            self._state.notify_all()
+
+    @staticmethod
+    def _spawn_evidence(parent, turn_id, item):
+        if (
+            not isinstance(item, dict)
+            or item.get("type") != "subAgentActivity"
+            or item.get("kind") != "started"
+        ):
+            return None
+        child_id, path = item.get("agentThreadId"), item.get("agentPath")
+        item_id, model, effort = item.get("id"), item.get("model"), item.get("reasoningEffort")
+        slot = _DIRECT_TASK.fullmatch(path) if isinstance(path, str) else None
+        if (
+            not _thread_uuid(child_id)
+            or child_id == parent
+            or slot is None
+            or not _identifier(item_id)
+            or not _identifier(model)
+            or not _identifier(effort)
+        ):
+            return None
+        return child_id, _Spawn(turn_id, item_id, f"/root/{slot[1]}", model, effort)
+
+    def _remember_spawn(self, turn_id, item):
+        observed = self._spawn_evidence(self._thread, turn_id, item)
+        if observed is not None:
+            self._record_spawn(*observed, joined=self.writer_for(self._thread, turn_id) is not None)
+
+    def _record_spawn(self, child_id, spawn, *, joined):
+        child = self._children.get(child_id)
+        if child is not None:
+            if child.spawn != spawn:
+                child.ambiguous = True
+                child.participant = None
+            elif joined:
+                child.spawn_joined = True
+            return child
+        if len(self._children) >= _CHILD_LIMIT:
+            self._child_overflow = True
+            return None
+        child = self._children[child_id] = _Child(spawn, spawn_joined=joined)
+        for alternate_id, alternate in self._children.items():
+            if alternate_id != child_id and alternate.spawn.task_path == spawn.task_path:
+                child.ambiguous = alternate.ambiguous = True
+                alternate.participant = None
+        return child
+
+    @staticmethod
+    def _remember_tool_item(turn, item):
+        if (
+            item.get("type") == "dynamicToolCall"
+            and _identifier(item.get("id"))
+            and "arguments" in item
+        ):
+            if len(turn.calls) >= 256:
+                raise wire.WireError("too many dynamic tool items")
+            call_id = item["id"]
+            turn.calls[call_id] = _tool_identity(item) if call_id not in turn.calls else None
+
+    def _observe_child(self, method, child_id, params):
+        with self._state:
+            child = self._children.get(child_id)
+            if child is None or child.ambiguous:
+                return
+            if method in {"turn/started", "turn/completed"}:
+                turn_id = params.get("turn", {}).get("id")
+                if not _identifier(turn_id):
+                    return
+                child.sequence += 1
+                if method == "turn/started":
+                    if turn_id not in child.recent_completed and (
+                        child.active is None or child.active[0] != turn_id
+                    ):
+                        if child.active is not None:
+                            child.remember_completed(child.active[0])
+                        child.active = (turn_id, _Turn(child.sequence))
+                else:
+                    child.remember_completed(turn_id)
+                    if child.active is not None and child.active[0] == turn_id:
+                        child.active = None
+            elif method == "item/started" and (
+                child.active is not None and params.get("turnId") == child.active[0]
+            ):
+                self._remember_tool_item(child.active[1], params.get("item", {}))
+            elif method in {"thread/closed", "thread/archived"} or (
+                method == "thread/status/changed"
+                and params.get("status", {}).get("type") == "notLoaded"
+            ):
+                child.sequence += 1
+                child.participant = None
+                child.active = None
             self._state.notify_all()
 
     def _admit(self, turn_id):
@@ -974,32 +1494,148 @@ class ManagedTransport:
                 }
             ],
         }
-        verified = self._verify_tool(params)
         result = refused
-        if verified and self.on_tool is not None:
+        if (
+            params.get("threadId") == self._thread
+            and self.on_tool is not None
+            and self._verify_tool(params)
+        ):
             self._admit(params["turnId"])
             if self.admitted_turn(params["threadId"], params["turnId"]):
-                try:
-                    value = self.on_tool(params)
-                    if (
-                        isinstance(value, dict)
-                        and type(value.get("success")) is bool
-                        and isinstance(value.get("contentItems"), list)
-                    ):
-                        result = value
-                except Exception:
-                    pass
+                result = self._invoke_hook(refused, self.on_tool, params)
+        elif self.on_child_tool is not None:
+            participant = self._verify_child_tool(params)
+            if participant is not None:
+                result = self._invoke_hook(
+                    refused, self.on_child_tool, params, participant.projection()
+                )
         self._send({"id": request_id, "result": result})
+
+    @staticmethod
+    def _invoke_hook(refused, hook, *args):
+        try:
+            value = hook(*args)
+            if (
+                isinstance(value, dict)
+                and type(value.get("success")) is bool
+                and isinstance(value.get("contentItems"), list)
+            ):
+                return value
+        except Exception:
+            pass
+        return refused
+
+    def _allowed_tool(self, params):
+        tool, namespace = params.get("tool"), params.get("namespace")
+        return (
+            _identifier(tool)
+            and (namespace is None or _identifier(namespace))
+            and (namespace, tool) in self._approved_tools
+        )
+
+    def _verify_child_tool(self, params):
+        child_id, turn_id, call_id = (params.get(key) for key in ("threadId", "turnId", "callId"))
+        args = params.get("arguments")
+        if (
+            not _thread_uuid(child_id)
+            or not _identifier(turn_id)
+            or not _identifier(call_id)
+            or params.get("tool") != _CHILD_MAIL
+            or not self._allowed_tool(params)
+            or not isinstance(args, dict)
+            or args.get("action") not in ("read", "ack")
+            or not _identifier(args.get("claim_id"))
+        ):
+            return None
+        fields = {"action", "claim_id"} | ({"disposition"} if args["action"] == "ack" else set())
+        if args.keys() - fields or any(not isinstance(value, str) for value in args.values()):
+            return None
+        with self._state:
+            child = self._children.get(child_id)
+            if (
+                child is None
+                or child.participant is None
+                or child.ambiguous
+                or self._child_overflow
+            ):
+                return None
+            participant = child.participant
+            if turn_id == participant.boot_turn:
+                return None
+            deadline = time.monotonic() + _PROOF_TIMEOUT
+            while self._child_current(child, participant):
+                active = child.active
+                if active is not None and active[0] == turn_id:
+                    turn = active[1]
+                    if call_id in turn.seen_calls:
+                        return None
+                    if call_id in turn.calls:
+                        if turn.calls[call_id] != _tool_identity(params):
+                            return None
+                        turn.seen_calls.add(call_id)
+                        break
+                elif turn_id in child.recent_completed:
+                    return None
+                remain = deadline - time.monotonic()
+                if remain <= 0:
+                    return None
+                self._state.wait(remain)
+            else:
+                return None
+            history_rotated = child.history_rotated
+        snapshot = self._role_files[participant.profile]
+        if not snapshot.current():
+            with self._state:
+                child.participant = None
+            return None
+        try:
+            current = self._request("thread/read", {"threadId": child_id, "includeTurns": False})
+            if history_rotated and not self._latest_child_turn_is_active(child_id, turn_id):
+                return None
+        except ManagedRPCError:
+            return None
+        if not self._child_view(
+            current.get("thread", {}),
+            participant.parent,
+            child_id,
+            participant.profile,
+            participant.spawn.model,
+            participant.spawn.effort,
+            "active",
+        ):
+            with self._state:
+                child.participant = None
+            return None
+        with self._state:
+            if self._child_current(child, participant) and child.active is active:
+                return participant
+        return None
+
+    def _latest_child_turn_is_active(self, child_id, turn_id):
+        latest = self._request(
+            "thread/turns/list", {"threadId": child_id, "limit": 1, "sortDirection": "desc"}
+        ).get("data", [])
+        return (
+            len(latest) == 1
+            and latest[0].get("id") == turn_id
+            and latest[0].get("status") == "inProgress"
+        )
+
+    def _child_current(self, child, participant):
+        return (
+            self._grants
+            and not self._child_overflow
+            and not child.ambiguous
+            and child.participant is participant
+            and participant.parent == self._thread
+            and participant.lifetime is self.lifetime
+        )
 
     def _verify_tool(self, params):
         thread_id, turn_id, call_id = (params.get(key) for key in ("threadId", "turnId", "callId"))
         if not all(_identifier(value) for value in (thread_id, turn_id, call_id)):
             return False
-        if (
-            not _identifier(params.get("tool"))
-            or (params.get("namespace") is not None and not _identifier(params["namespace"]))
-            or (params.get("namespace"), params["tool"]) not in self._approved_tools
-        ):
+        if not self._allowed_tool(params):
             return False
         deadline = time.monotonic() + _PROOF_TIMEOUT
         with self._state:
