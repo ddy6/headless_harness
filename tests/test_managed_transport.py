@@ -785,6 +785,111 @@ def test_exact_resume_one_read_and_no_replacement_tool_registration(tmp_path):
     assert "error" in broker.front.messages[-1]
 
 
+@pytest.mark.parametrize("model", ["other-model", None])
+def test_terminal_model_selection_follows_effective_native_settings(tmp_path, model):
+    broker = Broker(tmp_path)
+    broker.enroll()
+    broker.turn_start("owned")
+    selected = model or "fixture-model"
+    mode = {"mode": "default", "settings": {"model": selected, "reasoning_effort": "high"}}
+    params = {
+        "threadId": broker.thread,
+        "model": model,
+        "effort": "high",
+        "collaborationMode": mode,
+        "serviceTier": "default",
+        "approvalPolicy": None,
+    }
+    broker.terminal_request("thread/settings/update", params)
+    assert broker.native[-1]["params"] == {
+        "threadId": broker.thread,
+        "effort": "high",
+        **({"model": model} if model else {}),
+    }
+    broker.native_reply({})
+    assert broker.root_settings(broker.thread) == ("fixture-model", "medium")
+    base = broker.start_result()
+    settings = {
+        "cwd": base["cwd"],
+        "approvalPolicy": base["approvalPolicy"],
+        "activePermissionProfile": base["activePermissionProfile"],
+        "sandboxPolicy": base["sandbox"],
+        "model": selected,
+        "effort": "high",
+    }
+    broker.event("thread/settings/updated", threadId=str(uuid4()), threadSettings=settings)
+    assert broker.root_settings(broker.thread) == ("fixture-model", "medium")
+    broker.event("thread/settings/updated", threadSettings=settings)
+    assert broker.root_settings(broker.thread) == (selected, "high")
+    assert broker.writer_for(broker.thread, "owned") == "terminal"
+    assert broker._turn_params("turn/start", params | {"input": []}) == {
+        "threadId": broker.thread,
+        "input": [],
+    }
+    broker.event("thread/settings/updated", threadSettings=settings | {"modelProvider": "foreign"})
+    assert broker.root_settings(broker.thread) is None
+    assert not broker.admitted_turn(broker.thread, "owned")
+
+
+def test_settings_command_can_only_change_permitted_root_pair(tmp_path):
+    broker = Broker(tmp_path)
+    broker.enroll()
+    before = list(broker.native)
+    for overrides in [
+        {"threadId": str(uuid4())},
+        {"model": ["bad"]},
+        {"cwd": "/tmp"},
+        {"effort": {}},
+        {"serviceTier": "priority"},
+        {"modelProvider": "other"},
+        {
+            "collaborationMode": {
+                "mode": "default",
+                "settings": {
+                    "model": "next",
+                    "developer_instructions": "override",
+                },
+            }
+        },
+        {"collaborationMode": {"mode": "default", "settings": {"model": "different"}}},
+    ]:
+        broker.terminal_request(
+            "thread/settings/update", {"threadId": broker.thread, "model": "next", **overrides}
+        )
+        assert "error" in broker.front.messages[-1]
+    with pytest.raises(ManagedRPCError):
+        broker.request("thread/settings/update", {"threadId": broker.thread, "model": "next"})
+    assert broker.native == before
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"effort": None},
+        {"activePermissionProfile": 42},
+        {"cwd": "/"},
+        {"approvalPolicy": "never"},
+        {"sandboxPolicy": {"type": "workspaceWrite"}},
+    ],
+)
+def test_incomplete_or_changed_native_settings_close_managed_authority(tmp_path, changed):
+    broker = Broker(tmp_path)
+    broker.enroll()
+    broker.turn_start("owned")
+    base = broker.start_result()
+    observed = {
+        "cwd": base["cwd"],
+        "approvalPolicy": base["approvalPolicy"],
+        "sandboxPolicy": base["sandbox"],
+        "activePermissionProfile": base["activePermissionProfile"],
+        "model": "next",
+        "effort": "high",
+    }
+    broker.event("thread/settings/updated", threadSettings=observed | changed)
+    assert broker.root_settings(broker.thread) is None
+    assert not broker.admitted_turn(broker.thread, "owned")
+
+
 def test_turn_steer_negative_is_typed_only_for_exact_native_rejection():
     stale = {"code": -32600, "message": "expected active turn id `old` but found `new`"}
     assert ManagedRPCError("turn/steer", stale, {"expectedTurnId": "old"}).stale_turn

@@ -1,7 +1,6 @@
 """Resolve a seat and hand its original terminal to the installed Codex executable."""
 
 import hashlib
-import json
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -346,10 +345,6 @@ def resume_managed(repo, alias, *, prompt=None):
         "resume",
         "--cd",
         str(path),
-        "--model",
-        row["spec"]["model"],
-        "--config",
-        f"model_reasoning_effort={json.dumps(row['spec']['effort'])}",
         previous.thread,
     ]
     if prompt is not None:

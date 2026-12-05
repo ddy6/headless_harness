@@ -152,6 +152,96 @@ def test_managed_root_uses_bound_turn_and_can_recover_its_claim(team):
     assert not mailbox.tool(params)["success"]
 
 
+def test_managed_settings_observation_preserves_binding_and_claim(team):
+    deployment = Deployment(DEPLOYMENT_ID, team.directory)
+    endpoint = "managed-mail:fixture"
+    initial = ("gpt-6.2-astra", "high")
+    current = ("gpt-6.2-sol", "xhigh")
+    mailbox = managed.ManagedMailbox(
+        deployment, {}, "review", team.directory, {}, endpoint, start_settings=initial
+    )
+    mailbox.thread = team.review.thread
+    mailbox.root = team.review
+    verified = current
+    mailbox.transport = SimpleNamespace(root_settings=lambda thread: verified)
+    event = {"method": "thread/settings/updated", "params": {"threadId": team.review.thread}}
+
+    with team.connect() as db:
+        db.execute(
+            "UPDATE generations SET endpoint=? WHERE lineage=? AND epoch=?",
+            (endpoint, team.review.lineage, team.review.epoch),
+        )
+        envelope = request(db, team)
+        claim = mail.claim(db, team.review, envelope["id"])
+        original_claim = tuple(
+            db.execute("SELECT * FROM claims WHERE id=?", (claim["claim"],)).fetchone()
+        )
+        seats = store.seats(db)
+    assert managed._resume_settings(deployment, team.review, initial) == initial
+
+    mailbox.event({**event, "params": {"threadId": team.engine.thread}})
+    verified = (current[0], None)
+    mailbox.event(event)
+    with team.connect() as db:
+        assert not db.execute("SELECT 1 FROM observed_settings").fetchone()
+
+    verified = current
+    mailbox.event(event)
+    mailbox.event(event)
+    assert managed._resume_settings(deployment, team.review, initial) == current
+    with team.connect() as db:
+        assert store.seats(db) == seats
+        assert tuple(
+            db.execute("SELECT * FROM claims WHERE id=?", (claim["claim"],)).fetchone()
+        ) == (original_claim)
+        assert (
+            db.execute("SELECT count(*) FROM events WHERE kind='model-observed'").fetchone()[0] == 1
+        )
+        db.execute(
+            "UPDATE generations SET endpoint=? WHERE lineage=?",
+            (managed.DISCONNECTED, team.review.lineage),
+        )
+
+    verified = initial
+    mailbox.event(event)
+    assert managed._resume_settings(deployment, team.review, initial) == current
+    with team.connect() as db:
+        successor = advance_fixture_epoch(db, team.review, "review")
+        db.execute(
+            "UPDATE generations SET endpoint=? WHERE lineage=? AND epoch=?",
+            (endpoint, successor.lineage, successor.epoch),
+        )
+    with pytest.raises(store.StateConflict, match="no current managed generation"):
+        managed._resume_settings(deployment, team.review, initial)
+    assert managed._resume_settings(deployment, successor, initial) == initial
+    mailbox.event(event)
+    with team.connect() as db:
+        assert [
+            tuple(row) for row in db.execute("SELECT epoch,model,effort FROM observed_settings")
+        ] == [(team.review.epoch, *current)]
+
+
+def test_root_pickup_recovers_one_claim_and_defers_ack(team):
+    mailbox = managed.ManagedMailbox(
+        Deployment(DEPLOYMENT_ID, team.directory), {}, "review", team.directory, {}, "fixture"
+    )
+    with team.connect() as db:
+        message = request(db, team)
+    args = {"action": "pickup", "id": message["id"]}
+    with pytest.raises(store.StateConflict, match="Another lineage"):
+        mailbox.operate(team.engine, args)
+    received = mailbox.operate(team.review, args)
+    assert received["body"] == {"options": ["blue", "green"]}
+    assert received["id"] == message["id"]
+    assert mailbox.operate(team.review, args) == received
+    with team.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM claims").fetchone()[0] == 1
+        assert mail.inbox(db, "review")[0]["status"] == "claimed"
+    assert mailbox.operate(team.review, {"action": "ack", "claim_id": received["claim_id"]})
+    with pytest.raises(store.StateConflict):
+        mailbox.operate(team.review, args)
+
+
 def test_delegated_checkpoint_pins_original_child_claim_and_refuses_wrong_actors(team, monkeypatch):
     root = team.review
     with team.connect() as db, store.transaction(db):
@@ -633,6 +723,12 @@ def test_attachment_digest_is_private_and_checked_on_read(team):
         attachment = team.directory / "attachments" / envelope["digest"]
         original = attachment.read_bytes()
         assert original.decode() == store.encoded(body)
+        attachment.write_bytes(original.replace(b"x", b"y", 1))
+        with pytest.raises(store.StateConflict, match="digest"):
+            mail.claim(db, team.review, envelope["id"], read_from=team.directory)
+        assert mail.inbox(db, "review")[0]["status"] == "pending"
+        assert db.execute("SELECT COUNT(*) FROM claims").fetchone()[0] == 0
+        attachment.write_bytes(original)
         claim = mail.claim(db, team.review, envelope["id"])
         assert (
             mail.read_claim(db, team.directory, team.review, claim["owner"], claim["claim"]) == body

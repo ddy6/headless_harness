@@ -46,10 +46,16 @@ Run `harness resume review --managed` after closing the review terminal. Enter a
 
 To supply the first turn in the command itself, use `harness resume review --managed --prompt "Check your pending mail."`. A recorded endpoint shows the last enrollment. After a crash, the resume command checks the seat's local ownership lock and the native thread before accepting mail operations. Codex retains its configured provider and any separately authorized integrations. The read-only profile describes the local filesystem sandbox. The managed Harness tool grants only mailbox operations.
 
+New managed threads offer `harness_mail` with `{"action":"pickup","id":"MESSAGE_ID"}`. The root receives the message body and its claim ID in one call. Repeating pickup before acknowledgment recovers that claim. After handling the message, use `{"action":"ack","claim_id":"CLAIM_ID"}`. Previously launched threads retain their registered tool schema and can use `claim` followed by `read`.
+
+### Change a root’s model or reasoning
+
+The role's model and effort set the launch defaults. In the root’s Codex terminal, use `/model` to select an available model and reasoning level. For example, `/model --reasoning=high` changes effort and `/model gpt-6.2-astra --reasoning=high` changes both. The selection applies to subsequent turns. On a managed root, `harness status SEAT --json` reports the observed pair after Codex confirms the change. A managed reconnect uses the last verified pair for that generation. Child slots retain their own pinned configurations. [Codex slash commands](https://developers.openai.com/codex/cli/slash-commands)
+
 ### Delegate to an existing startup mail handler
 
 To enroll the single-occupant startup slots named in the role’s mail-handler order, launch the receiving terminal with `harness launch engine --managed --delegate-mail`. The launcher registers a native role for each eligible slot using its pinned instructions, model and effort. Its startup prompt asks each handler to report `READY`. The launcher enables native dynamic-tool inheritance for that app server only. The ordinary managed launch gives the mailbox tool to the root.
 
 At a work boundary, the root can call `harness_mail` with `{"action":"checkpoint"}`. Dispatch is due after 120 seconds in the active turn or when the oldest pending message reaches 300 seconds. A due checkpoint verifies an idle handler and returns its slot name and up to eight claim IDs. The root can use one native follow-up to give that batch to the named child. The child can read and acknowledge its own assigned claims. The root owns substantive replies and can still claim a pending message directly. A child with an open WAIT is unavailable for mail.
 
-If the checkpoint response is lost, another checkpoint can return the existing owner's claim IDs. Reconcile an uncertain native follow-up before issuing another. Reconnect with `harness resume engine --managed` to use the original launch settings. If the reconnected terminal cannot verify the original child, the checkpoint returns `held` and each claim keeps its original owner.
+If the checkpoint response is lost, another checkpoint can return the existing owner's claim IDs. Reconcile an uncertain native follow-up before issuing another. Reconnect with `harness resume engine --managed` to reconnect to the original thread and its pinned handlers. If the reconnected terminal cannot verify the original child, the checkpoint returns `held` and each claim keeps its original owner.

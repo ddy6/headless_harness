@@ -493,7 +493,7 @@ class ManagedTransport:
             self._check()
             if len(self._requests) >= 128:
                 raise ManagedTransportError("Managed Codex has too many in-flight requests")
-            if request.method in {"turn/start", "turn/steer"} and (
+            if request.method in {"turn/start", "turn/steer", "thread/settings/update"} and (
                 not self._grants or request.params.get("threadId") != self._thread
             ):
                 raise ManagedRPCError(request.method, {"code": -32000})
@@ -858,6 +858,9 @@ class ManagedTransport:
             and sandbox.get("type") == "readOnly"
             and reply.get("approvalPolicy") == _APPROVAL
             and reply.get("model") == fixed.get("model")
+            and (
+                "modelProvider" not in fixed or reply.get("modelProvider") == fixed["modelProvider"]
+            )
             and (not thread.get("turns") if not resumed else thread["id"] == self._resume_id)
             and (
                 fixed.get("config", {}).get("model_reasoning_effort") is None
@@ -874,6 +877,7 @@ class ManagedTransport:
                     "approvalsReviewer",
                     "sandbox",
                     "model",
+                    "modelProvider",
                     "reasoningEffort",
                 }
             }
@@ -1091,6 +1095,11 @@ class ManagedTransport:
                     {"id": request_id, "result": {"data": [self._thread], "nextCursor": None}}
                 )
                 return
+        elif method == "thread/settings/update":
+            params = self._model_selection(params)
+            if params is None:
+                self._refuse(front, request_id)
+                return
         elif method in {"turn/start", "turn/steer", "turn/interrupt"}:
             try:
                 params = self._turn_params(method, params)
@@ -1118,6 +1127,34 @@ class ManagedTransport:
             self._submit(_Request(method, params, "terminal", request_id, front))
         except ManagedRPCError:
             self._refuse(front, request_id)
+
+    def _model_selection(self, params):
+        """Translate the enrolled terminal's native model picker into a scoped update."""
+        if not self._started or params.get("threadId") != self._thread:
+            return None
+        fields = {"threadId", "model", "effort", "collaborationMode", "serviceTier"}
+        if any(key not in fields and value is not None for key, value in params.items()):
+            return None
+        if params.get("serviceTier") not in (None, "default"):
+            return None
+        change = {key: params[key] for key in ("model", "effort") if params.get(key) is not None}
+        if not change or not all(_identifier(value) for value in change.values()):
+            return None
+        mode = params.get("collaborationMode")
+        if mode is not None and not self._same_collaboration(
+            mode,
+            model=change.get("model", self._scope.get("model")),
+            effort=change.get("effort", self._scope.get("reasoningEffort")),
+        ):
+            return None
+        return {"threadId": self._thread, **change}
+
+    def root_settings(self, thread_id):
+        """Effective settings reported by the enrolled native root."""
+        with self._state:
+            if thread_id and self._grants and thread_id == self._thread:
+                return self._scope["model"], self._scope["reasoningEffort"]
+            return None
 
     def _turn_params(self, method, params):
         allowed = set(_TURN_INPUT)
@@ -1147,7 +1184,14 @@ class ManagedTransport:
                         (key in comparable and value == comparable[key])
                         or (key, value) == ("turnTrigger", "user")
                         or (key, value) == ("serviceTier", "default")
-                        or (key == "collaborationMode" and self._same_collaboration(value))
+                        or (
+                            key == "collaborationMode"
+                            and self._same_collaboration(
+                                value,
+                                model=self._scope.get("model"),
+                                effort=self._scope.get("reasoningEffort"),
+                            )
+                        )
                         or (
                             key in _DEFAULT_TURN_FIELDS
                             and (value in ({}, []) or value == self._scope.get(key))
@@ -1163,7 +1207,8 @@ class ManagedTransport:
             raise ManagedRPCError(method, {"code": -32000})
         return {key: value for key, value in params.items() if key in allowed}
 
-    def _same_collaboration(self, value):
+    @staticmethod
+    def _same_collaboration(value, *, model, effort):
         if not isinstance(value, dict) or set(value) != {"mode", "settings"}:
             return False
         settings = value["settings"]
@@ -1171,8 +1216,8 @@ class ManagedTransport:
             value["mode"] == "default"
             and isinstance(settings, dict)
             and set(settings) <= {"model", "reasoning_effort", "developer_instructions"}
-            and settings.get("model") == self._scope.get("model")
-            and settings.get("reasoning_effort") in (None, self._scope.get("reasoningEffort"))
+            and settings.get("model") == model
+            and settings.get("reasoning_effort") in (None, effort)
             and settings.get("developer_instructions") is None
         )
 
@@ -1277,7 +1322,10 @@ class ManagedTransport:
                 )
         elif isinstance(method, str) and request_id is None:
             self._observe(method, params)
-            if self.on_event is not None:
+            if self.on_event is not None and method == "thread/settings/updated":
+                # Persist the effective pair before the terminal can exit and release its seat.
+                self.on_event(row)
+            elif self.on_event is not None:
                 self._schedule(self.on_event, row)
             if self._front is not None:
                 self._front_send(self._front, row)
@@ -1344,6 +1392,27 @@ class ManagedTransport:
         if thread_id != self._thread:
             if self._role_files and isinstance(thread_id, str):
                 self._observe_child(method, thread_id, params)
+            return
+        if method == "thread/settings/updated":
+            settings = params.get("threadSettings")
+            with self._state:
+                if (
+                    not isinstance(settings, dict)
+                    or settings.get("cwd") != str(self.worktree)
+                    or settings.get("approvalPolicy") != _APPROVAL
+                    or settings.get("approvalsReviewer") != self._scope.get("approvalsReviewer")
+                    or settings.get("sandboxPolicy") != self._scope.get("sandbox")
+                    or not isinstance(settings.get("activePermissionProfile"), dict)
+                    or settings["activePermissionProfile"].get("id") != _POLICY
+                    or settings.get("modelProvider") != self._scope.get("modelProvider")
+                    or not _identifier(settings.get("model"))
+                    or not _identifier(settings.get("effort"))
+                ):
+                    self._revoke()
+                else:
+                    self._scope.update(
+                        model=settings["model"], reasoningEffort=settings.get("effort")
+                    )
             return
         turn_id = (
             params.get("turn", {}).get("id")

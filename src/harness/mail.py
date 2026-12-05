@@ -288,7 +288,8 @@ def _eligible(db, row, now):
     return source, target
 
 
-def claim(db, root, message_id, *, now=None, resume_owned=False):
+def claim(db, root, message_id, *, now=None, resume_owned=False, read_from=None):
+    """Claim once and optionally return the verified body in the same transaction."""
     with store.transaction(db):
         _actor(db, root)
         row = _message(db, message_id)
@@ -299,12 +300,16 @@ def claim(db, root, message_id, *, now=None, resume_owned=False):
                 "SELECT id FROM claims WHERE message=? AND parent=? AND epoch=? AND owner=?",
                 (message_id, root.thread, root.epoch, root.thread),
             ).fetchone()
-            if saved and _owned_claim(
+            if not saved or not _owned_claim(
                 db, root, root.thread, saved["id"], time.time() if now is None else now
             ):
-                return {"message": message_id, "claim": saved["id"], "owner": root.thread}
-            return None
-        return _claim(db, root, root.thread, row, time.time() if now is None else now)
+                return None
+            result = {"message": message_id, "claim": saved["id"], "owner": root.thread}
+        else:
+            result = _claim(db, root, root.thread, row, time.time() if now is None else now)
+        if result is not None and read_from is not None:
+            result["body"] = _read_body(read_from, row)
+        return result
 
 
 def _claim(db, root, owner, row, now):
@@ -372,18 +377,22 @@ def read_claim(db, directory, root, owner, token, *, verify_owner=None):
         row = _owned_claim(db, root, owner, token, time.time())
         if row is None:
             return None
-        if row["inline"] is None:
-            assets = directory / "attachments"
-            store.private_dir(assets)
-            path = assets / row["digest"]
-            if path.is_symlink() or not path.is_file() or path.stat().st_size != row["size"]:
-                raise store.StateConflict("The claimed attachment needs reconciliation.")
-            raw = path.read_bytes()
-        else:
-            raw = row["inline"].encode()
-        if hashlib.sha256(raw).hexdigest() != row["digest"]:
-            raise store.StateConflict("The claimed body differs from its digest.")
-        return json.loads(raw)
+        return _read_body(directory, row)
+
+
+def _read_body(directory, row):
+    if row["inline"] is None:
+        assets = directory / "attachments"
+        store.private_dir(assets)
+        path = assets / row["digest"]
+        if path.is_symlink() or not path.is_file() or path.stat().st_size != row["size"]:
+            raise store.StateConflict("The claimed attachment needs reconciliation.")
+        raw = path.read_bytes()
+    else:
+        raw = row["inline"].encode()
+    if hashlib.sha256(raw).hexdigest() != row["digest"]:
+        raise store.StateConflict("The claimed body differs from its digest.")
+    return json.loads(raw)
 
 
 def acknowledge(

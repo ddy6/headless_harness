@@ -1,6 +1,7 @@
 """Root mailbox operations on a launcher-owned Codex terminal connection."""
 
 import fcntl
+import json
 import os
 import selectors
 import socket
@@ -23,6 +24,7 @@ _FIELDS = {
     "list": (set(), set()),
     "send": ({"to", "body", "id"}, {"kind", "reply_to"}),
     "claim": ({"id"}, set()),
+    "pickup": ({"id"}, set()),
     "read": ({"claim_id"}, set()),
     "ack": ({"claim_id"}, {"disposition"}),
     "checkpoint": (set(), set()),
@@ -32,7 +34,7 @@ TOOL_SPEC = {
     "name": TOOL,
     "description": (
         "Use your root's durable peer mailbox. Send text with to, body and a stable unique id. "
-        "List your inbox, claim an id, then read or ack its claim_id. "
+        "Use pickup with an id to claim and read its body in one call. Ack its claim_id after handling. "
         "A reply uses send with reply_to set to the original message id."
     ),
     "inputSchema": {
@@ -100,12 +102,24 @@ def _signal(db, envelope):
 
 
 class ManagedMailbox:
-    def __init__(self, deployment, reservation, alias, worktree, spec, endpoint, previous=None):
+    def __init__(
+        self,
+        deployment,
+        reservation,
+        alias,
+        worktree,
+        spec,
+        endpoint,
+        previous=None,
+        *,
+        start_settings=None,
+    ):
         self.deployment = deployment
         self.reservation = reservation
         self.alias = alias
         self.worktree = worktree
         self.spec = spec
+        self.start_settings = start_settings or (spec.get("model"), spec.get("effort"))
         self.endpoint = endpoint
         self.previous = previous
         self.transport = None
@@ -128,8 +142,7 @@ class ManagedMailbox:
             and self.previous.thread != thread["id"]
             or thread.get("parentThreadId")
             or thread.get("cwd") != str(self.worktree)
-            or result.get("model") != self.spec["model"]
-            or result.get("reasoningEffort") != self.spec["effort"]
+            or (result.get("model"), result.get("reasoningEffort")) != self.start_settings
             or (result.get("sandbox") or {}).get("type") != "readOnly"
             or (result.get("activePermissionProfile") or {}).get("id") != ":read-only"
             or result.get("approvalPolicy") != "on-request"
@@ -184,8 +197,43 @@ class ManagedMailbox:
                         self.root = mail.Root(
                             self.reservation["lineage"], self.reservation["epoch"], thread
                         )
+                self._record_root_settings(thread)
             self.active_turn = turn
             self.turn_started = time.monotonic()
+
+    def _record_root_settings(self, thread):
+        root = self.root
+        if root is None or thread != root.thread:
+            return
+        settings = self.transport.root_settings(thread)
+        if not settings or not all(isinstance(value, str) and value for value in settings):
+            return
+        with self.connect() as db, store.transaction(db):
+            owned = db.execute(
+                """SELECT o.model,o.effort FROM lineages l JOIN generations g
+                ON g.lineage=l.id AND g.epoch=l.epoch LEFT JOIN observed_settings o
+                ON o.lineage=g.lineage AND o.epoch=g.epoch
+                WHERE l.id=? AND l.retired=0 AND g.epoch=? AND g.native_thread=?
+                AND g.phase='active' AND g.endpoint=?""",
+                (root.lineage, root.epoch, root.thread, self.endpoint),
+            ).fetchone()
+            if owned is None:
+                return
+            recorded = tuple(owned) if owned["model"] is not None else self.start_settings
+            if settings == recorded:
+                return
+            db.execute(
+                """INSERT INTO observed_settings VALUES(?,?,?,?,?) ON CONFLICT(lineage,epoch)
+                DO UPDATE SET model=excluded.model,effort=excluded.effort,receipt=excluded.receipt""",
+                (root.lineage, root.epoch, *settings, store.new_id()),
+            )
+            store.event(
+                db,
+                "model-observed",
+                root.lineage,
+                root.epoch,
+                {"model": settings[0], "effort": settings[1]},
+            )
 
     def disconnected(self):
         if self.root is None:
@@ -200,7 +248,12 @@ class ManagedMailbox:
 
     def event(self, row):
         params = row.get("params") or {}
-        if params.get("threadId") == self.thread and row.get("method") == "turn/completed":
+        if params.get("threadId") != self.thread:
+            return
+        if row.get("method") == "thread/settings/updated":
+            with self.lock:
+                self._record_root_settings(self.thread)
+        elif row.get("method") == "turn/completed":
             with self.lock:
                 if (params.get("turn") or {}).get("id") == self.active_turn:
                     self.active_turn = None
@@ -259,13 +312,22 @@ class ManagedMailbox:
                 with store.transaction(db):
                     mail._actor(db, root)
                     return mail.inbox(db, self.alias)
-            if action == "claim":
-                claim = mail.claim(db, root, args["id"], resume_owned=True)
+            if action in {"claim", "pickup"}:
+                claim = mail.claim(
+                    db,
+                    root,
+                    args["id"],
+                    resume_owned=True,
+                    read_from=self.deployment.directory if action == "pickup" else None,
+                )
                 if claim is None:
                     raise store.StateConflict(
                         "This item has no available claim for the current root."
                     )
-                return {"id": claim["message"], "claim_id": claim["claim"]}
+                result = {"id": claim["message"], "claim_id": claim["claim"]}
+                if action == "pickup":
+                    result["body"] = claim["body"]
+                return result
             if action == "read":
                 return {
                     "body": mail.read_claim(
@@ -392,6 +454,21 @@ def run(deployment, reservation, alias, worktree, spec, argv, *, previous=None):
         raise store.UnresolvedEffect(f"Managed terminal connection stopped: {error}") from error
 
 
+def _resume_settings(deployment, previous, defaults):
+    """Resolve the original generation after taking its managed seat lock."""
+    with store.connect(deployment.directory, deployment.id, readonly=True) as db:
+        row = db.execute(
+            """SELECT g.endpoint,o.model,o.effort FROM lineages l JOIN generations g
+            ON g.lineage=l.id AND g.epoch=l.epoch LEFT JOIN observed_settings o
+            ON o.lineage=g.lineage AND o.epoch=g.epoch
+            WHERE l.id=? AND l.retired=0 AND g.epoch=? AND g.native_thread=? AND g.phase='active'""",
+            (previous.lineage, previous.epoch, previous.thread),
+        ).fetchone()
+    if row is None or not (row["endpoint"] or "").startswith(ENDPOINT_PREFIX):
+        raise store.StateConflict("This seat has no current managed generation to resume.")
+    return (row["model"], row["effort"]) if row["model"] is not None else defaults
+
+
 def _run_session(deployment, reservation, alias, worktree, spec, argv, previous):
     from .managed_transport import ManagedTransport
 
@@ -406,6 +483,17 @@ def _run_session(deployment, reservation, alias, worktree, spec, argv, previous)
             raise store.StateConflict(
                 "The original managed terminal still owns this seat."
             ) from error
+        settings = spec["model"], spec["effort"]
+        if previous:
+            settings = _resume_settings(deployment, previous, settings)
+            argv = [
+                *argv[:2],
+                "--model",
+                settings[0],
+                "--config",
+                f"model_reasoning_effort={json.dumps(settings[1])}",
+                *argv[2:],
+            ]
         directory = stack.enter_context(
             tempfile.TemporaryDirectory(prefix="harness-mail-", dir="/tmp")
         )
@@ -413,7 +501,14 @@ def _run_session(deployment, reservation, alias, worktree, spec, argv, previous)
         listener = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
         listener.bind(str(path))
         mailbox = ManagedMailbox(
-            deployment, reservation, alias, worktree, spec, ENDPOINT_PREFIX + str(path), previous
+            deployment,
+            reservation,
+            alias,
+            worktree,
+            spec,
+            ENDPOINT_PREFIX + str(path),
+            previous,
+            start_settings=settings,
         )
         stack.callback(mailbox.disconnected)
         options = {}
@@ -457,8 +552,8 @@ def _run_session(deployment, reservation, alias, worktree, spec, argv, previous)
                 argv=argv,
                 start_params={
                     "cwd": str(worktree),
-                    "model": spec["model"],
-                    "config": {"model_reasoning_effort": spec["effort"]},
+                    "model": settings[0],
+                    "config": {"model_reasoning_effort": settings[1]},
                     "ephemeral": False,
                     "permissions": ":read-only",
                     "approvalPolicy": "on-request",
