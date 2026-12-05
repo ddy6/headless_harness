@@ -341,6 +341,13 @@ def deployment_for(repo: Repository, *, create: bool = False) -> Deployment | No
             _create_registry_file(registry)
         if not _private_node(registry, directory=False):
             return None
+        if not create:
+            # Harness registries use rollback journals. Opening an externally converted
+            # WAL registry even with mode=ro can create shared-memory sidecars.
+            with registry.open("rb") as stream:
+                stream.seek(18)
+                if 2 in stream.read(2):
+                    raise DiscoveryConflict("Registry WAL mode is unsupported for inspection")
         mode = "rw" if create else "ro"
         with closing(
             sqlite3.connect(registry.as_uri() + f"?mode={mode}", uri=True, timeout=5)

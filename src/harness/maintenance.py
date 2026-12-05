@@ -290,52 +290,62 @@ def compare(deploy, snapshot):
     }
 
 
+HOLD_CHECKS = (
+    (
+        "launch",
+        "SELECT id,phase FROM launch_intents WHERE phase IN ('reserved','attempted')",
+        "Inspect the original terminal for the launch result.",
+    ),
+    (
+        "effect",
+        "SELECT id,status FROM effects WHERE status='unknown'",
+        "Reconcile the original external effect and its receipt.",
+    ),
+    (
+        "notice",
+        "SELECT message,outcome FROM delivery_attempts WHERE outcome IN ('unknown','ambiguous','denied')",
+        "Inspect the original delivery attempt and retain its allowance.",
+    ),
+    (
+        "claim",
+        "SELECT message,'claimed' FROM claims WHERE acked IS NULL",
+        "Locate the recorded claim owner before acknowledging this envelope.",
+    ),
+    (
+        "job",
+        "SELECT id,state FROM jobs WHERE state='unknown' OR needs_inspection=1",
+        "Inspect the original workload at its recorded controller.",
+    ),
+    (
+        "return",
+        "SELECT id,phase FROM waits WHERE phase!='closed'",
+        "Re-enter the original parent and inspect its owned result.",
+    ),
+    (
+        "child",
+        "SELECT id,state FROM child_slots WHERE state='spawn-unknown'",
+        "Inspect the existing child reservation in its parent.",
+    ),
+    (
+        "successor",
+        "SELECT id,phase FROM transitions WHERE phase='reserved'",
+        "Reconcile the candidate and writer receipts against the parked generation.",
+    ),
+)
+
+
+def held_counts(db):
+    """Count the same recovery records as doctor without reading their identifiers."""
+    return {
+        kind: db.execute(f"SELECT COUNT(*) FROM ({query})").fetchone()[0]
+        for kind, query, _action in HOLD_CHECKS
+    }
+
+
 def holds(db):
     """Report opaque intent identifiers and a recovery action, excluding private receipts."""
-    checks = (
-        (
-            "launch",
-            "SELECT id,phase FROM launch_intents WHERE phase IN ('reserved','attempted')",
-            "Inspect the original terminal for the launch result.",
-        ),
-        (
-            "effect",
-            "SELECT id,status FROM effects WHERE status='unknown'",
-            "Reconcile the original external effect and its receipt.",
-        ),
-        (
-            "notice",
-            "SELECT message,outcome FROM delivery_attempts WHERE outcome IN ('unknown','ambiguous','denied')",
-            "Inspect the original delivery attempt and retain its allowance.",
-        ),
-        (
-            "claim",
-            "SELECT message,'claimed' FROM claims WHERE acked IS NULL",
-            "Locate the recorded claim owner before acknowledging this envelope.",
-        ),
-        (
-            "job",
-            "SELECT id,state FROM jobs WHERE state='unknown' OR needs_inspection=1",
-            "Inspect the original workload at its recorded controller.",
-        ),
-        (
-            "return",
-            "SELECT id,phase FROM waits WHERE phase!='closed'",
-            "Re-enter the original parent and inspect its owned result.",
-        ),
-        (
-            "child",
-            "SELECT id,state FROM child_slots WHERE state='spawn-unknown'",
-            "Inspect the existing child reservation in its parent.",
-        ),
-        (
-            "successor",
-            "SELECT id,phase FROM transitions WHERE phase='reserved'",
-            "Reconcile the candidate and writer receipts against the parked generation.",
-        ),
-    )
     return [
         {"kind": kind, "id": row[0], "state": row[1], "next_action": action}
-        for kind, query, action in checks
+        for kind, query, action in HOLD_CHECKS
         for row in db.execute(query)
     ]

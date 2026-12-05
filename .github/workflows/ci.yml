@@ -37,6 +37,10 @@ jobs:
       - run: python -I -m pip install -r requirements-dev.txt
       - name: Source checks
         run: python -I scripts/ci.py --stage source
+      - name: Verify the installed MCP entry point
+        run: |
+          python -I -m pip install --no-build-isolation '.[mcp]'
+          HARNESS_TEST_INSTALLED_MCP=1 python -I -m pytest -q tests/test_mcp.py
       - name: Install and measure the wheel
         run: python -I scripts/ci.py --stage wheel --measurements "${{ runner.temp }}/measurements.json" --qualification "${{ runner.temp }}/qualification.json"
       - uses: actions/upload-artifact@v4

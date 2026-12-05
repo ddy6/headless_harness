@@ -15,7 +15,9 @@ from copy import deepcopy
 from pathlib import Path, PurePosixPath
 from zipfile import BadZipFile, ZipFile
 
-VERSION = "0.0.2"
+VERSION = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text())[
+    "project"
+]["version"]
 SEATS = ("engine", "engine-east", "engine-west", "review")
 LEGACY_MODELS = {
     "luna": ("gpt-5.6-luna", ("medium", "high", "low")),
