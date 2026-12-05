@@ -288,12 +288,22 @@ def _eligible(db, row, now):
     return source, target
 
 
-def claim(db, root, message_id, *, now=None):
+def claim(db, root, message_id, *, now=None, resume_owned=False):
     with store.transaction(db):
         _actor(db, root)
         row = _message(db, message_id)
         if row["recipient"] != root.lineage:
             raise store.StateConflict("Another lineage owns this inbox.")
+        if resume_owned and row["status"] == "claimed":
+            saved = db.execute(
+                "SELECT id FROM claims WHERE message=? AND parent=? AND epoch=? AND owner=?",
+                (message_id, root.thread, root.epoch, root.thread),
+            ).fetchone()
+            if saved and _owned_claim(
+                db, root, root.thread, saved["id"], time.time() if now is None else now
+            ):
+                return {"message": message_id, "claim": saved["id"], "owner": root.thread}
+            return None
         return _claim(db, root, root.thread, row, time.time() if now is None else now)
 
 

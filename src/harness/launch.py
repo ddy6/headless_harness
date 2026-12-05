@@ -1,6 +1,7 @@
 """Resolve a seat and hand its original terminal to the installed Codex executable."""
 
 import hashlib
+import json
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -56,6 +57,7 @@ def launch(
     dry_run: bool,
     model: str | None = None,
     effort: str | None = None,
+    managed: bool = False,
 ) -> dict:
     files = read_config(repo.worktree / ".harness")
     report = host.host_report()
@@ -91,6 +93,11 @@ def launch(
         },
     }
     argv = host.launch_argv(report.get("cli_path") or "/codex", path, spec, role_paths, alias=alias)
+    managed_problem = None
+    if managed:
+        from . import managed as supervisor
+
+        managed_problem = supervisor.availability(report)
     existing = None
     if deployment:
         with store.connect(deployment.directory, deployment.id, readonly=True) as db:
@@ -99,6 +106,9 @@ def launch(
         preview = host.preview_argv(argv)
         if not report.get("cli_path"):
             preview[0] = "codex"
+        if managed:
+            at = preview.index("--")
+            preview[at:at] = ["--strict-config", "--remote", "<private terminal socket>"]
         return {
             "alias": alias,
             "worktree": str(path),
@@ -108,17 +118,21 @@ def launch(
             "resolved": spec,
             "catalog_source": resolved["catalog_source"],
             "argv": preview,
-            "actor_mode": ACTOR_MODE,
+            "actor_mode": supervisor.MODE if managed else ACTOR_MODE,
             "wake_mode": "manual",
-            "policy_source": "inherited from Codex",
+            "policy_source": "Codex :read-only, on-request approvals"
+            if managed
+            else "inherited from Codex",
             "cli_version": report.get("cli_version"),
-            "cli_available": report["native_launch_available"],
-            "launch_problem": report.get("launch_problem"),
+            "cli_available": report["native_launch_available"] and not managed_problem,
+            "launch_problem": managed_problem or report.get("launch_problem"),
             "reservation": existing["launch_state"] if existing else None,
             "dry_run": True,
         }
     if not deployment:
         raise LaunchUnavailable("Run harness init in this deployment before launching a seat.")
+    if managed_problem:
+        raise LaunchUnavailable(managed_problem)
     if existing and existing["launch_state"] != "failed":
         raise store.StateConflict(
             f"Seat {alias} is occupied or has an unresolved launch. Inspect harness status."
@@ -145,6 +159,8 @@ def launch(
             cli_version=report.get("cli_version"),
         )
         store.launch_attempt(db, reservation)
+    if managed:
+        return supervisor.run(deployment, reservation, alias, path, spec, argv)
     try:
         os.chdir(path)
         os.execv(argv[0], argv)
@@ -253,6 +269,19 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
             "unresolved_effect_count": uncertain.get(current["lineage"], 0) if current else 0,
             "next_action": next_action,
         }
+        if current and (current.get("endpoint") or "").startswith("managed-mail:"):
+            roots[alias]["actor_mode"] = "managed-root-mail"
+            detached = current["endpoint"] == "managed-mail:disconnected"
+            roots[alias]["mail_channel"] = "disconnected" if detached else "recorded"
+            if detached:
+                roots[alias]["next_action"] = (
+                    f"Reconnect the same thread with harness resume {alias} --managed."
+                )
+            else:
+                roots[alias]["next_action"] = (
+                    "The channel is recorded. If its terminal was lost, use "
+                    f"harness resume {alias} --managed to verify the same thread."
+                )
     summary = {
         "deployment": deploy.id if deploy else None,
         "configuration_error": config_error,
@@ -262,11 +291,15 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
     }
     if seat is not None:
         row = roots[seat]
+        summary["actor_mode"] = row.get("actor_mode", ACTOR_MODE)
         if row["epoch"] is None:
             row["settings_source"] = "configuration"
         elif row["model"] is None and row["effort"] is None:
             row["settings_source"] = "unavailable"
         return {**summary, "seat": row}
+    modes = {root.get("actor_mode", ACTOR_MODE) for root in roots.values()}
+    if modes:
+        summary["actor_mode"] = next(iter(modes)) if len(modes) == 1 else "mixed"
     return {
         **summary,
         "held": held,
@@ -275,6 +308,46 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
         "team": compiled["team"],
         "roots": roots,
     }
+
+
+def resume_managed(repo, alias, *, prompt=None):
+    from . import mail, managed
+
+    deployment = deployment_for(repo)
+    if deployment is None:
+        raise store.StateConflict("Register this deployment before resuming a managed seat.")
+    with store.connect(deployment.directory, deployment.id, readonly=True) as db:
+        row = next((r for r in store.seats(db) if r["alias"] == alias), None)
+    if (
+        not row
+        or row["phase"] != "active"
+        or not (row["endpoint"] or "").startswith(managed.ENDPOINT_PREFIX)
+    ):
+        raise store.StateConflict("This seat has no current managed generation to resume.")
+    report = host.host_report()
+    problem = managed.availability(report)
+    if problem or not os.isatty(0) or not os.isatty(1):
+        raise LaunchUnavailable(problem or "Resume this seat at an interactive terminal.")
+    path = Path(row["worktree"]).resolve(strict=True)
+    if discover(path).common_dir != repo.common_dir:
+        raise store.StateConflict("The original managed worktree moved to another deployment.")
+    previous = mail.Root(row["lineage"], row["epoch"], row["native_thread"])
+    argv = [
+        report["cli_path"],
+        "resume",
+        "--cd",
+        str(path),
+        "--model",
+        row["spec"]["model"],
+        "--config",
+        f"model_reasoning_effort={json.dumps(row['spec']['effort'])}",
+        previous.thread,
+    ]
+    if prompt is not None:
+        if not prompt.strip():
+            raise ValueError("Enter a prompt for the resumed terminal.")
+        argv += ["--", prompt]
+    return managed.run(deployment, row, alias, path, row["spec"], argv, previous=previous)
 
 
 def child_instructions(repo, alias, slot_name):

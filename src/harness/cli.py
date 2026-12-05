@@ -71,6 +71,11 @@ def parser() -> argparse.ArgumentParser:
     start.add_argument("--dry-run", action="store_true", help="preview resolved settings and argv")
     start.add_argument("--model")
     start.add_argument("--effort")
+    start.add_argument(
+        "--managed",
+        action="store_true",
+        help="use the read-only Codex terminal with authenticated root mail (macOS)",
+    )
     output_flag(start)
     status = commands.add_parser("status", help="read the local deployment and reservation state")
     status.add_argument("seat", nargs="?", help="inspect one seat and its startup slots")
@@ -149,6 +154,13 @@ def parser() -> argparse.ArgumentParser:
     for action in ("park", "resume", "refresh", "retire"):
         lifecycle_command = commands.add_parser(action, help=f"{action} a verified native seat")
         lifecycle_command.add_argument("alias")
+        if action == "resume":
+            lifecycle_command.add_argument(
+                "--managed", action="store_true", help="reconnect an opted-in managed terminal"
+            )
+            lifecycle_command.add_argument(
+                "--prompt", help="first operator turn on managed reconnect"
+            )
         output_flag(lifecycle_command)
     handoff = (
         commands.add_parser("handoff", help="prepare a generation handoff")
@@ -211,6 +223,10 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
         }
     if args.command == "doctor" and not args.ledger and not args.migrate:
         return {"host": host.host_report()}
+    if args.command == "resume" and getattr(args, "managed", False):
+        return launch.resume_managed(discover(Path.cwd()), args.alias, prompt=args.prompt)
+    if args.command == "resume" and getattr(args, "prompt", None) is not None:
+        raise ValueError("--prompt requires --managed.")
     transition = args.command in {"park", "resume", "refresh", "retire", "handoff"}
     if transition and native is None:
         raise ActorUnavailable(
@@ -341,7 +357,12 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
         )
     if args.command == "launch":
         return launch.launch(
-            repo, args.alias, dry_run=args.dry_run, model=args.model, effort=args.effort
+            repo,
+            args.alias,
+            dry_run=args.dry_run,
+            model=args.model,
+            effort=args.effort,
+            managed=args.managed,
         )
     if args.command == "rebind":
         deploy = rebind_deployment(
@@ -428,6 +449,8 @@ def render(payload: dict, machine: bool) -> None:
                 f"Model: {row['model']}   Effort: {row['effort']} ({row['settings_source']})",
                 file=stream,
             )
+        if "mail_channel" in row:
+            print(f"Managed mail channel: {row['mail_channel']}", file=stream)
         for name, slot in row["startup_slots"].items():
             print(
                 f"{name} ({slot['role']}): {slot['ready']} ({slot['observed']}/{slot['count']} recorded)",

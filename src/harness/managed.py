@@ -1,0 +1,384 @@
+"""Root mailbox operations on a launcher-owned Codex terminal connection."""
+
+import fcntl
+import os
+import selectors
+import socket
+import sqlite3
+import sys
+import tempfile
+import threading
+from contextlib import ExitStack
+from pathlib import Path
+
+from . import dispatch, mail, store
+from .actor import ActorUnavailable
+
+TOOL = "harness_mail"
+MODE = "managed-root-mail"
+ENDPOINT_PREFIX = "managed-mail:"
+DISCONNECTED = "managed-mail:disconnected"
+_FIELDS = {
+    "list": (set(), set()),
+    "send": ({"to", "body", "id"}, {"kind", "reply_to"}),
+    "claim": ({"id"}, set()),
+    "read": ({"claim_id"}, set()),
+    "ack": ({"claim_id"}, {"disposition"}),
+}
+TOOL_SPEC = {
+    "type": "function",
+    "name": TOOL,
+    "description": (
+        "Use your root's durable peer mailbox. Send text with to, body and a stable unique id. "
+        "List your inbox, claim an id, then read or ack its claim_id. "
+        "A reply uses send with reply_to set to the original message id."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": list(_FIELDS)},
+            **{
+                name: {"type": "string"}
+                for name in ("to", "body", "id", "kind", "reply_to", "claim_id", "disposition")
+            },
+        },
+        "required": ["action"],
+        "additionalProperties": False,
+    },
+}
+
+
+def availability(report):
+    if not report["native_launch_available"]:
+        return report.get("launch_problem") or "Codex unavailable"
+    if sys.platform != "darwin" or report.get("cli_version") != "0.173.0":
+        return "managed launch currently requires macOS and Codex 0.173.0"
+    return None
+
+
+def _arguments(args):
+    if not isinstance(args, dict) or not all(isinstance(v, str) for v in args.values()):
+        raise ValueError("Mailbox arguments must be text fields.")
+    action = args.get("action")
+    if action not in _FIELDS:
+        raise ValueError("Choose a supported mailbox action.")
+    required, optional = _FIELDS[action]
+    provided = args.keys() - {"action"}
+    if required - provided or provided - (required | optional):
+        raise ValueError(f"Unexpected or missing fields for mailbox {action}.")
+    return action
+
+
+def _signal(db, envelope):
+    """Send an untrusted hint after publication. Only a ledger-backed ID is actionable."""
+    if envelope["status"] != "pending":
+        return
+    row = db.execute(
+        "SELECT endpoint FROM generations WHERE lineage=? AND epoch=? AND phase='active'",
+        (envelope["recipient"], envelope["recipient_epoch"]),
+    ).fetchone()
+    if not row or not (row["endpoint"] or "").startswith(ENDPOINT_PREFIX):
+        return
+    path = Path(row["endpoint"][len(ENDPOINT_PREFIX) :])
+    if (
+        path.name != "inbox"
+        or not path.parent.name.startswith("harness-mail-")
+        or path.parent.parent != Path("/tmp")
+    ):
+        return
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+            sender.setblocking(False)
+            sender.sendto(envelope["id"].encode("ascii"), os.fspath(path))
+    except OSError:
+        pass  # A disconnected or backlogged peer can pick up the durable envelope.
+
+
+class ManagedMailbox:
+    def __init__(self, deployment, reservation, alias, worktree, spec, endpoint, previous=None):
+        self.deployment = deployment
+        self.reservation = reservation
+        self.alias = alias
+        self.worktree = worktree
+        self.spec = spec
+        self.endpoint = endpoint
+        self.previous = previous
+        self.transport = None
+        self.root = None
+        self.thread = None
+        self.active_turn = None
+        self.lock = threading.RLock()
+
+    def connect(self):
+        return store.connect(self.deployment.directory, self.deployment.id)
+
+    def started(self, result):
+        thread = result.get("thread") or {}
+        if (
+            self.thread is not None
+            or not isinstance(thread.get("id"), str)
+            or not thread["id"]
+            or self.previous
+            and self.previous.thread != thread["id"]
+            or thread.get("parentThreadId")
+            or thread.get("cwd") != str(self.worktree)
+            or result.get("model") != self.spec["model"]
+            or result.get("reasoningEffort") != self.spec["effort"]
+            or (result.get("sandbox") or {}).get("type") != "readOnly"
+            or (result.get("activePermissionProfile") or {}).get("id") != ":read-only"
+            or result.get("approvalPolicy") != "on-request"
+        ):
+            raise ActorUnavailable("Codex did not attest the requested managed root and policy.")
+        self.thread = thread["id"]
+
+    def admitted(self, thread, turn):
+        with self.lock:
+            if thread != self.thread:
+                raise ActorUnavailable("Unrecognized managed thread.")
+            if self.root is None:
+                if self.transport.writer_for(thread, turn) != "terminal":
+                    raise ActorUnavailable("The original interactive turn has not been verified.")
+                policy = {"profile": ":read-only", "approval": "on-request", "actor_mode": MODE}
+                with self.connect() as db:
+                    if self.previous:
+                        with store.transaction(db):
+                            mail._actor(db, self.previous)
+                            changed = db.execute(
+                                """UPDATE generations SET endpoint=?,policy=? WHERE lineage=? AND epoch=?
+                                AND native_thread=? AND endpoint LIKE 'managed-mail:%'""",
+                                (
+                                    self.endpoint,
+                                    store.encoded(policy),
+                                    self.previous.lineage,
+                                    self.previous.epoch,
+                                    thread,
+                                ),
+                            ).rowcount
+                            if changed != 1:
+                                raise store.StateConflict(
+                                    "This generation lost its managed enrollment."
+                                )
+                            store.event(
+                                db,
+                                "managed-reconnected",
+                                self.previous.lineage,
+                                self.previous.epoch,
+                                {},
+                            )
+                        self.root = self.previous
+                    else:
+                        store.commit_binding(
+                            db,
+                            self.reservation,
+                            parent=thread,
+                            endpoint=self.endpoint,
+                            policy=policy,
+                            children=[],
+                        )
+                        self.root = mail.Root(
+                            self.reservation["lineage"], self.reservation["epoch"], thread
+                        )
+            self.active_turn = turn
+
+    def disconnected(self):
+        if self.root is None:
+            return
+        with self.connect() as db, store.transaction(db):
+            changed = db.execute(
+                "UPDATE generations SET endpoint=? WHERE lineage=? AND epoch=? AND endpoint=?",
+                (DISCONNECTED, self.root.lineage, self.root.epoch, self.endpoint),
+            ).rowcount
+            if changed:
+                store.event(db, "managed-disconnected", self.root.lineage, self.root.epoch, {})
+
+    def event(self, row):
+        params = row.get("params") or {}
+        if params.get("threadId") == self.thread and row.get("method") == "turn/completed":
+            with self.lock:
+                if (params.get("turn") or {}).get("id") == self.active_turn:
+                    self.active_turn = None
+
+    def tool(self, params):
+        try:
+            with self.lock:
+                root = self.root
+            if (
+                root is None
+                or params.get("threadId") != root.thread
+                or params.get("tool") != TOOL
+                or params.get("namespace") not in (None, "functions")
+                or not self.transport.admitted_turn(root.thread, params.get("turnId"))
+            ):
+                raise ActorUnavailable("Mailbox access requires this root's current managed turn.")
+            result = self.operate(root, params.get("arguments"))
+            return {
+                "success": True,
+                "contentItems": [{"type": "inputText", "text": store.encoded(result)}],
+            }
+        except (ValueError, ActorUnavailable, store.UnresolvedEffect) as exc:
+            return {"success": False, "contentItems": [{"type": "inputText", "text": str(exc)}]}
+
+    def operate(self, root, args):
+        action = _arguments(args)
+        with self.connect() as db:
+            if action == "send":
+                result = mail.publish(
+                    db,
+                    self.deployment.directory,
+                    root,
+                    to=args["to"],
+                    kind=args.get("kind", "message"),
+                    body=args["body"],
+                    message_id=args["id"],
+                    reply_to=args.get("reply_to"),
+                )
+                _signal(db, result)
+                return result
+            if action == "list":
+                with store.transaction(db):
+                    mail._actor(db, root)
+                    return mail.inbox(db, self.alias)
+            if action == "claim":
+                claim = mail.claim(db, root, args["id"], resume_owned=True)
+                if claim is None:
+                    raise store.StateConflict(
+                        "This item has no available claim for the current root."
+                    )
+                return {"id": claim["message"], "claim_id": claim["claim"]}
+            if action == "read":
+                return {
+                    "body": mail.read_claim(
+                        db, self.deployment.directory, root, root.thread, args["claim_id"]
+                    )
+                }
+            return mail.acknowledge(
+                db,
+                root,
+                root.thread,
+                args["claim_id"],
+                disposition=args.get("disposition", "handled"),
+            )
+
+    def receive(self, message_id):
+        with self.lock:
+            root, turn = self.root, self.active_turn
+        if root is None or not mail.TOKEN.fullmatch(message_id):
+            return
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT m.sender,m.sender_epoch,g.native_thread FROM messages m
+                JOIN generations g ON g.lineage=m.sender AND g.epoch=m.sender_epoch
+                WHERE m.id=? AND m.recipient=? AND m.status='pending'""",
+                (message_id, root.lineage),
+            ).fetchone()
+        if row is None or not row["native_thread"]:
+            return
+        origin = mail.Root(row["sender"], row["sender_epoch"], row["native_thread"])
+        state = dispatch.EndpointState.BUSY if turn is not None else dispatch.EndpointState.IDLE
+        endpoint = dispatch.NoticeEndpoint(root.thread, root.epoch, state, turn)
+        channel = dispatch.PeerChannel(endpoint, self.request_notice)
+        mail.attempt_notice(
+            self.connect, origin, message_id, endpoint, sender=channel.send, steer=channel.send
+        )
+
+    def request_notice(self, method, params):
+        from .managed_transport import ManagedRPCError
+
+        try:
+            return self.transport.request(method, params, timeout=5)
+        except ManagedRPCError as exc:
+            if exc.stale_turn:
+                raise dispatch.PeerInputRefused() from exc
+            raise
+
+
+def _listen(mailbox, listener, stop):
+    with selectors.DefaultSelector() as events:
+        events.register(listener, selectors.EVENT_READ)
+        events.register(stop, selectors.EVENT_READ)
+        while True:
+            ready = events.select()
+            if any(key.fileobj is stop for key, _ in ready):
+                return
+            data = listener.recv(512)
+            if len(data) > 128 or not data.isascii():
+                continue
+            try:
+                mailbox.receive(data.decode("ascii"))
+            except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                # The durable item survives a racing change of owner or an uncertain native receipt.
+                continue
+
+
+def run(deployment, reservation, alias, worktree, spec, argv, *, previous=None):
+    from .managed_transport import ManagedTransportError
+
+    try:
+        return _run_session(deployment, reservation, alias, worktree, spec, argv, previous)
+    except ManagedTransportError as error:
+        raise store.UnresolvedEffect(f"Managed terminal connection stopped: {error}") from error
+
+
+def _run_session(deployment, reservation, alias, worktree, spec, argv, previous):
+    from .managed_transport import ManagedTransport
+
+    with ExitStack() as stack:
+        store.private_dir(deployment.directory)
+        lock_path = deployment.directory / f"managed-{reservation['lineage']}.lock"
+        fd = os.open(lock_path, os.O_NOFOLLOW | os.O_RDWR | os.O_CREAT, 0o600)
+        stack.callback(os.close, fd)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise store.StateConflict(
+                "The original managed terminal still owns this seat."
+            ) from error
+        directory = stack.enter_context(
+            tempfile.TemporaryDirectory(prefix="harness-mail-", dir="/tmp")
+        )
+        path = Path(directory) / "inbox"
+        listener = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+        listener.bind(str(path))
+        mailbox = ManagedMailbox(
+            deployment, reservation, alias, worktree, spec, ENDPOINT_PREFIX + str(path), previous
+        )
+        stack.callback(mailbox.disconnected)
+        transport = stack.enter_context(
+            ManagedTransport(
+                argv[0],
+                worktree,
+                on_event=mailbox.event,
+                on_tool=mailbox.tool,
+                on_admitted=mailbox.admitted,
+            )
+        )
+        mailbox.transport = transport
+        reader, closer = socket.socketpair()
+        stack.enter_context(reader)
+        stack.enter_context(closer)
+        worker = threading.Thread(target=_listen, args=(mailbox, listener, reader), daemon=True)
+        worker.start()
+        try:
+            extra = {"resume_thread_id": previous.thread} if previous else {}
+            code = transport.run_new_tui(
+                argv=argv,
+                start_params={
+                    "cwd": str(worktree),
+                    "model": spec["model"],
+                    "config": {"model_reasoning_effort": spec["effort"]},
+                    "ephemeral": False,
+                    "permissions": ":read-only",
+                    "approvalPolicy": "on-request",
+                    "dynamicTools": [TOOL_SPEC],
+                },
+                on_started=mailbox.started,
+                **extra,
+            )
+        finally:
+            closer.sendall(b"x")
+            worker.join()
+        if code or mailbox.root is None:
+            raise store.UnresolvedEffect(
+                "Managed terminal stopped before a verified clean exit. Inspect harness status."
+            )
+    return {"alias": alias, "actor_mode": MODE, "wake_mode": "manual", "terminal_exit": code}

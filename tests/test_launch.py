@@ -80,6 +80,18 @@ def test_other_clone_cannot_take_seat(project, tmp_path, capsys):
     assert "existing worktree" in json.loads(capsys.readouterr().out)["message"]
 
 
+def test_managed_is_explicit_and_unsupported_host_never_reserves(project, capsys):
+    assert main(["launch", "engine", "--managed", "--dry-run", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["actor_mode"] == "managed-root-mail" and result["wake_mode"] == "manual"
+    assert ":read-only" in result["policy_source"]
+    assert "--remote" in result["argv"] and not result["cli_available"]
+    assert main(["launch", "engine", "--managed", "--json"]) == 4
+    capsys.readouterr()
+    assert main(["status", "engine", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["seat"]["phase"] == "unlaunched"
+
+
 def test_definite_exec_failure_can_retry_without_reusing_uncertain_attempt(
     project, monkeypatch, capsys
 ):

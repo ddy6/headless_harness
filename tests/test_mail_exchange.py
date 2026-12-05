@@ -1,3 +1,4 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -6,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from harness import cli, dispatch, mail, store
+from harness import cli, dispatch, mail, managed, store
 from harness.config import compile_config, preset_files
 from harness.discovery import Deployment
 
@@ -123,6 +124,54 @@ def publish_reply(db, team, root, request_id):
         message_id=f"reply-{request_id}",
         reply_to=request_id,
     )
+
+
+def test_managed_root_uses_bound_turn_and_can_recover_its_claim(team):
+    deployment = Deployment(DEPLOYMENT_ID, team.directory)
+    mailbox = managed.ManagedMailbox(deployment, {}, "review", team.directory, {}, "fixture")
+    mailbox.thread = team.review.thread
+    mailbox.root = team.review
+    mailbox.transport = SimpleNamespace(admitted_turn=lambda thread, turn: turn == "original")
+    with team.connect() as db:
+        envelope = request(db, team)
+    params = {
+        "threadId": team.review.thread,
+        "turnId": "original",
+        "tool": managed.TOOL,
+        "arguments": {"action": "claim", "id": envelope["id"]},
+    }
+    assert not mailbox.tool({**params, "threadId": team.engine.thread})["success"]
+    assert not mailbox.tool({**params, "turnId": "new"})["success"]
+    first = mailbox.tool(params)
+    assert first["success"] and mailbox.tool(params) == first
+    token = json.loads(first["contentItems"][0]["text"])["claim_id"]
+    assert mailbox.operate(team.review, {"action": "read", "claim_id": token})["body"] == {
+        "options": ["blue", "green"]
+    }
+    assert mailbox.operate(team.review, {"action": "ack", "claim_id": token}) is True
+    assert not mailbox.tool(params)["success"]
+
+
+def test_managed_datagram_only_delivers_authorized_pending_mail_once(team, monkeypatch):
+    deployment = Deployment(DEPLOYMENT_ID, team.directory)
+    mailbox = managed.ManagedMailbox(deployment, {}, "review", team.directory, {}, "fixture")
+    mailbox.root = team.review
+    mailbox.active_turn = "peer-working"
+    submissions = []
+
+    def request_notice(method, params):
+        submissions.append((method, params))
+        return {"turnId": params["expectedTurnId"]}
+
+    monkeypatch.setattr(mailbox, "request_notice", request_notice)
+    mailbox.receive("nonexistent")
+    with team.connect() as db:
+        message = request(db, team)
+    mailbox.receive(message["id"])
+    mailbox.receive(message["id"])
+    assert len(submissions) == 1 and submissions[0][0] == "turn/steer"
+    with team.connect() as db:
+        assert mail.inbox(db, "review")[0]["status"] == "pending"
 
 
 def test_correlated_exchange_preserves_immutable_ids_and_deduplicates_replays(team):

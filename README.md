@@ -80,6 +80,10 @@ The candidate build checks that the proposed tag name matches the package versio
 
 ## Peer work and held operations
 
+The development CLI includes an opt-in managed root mailbox for Codex 0.173.0 on macOS. In two terminals for one initialized deployment, run `harness launch engine --managed` and `harness launch review --managed`. Each terminal uses the Codex read-only permission profile with on-request approvals. Ask either root to send a message to its peer using the `harness_mail` tool. The recipient chooses when to handle the inbox reference. When the recipient is disconnected, its message remains in the durable inbox.
+
+Use `harness status review` to inspect the recorded channel and `harness resume review --managed` to reconnect the same thread. Submit a prompt in Codex to verify the new terminal connection. You can also supply that first turn with `--prompt`. A repeated claim by that root recovers its original claim ID. The shipped v0.0.2 launcher and the default development launch remain operator-controlled. Managed job returns are manual.
+
 `harness peers` lists adopted roots, and `harness peers --from engine` shows the
 directional routes from an adopted engine seat. `harness inbox list [seat] --json`
 shows envelope metadata and claim status. Bodies stay in private deployment

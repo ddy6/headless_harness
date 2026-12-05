@@ -524,7 +524,7 @@ def bind_in_transaction(db, reservation, *, parent, endpoint, policy, children):
 
 def seats(db) -> list[dict]:
     rows = db.execute("""SELECT l.alias,l.id AS lineage,l.epoch,g.phase,g.native_thread,
-        g.config_digest,g.role_revision,g.worktree,i.phase AS launch_state,s.spec,s.cli_version
+        g.config_digest,g.role_revision,g.worktree,g.endpoint,i.phase AS launch_state,s.spec,s.cli_version
         FROM lineages l JOIN generations g ON g.lineage=l.id AND g.epoch=l.epoch
         JOIN launch_intents i ON i.lineage=l.id AND i.epoch=l.epoch
         LEFT JOIN launch_specs s ON s.intent=i.id
