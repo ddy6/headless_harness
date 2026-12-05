@@ -1324,7 +1324,10 @@ class ManagedTransport:
             self._observe(method, params)
             if self.on_event is not None and method == "thread/settings/updated":
                 # Persist the effective pair before the terminal can exit and release its seat.
-                self.on_event(row)
+                try:
+                    self.on_event(row)
+                except Exception:
+                    raise ManagedTransportError("Managed settings could not be recorded") from None
             elif self.on_event is not None:
                 self._schedule(self.on_event, row)
             if self._front is not None:

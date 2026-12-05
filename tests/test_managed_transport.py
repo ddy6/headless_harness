@@ -862,6 +862,29 @@ def test_settings_command_can_only_change_permitted_root_pair(tmp_path):
     assert broker.native == before
 
 
+def test_settings_storage_failure_is_reported_before_frontend_delivery(tmp_path):
+    def busy_ledger(row):
+        raise ValueError("private ledger detail")
+
+    broker = Broker(tmp_path, on_event=busy_ledger)
+    broker.enroll()
+    initial = broker.start_result()
+    before = list(broker.front.messages)
+    with pytest.raises(ManagedTransportError, match="settings could not be recorded"):
+        broker.event(
+            "thread/settings/updated",
+            threadSettings={
+                "cwd": initial["cwd"],
+                "approvalPolicy": initial["approvalPolicy"],
+                "sandboxPolicy": initial["sandbox"],
+                "activePermissionProfile": initial["activePermissionProfile"],
+                "model": "selected",
+                "effort": "high",
+            },
+        )
+    assert broker.front.messages == before
+
+
 @pytest.mark.parametrize(
     "changed",
     [
