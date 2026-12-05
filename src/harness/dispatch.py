@@ -192,6 +192,7 @@ class NoticeEndpoint:
     root_id: str
     epoch: int
     state: EndpointState
+    active_turn_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -202,10 +203,12 @@ class NoticeReservation:
     message_id: str
     target_root_id: str
     target_epoch: int
+    active_turn_id: str | None = None
 
 
 class NoticeOutcome(StrEnum):
     DELIVERED = "delivered"
+    REJECTED = "rejected"
     BUSY = "busy"
     DISCONNECTED = "disconnected"
     DENIED = "denied"
@@ -228,6 +231,46 @@ class NoticeResult:
     receipt: NoticeReceipt | None = None
 
 
+class PeerInputRefused(Exception):
+    """The bound host explicitly confirmed that it did not submit this input."""
+
+
+@dataclass(frozen=True)
+class PeerChannel:
+    """A destination and RPC connection resolved by the authenticated native adapter."""
+
+    endpoint: NoticeEndpoint
+    request: Callable[[str, dict], dict]
+
+    def send(self, attempt: NoticeReservation) -> NoticeReceipt:
+        """Submit an inbox reference. A native receipt only acknowledges input."""
+        params = {
+            "threadId": attempt.target_root_id,
+            "clientUserMessageId": attempt.attempt_id,
+            "input": [
+                {
+                    "type": "text",
+                    "text": f"Peer mail {attempt.message_id} is in your Harness inbox. "
+                    "Choose when to review it alongside your current work.",
+                }
+            ],
+        }
+        if attempt.active_turn_id is not None:
+            params["expectedTurnId"] = attempt.active_turn_id
+            result = self.request("turn/steer", params)
+            turn = result.get("turnId")
+            if turn != attempt.active_turn_id:
+                return NoticeReceipt(NoticeOutcome.AMBIGUOUS)
+        else:
+            # If the operator has since started work, the same peer reference may
+            # join that turn. This path cannot serve a WAIT or attest a new turn.
+            result = self.request("turn/start", params)
+            turn = result.get("turn", {}).get("id")
+        if not isinstance(turn, str) or not turn or len(turn) > 256:
+            return NoticeReceipt(NoticeOutcome.AMBIGUOUS)
+        return NoticeReceipt(NoticeOutcome.DELIVERED, turn)
+
+
 _NO_SEND = {
     EndpointState.BUSY: NoticeOutcome.BUSY,
     EndpointState.DISCONNECTED: NoticeOutcome.DISCONNECTED,
@@ -236,6 +279,7 @@ _NO_SEND = {
 }
 _ADAPTER_OUTCOMES = {
     NoticeOutcome.DELIVERED,
+    NoticeOutcome.REJECTED,
     NoticeOutcome.BUSY,
     NoticeOutcome.DISCONNECTED,
     NoticeOutcome.DENIED,
@@ -249,6 +293,7 @@ def notify_once(
     *,
     reserve: Callable[[str, NoticeEndpoint], NoticeReservation | None] | None = None,
     sender: Callable[[NoticeReservation], NoticeReceipt] | None = None,
+    steer: Callable[[NoticeReservation], NoticeReceipt] | None = None,
 ) -> NoticeResult:
     """Use one injected sender only after a new authorized attempt has been committed.
 
@@ -257,8 +302,14 @@ def notify_once(
     The caller records the result against that reservation. Without an injected
     certified adapter, the mailbox is the only delivery path.
     """
-    if endpoint.state is not EndpointState.IDLE:
+    if endpoint.state is EndpointState.BUSY and steer is not None:
+        if not isinstance(endpoint.active_turn_id, str) or not endpoint.active_turn_id:
+            return NoticeResult(NoticeOutcome.BUSY)
+        sender = steer
+    elif endpoint.state is not EndpointState.IDLE:
         return NoticeResult(_NO_SEND.get(endpoint.state, NoticeOutcome.HELD))
+    elif endpoint.active_turn_id is not None:
+        return NoticeResult(NoticeOutcome.HELD)
     if not message_id or not endpoint.root_id or endpoint.epoch < 1:
         return NoticeResult(NoticeOutcome.HELD)
     if reserve is None or sender is None:
@@ -269,13 +320,20 @@ def notify_once(
     if (
         not isinstance(reservation, NoticeReservation)
         or not reservation.attempt_id
-        or (reservation.message_id, reservation.target_root_id, reservation.target_epoch)
-        != (message_id, endpoint.root_id, endpoint.epoch)
+        or (
+            reservation.message_id,
+            reservation.target_root_id,
+            reservation.target_epoch,
+            reservation.active_turn_id,
+        )
+        != (message_id, endpoint.root_id, endpoint.epoch, endpoint.active_turn_id)
     ):
         return NoticeResult(NoticeOutcome.HELD)
 
     try:
         receipt = sender(reservation)
+    except PeerInputRefused:
+        return NoticeResult(NoticeOutcome.REJECTED, reservation)
     except Exception:
         return NoticeResult(NoticeOutcome.AMBIGUOUS, reservation)
     if not isinstance(receipt, NoticeReceipt) or receipt.outcome not in _ADAPTER_OUTCOMES:

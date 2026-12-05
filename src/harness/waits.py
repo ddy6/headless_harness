@@ -55,6 +55,16 @@ def prepare(db, root, child, result, *, clock, boot, deadline, expires, cycle_id
         raise ValueError("The original deadline must precede expiry.")
     with store.transaction(db):
         spec = _current(db, root)
+        pending_notice = db.execute(
+            """SELECT d.id FROM messages m JOIN delivery_attempts d ON d.message=m.id
+               WHERE m.recipient=? AND d.parent=? AND d.epoch=?
+               AND d.outcome IN ('unknown','ambiguous') LIMIT 1""",
+            (root.lineage, root.thread, root.epoch),
+        ).fetchone()
+        if pending_notice:
+            raise store.UnresolvedEffect(
+                f"Peer notice {pending_notice['id']} has no settled delivery result for this parent."
+            )
         binding = _child(db, root, child)
         reviewer = spec.get("slots", {}).get("reviewer", {})
         if (

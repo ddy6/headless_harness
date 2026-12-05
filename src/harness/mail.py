@@ -411,20 +411,21 @@ def acknowledge(db, root, owner, token, *, effect=None, disposition="handled", n
         return True
 
 
-def attempt_notice(connect, root, message_id, endpoint, *, sender=None, now=None):
-    now = time.time() if now is None else now
-
+def attempt_notice(connect, root, message_id, endpoint, *, sender=None, steer=None, now=None):
     def reserve(mid, observed):
         with connect() as db, store.transaction(db):
             _actor(db, root)
             row = _message(db, mid)
             if row["sender"] != root.lineage:
                 raise store.StateConflict("Only the publishing lineage may notify.")
-            ends = _eligible(db, row, now)
+            ends = _eligible(db, row, time.time() if now is None else now)
             if row["status"] != "pending" or not ends:
                 return None
             target = ends[1]
             if (target["native_thread"], target["epoch"]) != (observed.root_id, observed.epoch):
+                return None
+            recipient = Root(target["id"], target["epoch"], target["native_thread"])
+            if waits.open_for(db, recipient):
                 return None
             attempt = store.new_id()
             inserted = db.execute(
@@ -433,10 +434,12 @@ def attempt_notice(connect, root, message_id, endpoint, *, sender=None, now=None
                 (mid, attempt, root.thread, root.epoch, observed.root_id, observed.epoch),
             )
             if inserted.rowcount:
-                return dispatch.NoticeReservation(attempt, mid, observed.root_id, observed.epoch)
+                return dispatch.NoticeReservation(
+                    attempt, mid, observed.root_id, observed.epoch, observed.active_turn_id
+                )
         return None
 
-    result = dispatch.notify_once(message_id, endpoint, reserve=reserve, sender=sender)
+    result = dispatch.notify_once(message_id, endpoint, reserve=reserve, sender=sender, steer=steer)
     if result.reservation:
         with connect() as db, store.transaction(db):
             db.execute(
@@ -464,6 +467,21 @@ def attempt_notice(connect, root, message_id, endpoint, *, sender=None, now=None
                         (message_id,),
                     )
     return result
+
+
+def notify_published(connect, root, envelope, resolve):
+    """After commit, resolve the enrolled recipient's channel or leave the mail pending."""
+    if envelope["status"] != "pending":
+        return dispatch.NoticeResult(dispatch.NoticeOutcome.NOT_RESERVED)
+    try:
+        channel = resolve(envelope["recipient"])
+    except OSError:
+        return dispatch.NoticeResult(dispatch.NoticeOutcome.UNAVAILABLE)
+    if channel is None:
+        return dispatch.NoticeResult(dispatch.NoticeOutcome.UNAVAILABLE)
+    return attempt_notice(
+        connect, root, envelope["id"], channel.endpoint, sender=channel.send, steer=channel.send
+    )
 
 
 def boundary(db, root, active_seconds, *, observe, wait_owner=waits.mail_owner, now=None):

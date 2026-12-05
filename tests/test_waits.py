@@ -89,6 +89,63 @@ def test_reserved_push_is_consumed_even_without_receipt(active):
     assert waits.packet(db, cycle)["checked"] == waits.packet(db, cycle)["pushed"] == 1
 
 
+@pytest.mark.parametrize("active_turn", ["human-turn", None])
+def test_peer_notice_reservation_respects_outstanding_parent_wait(bound_team, active_turn):
+    directory, root, peer = bound_team
+    with store.connect(directory, "team") as db:
+        cycle = prepare(db, root)
+        envelope = mail.publish(db, directory, peer, to="engine", kind="question", body={})
+    state = dispatch.EndpointState.BUSY if active_turn else dispatch.EndpointState.IDLE
+    endpoint = dispatch.NoticeEndpoint(root.thread, root.epoch, state, active_turn)
+    channel = dispatch.PeerChannel(
+        endpoint, lambda *_: pytest.fail("open WAIT received mail input")
+    )
+    result = mail.notify_published(
+        lambda: store.connect(directory, "team"), peer, envelope, lambda _: channel
+    )
+    assert result.outcome is dispatch.NoticeOutcome.NOT_RESERVED
+    with store.connect(directory, "team", readonly=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM delivery_attempts").fetchone()[0] == 0
+        assert waits.packet(db, cycle)["pushed"] == 0
+        assert mail.inbox(db, "engine")[0]["status"] == "pending"
+
+
+@pytest.mark.parametrize("outcome", ["delivered", "rejected", "ambiguous"])
+def test_in_flight_peer_notice_fences_wait_until_delivery_settles(bound_team, outcome):
+    directory, root, peer = bound_team
+    with store.connect(directory, "team") as db:
+        envelope = mail.publish(db, directory, peer, to="engine", kind="question", body={})
+    endpoint = dispatch.NoticeEndpoint(root.thread, root.epoch, dispatch.EndpointState.BUSY, "turn")
+    refused = []
+
+    def rpc(method, params):
+        # Pause between the committed notice reservation and the host's acceptance.
+        with store.connect(directory, "team") as competing:
+            with pytest.raises(store.UnresolvedEffect, match="settled delivery"):
+                prepare(competing, root)
+            assert waits.open_for(competing, root) is None
+            refused.append(root.thread)
+        if outcome == "rejected":
+            raise dispatch.PeerInputRefused()
+        return {"turnId": "turn" if outcome == "delivered" else "mismatched"}
+
+    notice = mail.notify_published(
+        lambda: store.connect(directory, "team"),
+        peer,
+        envelope,
+        lambda _: dispatch.PeerChannel(endpoint, rpc),
+    )
+    assert refused == [root.thread]
+    assert notice.outcome.value == outcome
+    with store.connect(directory, "team") as db:
+        if outcome != "ambiguous":
+            assert prepare(db, root)
+        else:
+            with pytest.raises(store.UnresolvedEffect):
+                prepare(db, root)
+        assert mail.inbox(db, "engine")[0]["status"] == "pending"
+
+
 @pytest.mark.parametrize("seat", ["engine", "review"])
 def test_mail_respects_real_wait_until_original_inspection(active, seat):
     db, directory, engine, review = active

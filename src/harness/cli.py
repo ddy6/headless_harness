@@ -299,7 +299,14 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
                 result = mail.acknowledge(
                     db, actor, actor.thread, args.claim_id, disposition=args.disposition
                 )
-            return {"result": result}
+        response = {"result": result}
+        resolve = getattr(native, "peer_channel", None)
+        if args.action == "send" and resolve is not None:
+            notice = mail.notify_published(
+                lambda: store.connect(deploy.directory, deploy.id), actor, result, resolve
+            )
+            response["notice"] = notice.outcome.value
+        return response
     if args.command in {"doctor", "peers", "inbox", "jobs", "job", "lineage"}:
         from . import jobs, lifecycle, mail
 

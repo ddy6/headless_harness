@@ -2,11 +2,13 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Barrier
+from types import SimpleNamespace
 
 import pytest
 
-from harness import dispatch, mail, store
+from harness import cli, dispatch, mail, store
 from harness.config import compile_config, preset_files
+from harness.discovery import Deployment
 
 DEPLOYMENT_ID = "mail-exchange-fixture"
 
@@ -381,6 +383,103 @@ def test_transport_outcomes_keep_authorized_inbox_work_and_hold_policy_denials(
         assert mail.inbox(db, "review")[0]["status"] == message_state
         claimed = mail.claim(db, team.review, envelope["id"])
         assert (claimed is None) == (message_state == "held")
+
+
+@pytest.mark.parametrize(
+    ("state", "active_turn", "method"),
+    [
+        (dispatch.EndpointState.BUSY, "active-1", "turn/steer"),
+        (dispatch.EndpointState.IDLE, None, "turn/start"),
+    ],
+)
+def test_peer_notice_targets_current_work_and_preserves_default_mail(
+    team, state, active_turn, method
+):
+    with team.connect() as db:
+        envelope = request(db, team, body={"private": "fixture-body"})
+    sent = []
+    endpoint = dispatch.NoticeEndpoint(team.review.thread, team.review.epoch, state, active_turn)
+
+    def rpc(operation, params):
+        sent.append((operation, params))
+        assert operation == method
+        assert params["threadId"] == team.review.thread
+        assert params.get("expectedTurnId") == active_turn
+        text = params["input"][0]["text"]
+        assert envelope["id"] in text and "fixture-body" not in text
+        with team.connect(readonly=True) as observer:
+            attempt = observer.execute("SELECT id,outcome FROM delivery_attempts").fetchone()
+            assert (attempt["id"], attempt["outcome"]) == (params["clientUserMessageId"], "unknown")
+        return {"turnId": active_turn} if active_turn else {"turn": {"id": "new-or-active"}}
+
+    def resolve(lineage):
+        assert lineage == team.review.lineage
+        return dispatch.PeerChannel(endpoint, rpc)
+
+    first = mail.notify_published(team.connect, team.engine, envelope, resolve)
+    assert first.outcome is dispatch.NoticeOutcome.DELIVERED
+    assert (
+        mail.notify_published(team.connect, team.engine, envelope, resolve).outcome
+        is dispatch.NoticeOutcome.NOT_RESERVED
+    )
+    assert len(sent) == 1
+    with team.connect() as db:
+        assert mail.inbox(db, "review")[0]["status"] == "pending"
+        claim = mail.claim(db, team.review, envelope["id"])
+        assert mail.read_claim(db, team.directory, team.review, claim["owner"], claim["claim"]) == {
+            "private": "fixture-body"
+        }
+
+
+def test_turn_mismatch_falls_back_to_same_message_without_resending(team):
+    with team.connect() as db:
+        envelope = request(db, team)
+    endpoint = dispatch.NoticeEndpoint(
+        team.review.thread, team.review.epoch, dispatch.EndpointState.BUSY, "previous"
+    )
+    methods = []
+
+    def rpc(method, params):
+        methods.append(method)
+        return {"turnId": "different"}
+
+    def resolve(_):
+        return dispatch.PeerChannel(endpoint, rpc)
+
+    assert (
+        mail.notify_published(team.connect, team.engine, envelope, resolve).outcome
+        is dispatch.NoticeOutcome.AMBIGUOUS
+    )
+    assert (
+        mail.notify_published(team.connect, team.engine, envelope, resolve).outcome
+        is dispatch.NoticeOutcome.NOT_RESERVED
+    )
+    assert methods == ["turn/steer"]
+    with team.connect() as db:
+        assert mail.claim(db, team.review, envelope["id"]) is not None
+
+
+def test_cli_commits_before_it_looks_up_the_peer_channel(team, monkeypatch, tmp_path):
+    monkeypatch.setattr(cli, "discover", lambda _: SimpleNamespace(worktree=tmp_path))
+    monkeypatch.setattr(cli, "deployment_for", lambda _: Deployment(DEPLOYMENT_ID, team.directory))
+    path = tmp_path / "request.json"
+    path.write_text('{"work": "review"}')
+    args = cli.parser().parse_args(
+        ["mail", "send", "--id", "stored", "--to", "review", "--kind", "work", "--file", str(path)]
+    )
+
+    def offline(lineage):
+        assert lineage == team.review.lineage
+        with team.connect(readonly=True) as db:
+            assert mail.inbox(db, "review")[0]["id"] == "stored"
+        raise ConnectionError("fixture peer is offline")
+
+    native = SimpleNamespace(actor=lambda: team.engine, peer_channel=offline)
+    result = cli.dispatch(args, native=native)
+    assert result["result"]["status"] == "pending"
+    assert result["notice"] == "unavailable"
+    with team.connect() as db:
+        assert mail.claim(db, team.review, "stored") is not None
 
 
 def test_attachment_digest_is_private_and_checked_on_read(team):
