@@ -16,6 +16,8 @@ Teams lists repositories explicitly registered under the current Harness state h
 
 Opening the page leaves usage recording at its existing setting. Status checks run on page requests and do not submit Codex turns. Each team card links to its worktree controls. The CLI also supports terminal operations through `harness open`.
 
+The **Graph** section on each card and team page shows the current task, its assigned seat, and its delivery or review state. Refresh to see a correction return to the builder or the coordinator close the plan. **Awaiting turn completion** means a root reported an outcome and its native turn is still pending. For a blocked graph, run `harness graph status` in that team's worktree to inspect the underlying receipt. Graph files and receipts stay in the deployment's private state.
+
 ## Manage a team
 
 Choose **Manage team** on a team card. When multiple linked worktrees have manifests, choose the worktree you intend to edit. Its path appears on both the form and the confirmation page.
@@ -23,6 +25,8 @@ Choose **Manage team** on a team card. When multiple linked worktrees have manif
 - Select a role to edit its instructions, model and reasoning effort. **Create from an existing role** copies its configuration and instruction file. Under **Root seats**, assign a role to an existing seat or add a seat. Review the proposed file diff and affected seats before confirming. Edits take effect on the next fresh launch.
 - Under **Private library**, save a role with its child dependencies, or save the whole team as a preset. The review shows the versioned reference and included files. **View saved revisions** lists the latest versions. Import a role using its exact reference, such as `analysis-lead@1`. In a new Git worktree, `harness init --template research-team@1` uses the saved team layout and instructions. Worktree paths are local to the destination.
 - **Review terminal action** shows what Harness can do for that seat on a supported Mac. Confirm to open macOS Terminal on the selected tmux session, attach to a verified detached writer or resume the saved generation. A seat already attached, held, or lacking sufficient evidence gives an inspection message. Closing the dashboard leaves the terminal available.
+
+For a fresh builder, choose **workspace-write** when it needs to edit its worktree. The default is **read-only**. Review the target directory, role, model, effort, workspace access and graph enrollment before confirming. Apply the private graph before the first launch if that generation should receive assignments automatically. A reconnect uses the generation's original settings.
 
 Start `harness teams dashboard --open --read-only` for status and usage alone. Dashboard controls use the running loopback session. Refresh the team and review again if the worktree, saved revision or seat has changed.
 

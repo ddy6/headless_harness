@@ -80,6 +80,8 @@ def graph_progress(directory):
                 f"<p><strong>{escape(current['seat'])}</strong> · {escape(node['id'])}</p>"
                 f"<p>{escape(node['task'])}</p>"
             )
+            if (current["handoff"] or {}).get("outcome") == "changes":
+                fields += '<p class="meta">Changes requested in the preceding review.</p>'
     except (KeyError, TypeError, ValueError):
         label, fields = "Unavailable", ""
     return f'<div class="progress"><strong>Graph</strong> · {label}{fields}</div>'
