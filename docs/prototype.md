@@ -40,6 +40,8 @@ The development mail adapter commits each message to the inbox before it attempt
 
 ### Managed root mail in the development CLI
 
+See the [Codex 0.174.0 managed host report](compatibility/codex-0.174.0-macos.md) for the tested operations.
+
 On macOS with Codex 0.173.0 or 0.174.0, preview each seat with `harness launch SEAT --managed --dry-run`. Start the seats in their own terminals with `harness launch engine --managed` and `harness launch review --managed`. Each uses the native Codex terminal, the built-in read-only profile and on-request approvals. The managed launcher holds the connection to that terminal and registers its first verified turn. A root can use the native `harness_mail` tool to list its inbox, publish a message, claim it, read its body and acknowledge it. A correlated reply includes the original message ID. The operator can inspect envelope metadata with `harness inbox list review --json`.
 
 Run `harness resume review --managed` after closing the review terminal. Enter an ordinary prompt to verify the new connection to the same thread. An open claim can be recovered by claiming its message ID again. A failed notice leaves the message available for pickup. The read-only managed mailbox applies to the enrolled roots. Opt-in delegated handlers are described below. Job return defaults to manual. A new read-only managed root can opt into automatic return. The default launcher continues to inherit the operator’s Codex settings. The managed path starts a Harness supervisor, a Codex app server and a foreground Codex terminal per seat.
