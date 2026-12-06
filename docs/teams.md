@@ -14,4 +14,16 @@ Teams lists repositories explicitly registered under the current Harness state h
 
 **Connected** means the original managed supervisor answered during this refresh with the identity of the bound generation. Detaching tmux preserves that connection. **Disconnected** means the managed supervisor recorded its disconnect. A previously bound root on an older pilot can show **connection unconfirmed** until it resumes on a version that supports this check. **Launch unresolved** includes attempted operator-only launches. Those seats may be open in their original terminals. **Awaiting verification** counts unresolved launches, unconfirmed connections and unknown seats.
 
-Opening the page leaves usage recording at its existing setting. Status checks run on page requests and do not submit Codex turns. The page provides status and navigation. Terminal operations are available separately through `harness open`.
+Opening the page leaves usage recording at its existing setting. Status checks run on page requests and do not submit Codex turns. Each team card links to its worktree controls. The CLI also supports terminal operations through `harness open`.
+
+## Manage a team
+
+Choose **Manage team** on a team card. When multiple linked worktrees have manifests, choose the worktree you intend to edit. Its path appears on both the form and the confirmation page.
+
+- Select a role to edit its instructions, model and reasoning effort. **Create from an existing role** copies its configuration and instruction file. Under **Root seats**, assign a role to an existing seat or add a seat. Review the proposed file diff and affected seats before confirming. Edits take effect on the next fresh launch.
+- Under **Private library**, save a role with its child dependencies, or save the whole team as a preset. The review shows the versioned reference and included files. **View saved revisions** lists the latest versions. Import a role using its exact reference, such as `analysis-lead@1`. In a new Git worktree, `harness init --template research-team@1` uses the saved team layout and instructions. Worktree paths are local to the destination.
+- **Review terminal action** shows what Harness can do for that seat on a supported Mac. Confirm to open macOS Terminal on the selected tmux session, attach to a verified detached writer or resume the saved generation. A seat already attached, held, or lacking sufficient evidence gives an inspection message. Closing the dashboard leaves the terminal available.
+
+Start `harness teams dashboard --open --read-only` for status and usage alone. Dashboard controls use the running loopback session. Refresh the team and review again if the worktree, saved revision or seat has changed.
+
+A versioned pilot installation can select a previously qualified Codex bundle for dashboard terminals with a `dashboard-codex` symlink in its private channel directory. The target must be the executable named `codex` inside that channel's `hosts` directory. The selected bundle applies to this dashboard process and the terminals it opens. Other installations use the Codex on their shell path.

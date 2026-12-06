@@ -142,6 +142,8 @@ def parser() -> argparse.ArgumentParser:
         "--open", action="store_true", help="open the local dashboard in your browser"
     )
 
+    dashboard.add_argument("--read-only", action="store_true", help="serve status and usage only")
+
     doctor = commands.add_parser("doctor", help="inspect local Codex capabilities")
     doctor.add_argument(
         "--host", action="store_true", help="inspect the local host and installed binary"
@@ -267,7 +269,7 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
         if args.teams_action == "dashboard":
             from . import teams_dashboard
 
-            teams_dashboard.serve(open_browser=args.open)
+            teams_dashboard.serve(open_browser=args.open, controls=not args.read_only)
             return {}
         return {"teams": teams.inventory()}
     if args.command == "doctor" and args.self_test:

@@ -172,7 +172,7 @@ snapshot path. Version 0.0.2 includes the parent-side reader.
 
 ## Teams dashboard
 
-In the local pilot, run `harness teams dashboard --open` from any directory to see registered teams, expand their roots and open team usage. For a terminal snapshot, run `harness teams`. [Teams dashboard](docs/teams.md)
+In the local pilot, run `harness teams dashboard --open` from any directory to inspect teams, manage terminal sessions, configure roles and save reusable team presets. For a terminal snapshot, run `harness teams`. [Teams dashboard](docs/teams.md)
 
 ## Operating a deployment
 

@@ -74,6 +74,34 @@ def _status(row, deployment, paths):
     return "bound-unconfirmed"
 
 
+def worktree_key(path):
+    identity = path.stat()
+    return store.fingerprint(store.encoded([str(path), identity.st_dev, identity.st_ino]))
+
+
+def selected_worktree(identifier, key):
+    """Resolve a browser selection exclusively from current registered Git identities."""
+    state, rows = discovery.registrations()
+    row = next((r for r in rows if r["deployment_id"] == identifier), None)
+    if row:
+        dep, common, candidates = discovery.registered_worktrees(state, row)
+        for path in candidates:
+            try:
+                if worktree_key(path) != key:
+                    continue
+            except OSError:
+                continue
+            repo = discovery.discover(path)
+            if (
+                repo.worktree == path
+                and repo.common_dir == common
+                and discovery.deployment_for(repo) == dep
+                and (path / ".harness/team.toml").is_file()
+            ):
+                return repo
+    raise ValueError("This registered worktree is unavailable. Refresh Teams.")
+
+
 def _registered(state, row):
     deployment = row["deployment_id"]
     team = {
@@ -122,6 +150,9 @@ def _registered(state, row):
             for alias, location in roots.items():
                 configured.setdefault(alias, set()).add(location)
         team.update(
+            configurations=[
+                {"key": worktree_key(path), "path": str(path)} for path, _, _ in manifests
+            ],
             name=" / ".join(sorted(names)) or None,
             worktree=str(manifests[0][0]) if manifests else available[0],
         )

@@ -126,6 +126,7 @@ def test_local_dashboard_refresh_and_usage(tmp_path, monkeypatch, capsys):
             html = page.read().decode()
             assert "Root details" in html and f"usage/{dep.id}" in html
             assert page.headers["Cache-Control"] == "no-store"
+            assert page.headers["Referrer-Policy"] == "same-origin"
         with urlopen(url + "usage/" + dep.id, timeout=3) as page:
             html = page.read().decode()
             assert "Back to Teams" in html and "disabled" in html
@@ -134,7 +135,7 @@ def test_local_dashboard_refresh_and_usage(tmp_path, monkeypatch, capsys):
         for method, target, host, status in [
             ("GET", "/", "127.0.0.1", 404),
             ("GET", path, "foreign.invalid", 404),
-            ("POST", path, f"127.0.0.1:{server.server_port}", 501),
+            ("POST", path, f"127.0.0.1:{server.server_port}", 404),
         ]:
             client.request(method, target, headers={"Host": host})
             response = client.getresponse()

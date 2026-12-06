@@ -1,11 +1,11 @@
 """Request-driven Teams and Usage pages for a single loopback browser session."""
 
-import secrets
+import os
+import sys
 import webbrowser
+from contextlib import contextmanager
 from html import escape
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-from . import teams, usage, usage_dashboard
+from pathlib import Path
 
 _CSS = """
 :root{color-scheme:light dark;--paper:#f6f7f4;--card:#fff;--ink:#192923;--muted:#52635a;--line:#d3dad3;--accent:#246352;--soft:#e1eee6}
@@ -25,6 +25,13 @@ h2{font-size:1.16rem;letter-spacing:-.02em}.meta{margin:.2rem 0}.summary{margin:
 summary{cursor:pointer;color:var(--accent);width:fit-content}a:focus-visible,summary:focus-visible{outline:2px solid currentColor;outline-offset:2px}
 table{border-collapse:collapse;width:100%;font-size:.92rem;margin-top:.6rem}td,th{text-align:left;padding:.5rem;border-top:1px solid var(--line)}th{color:var(--muted);font-weight:500}.path{font-family:ui-monospace,monospace;font-size:.84rem}
 @media(max-width:38rem){main,header div{padding-inline:1rem}.stats{gap:1.3rem}.row{align-items:flex-start}article{padding:.85rem}td,th{padding:.4rem .2rem}}
+nav{margin-bottom:1rem}button,input,textarea,select{font:inherit;color:var(--ink)}form{display:grid;gap:.8rem;margin-top:.9rem;max-width:52rem}form button{justify-self:start}
+label{display:grid;gap:.25rem;font-size:.9rem;font-weight:600}input,select,textarea{background:var(--paper);border:1px solid var(--line);border-radius:.35rem;padding:.5rem .65rem;max-width:100%;width:100%}
+textarea,pre{font-family:ui-monospace,monospace;font-size:.85rem}textarea{resize:vertical}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--paper);padding:.8rem}
+button{background:var(--accent);border:0;border-radius:.35rem;color:var(--card);padding:.45rem .8rem;cursor:pointer}button:focus-visible{outline:2px solid var(--ink);outline-offset:3px}
+.item,.fields{display:flex;gap:1rem;align-items:center;justify-content:space-between}.fields label{flex:1;min-width:0}.item{padding:.55rem 0;border-bottom:1px solid var(--line)}.item form{margin:0}
+details+details,.item+details,h2+details{margin-top:.65rem}article small{display:block;margin-top:.55rem}.manage{margin:.5rem .5rem .2rem 0}
+dd{margin:0 0 .5rem;overflow-wrap:anywhere}dt{font-weight:600}@media(max-width:38rem){.fields{display:grid}}
 """
 _LABELS = {
     "bound-unconfirmed": "Bound · connection unconfirmed",
@@ -39,7 +46,7 @@ _LABELS = {
 }
 
 
-def render(report):
+def render(report, *, controls=True):
     records = report["teams"]
     measured = [team["counts"] for team in records if team["counts"] is not None]
     totals = [
@@ -84,6 +91,13 @@ def render(report):
                 "</thead><tbody>" + "".join(rows) + "</tbody></table></details>"
             )
             parts.append(f'<p class="meta"><a href="usage/{ident}">View usage</a></p>')
+        if controls and counters is not None:
+            configs = team.get("configurations", [])
+            for cfg in configs:
+                label = "Manage team" if len(configs) == 1 else f"Manage {cfg['path']}"
+                parts.append(
+                    f'<a class="button manage" href="team/{ident}/{escape(cfg["key"])}/">{escape(label)}</a>'
+                )
         parts.append(f"<small>Deployment <code>{ident}</code></small></article>")
         cards.append("".join(parts))
     if not cards:
@@ -101,63 +115,55 @@ def render(report):
     )
 
 
-def server():
-    prefix = "/" + secrets.token_urlsafe(24) + "/"
+def server(*, controls=True):
+    from . import dashboard_http
 
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass  # The capability URL stays out of access logs.
-
-        def do_GET(self):
-            if self.headers.get(
-                "Host"
-            ) != f"127.0.0.1:{self.server.server_port}" or not self.path.startswith(prefix):
-                self.send_error(404)
-                return
-            route = self.path[len(prefix) :]
-            try:
-                if not route:
-                    document = render(teams.inventory())
-                elif route.startswith("usage/"):
-                    report, directories = teams.snapshot()
-                    identifier = route.removeprefix("usage/")
-                    if identifier not in directories:
-                        self.send_error(404)
-                        return
-                    team = next(t for t in report["teams"] if t["deployment"] == identifier)
-                    data = usage.report(directories[identifier])
-                    document = usage_dashboard.render(
-                        [{**data, "label": team["repository"]}],
-                        "team",
-                        navigation='<nav><a href="../">Back to Teams</a></nav>',
-                    )
-                else:
-                    self.send_error(404)
-                    return
-            except teams._ERRORS:
-                self.send_error(503, "Private state unavailable on this refresh")
-                return
-            body = document.encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header(
-                "Content-Security-Policy",
-                "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
-            )
-            self.end_headers()
-            self.wfile.write(body)
-
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    return httpd, f"http://127.0.0.1:{httpd.server_port}{prefix}"
+    return dashboard_http.server(controls=controls)
 
 
-def serve(*, open_browser):
-    httpd, url = server()
-    with httpd:
+@contextmanager
+def _pilot_host(prefix, controls):
+    """Honor an operator-selected host only inside its private pilot channel."""
+    from . import store
+
+    install = Path(prefix).resolve()
+    channel = install.parent.parent
+    selected = channel / "dashboard-codex"
+    if not (
+        controls
+        and install.parent.name == "installs"
+        and (install / "pilot-install.json").is_file()
+        and selected.is_symlink()
+    ):
+        yield
+        return
+    store.private_dir(channel)
+    hosts = channel / "hosts"
+    store.private_dir(hosts)
+    native = selected.resolve(strict=True)
+    if (
+        native.name != "codex"
+        or not native.is_relative_to(hosts)
+        or not native.is_file()
+        or not os.access(native, os.X_OK)
+    ):
+        raise ValueError(
+            "Select an executable Codex bundle under the pilot channel's hosts directory."
+        )
+    original = os.environ.get("PATH")
+    os.environ["PATH"] = str(native.parent) + os.pathsep + (original or os.defpath)
+    try:
+        yield
+    finally:
+        if original is None:
+            os.environ.pop("PATH", None)
+        else:
+            os.environ["PATH"] = original
+
+
+def serve(*, open_browser, controls=True):
+    httpd, url = server(controls=controls)
+    with httpd, _pilot_host(sys.prefix, controls):
         print(f"Teams dashboard  {url}\nPress Ctrl-C to close.", flush=True)
         if open_browser:
             webbrowser.open(url)

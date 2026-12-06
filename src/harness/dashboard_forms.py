@@ -1,0 +1,226 @@
+"""HTML forms for one operator-selected team worktree."""
+
+from html import escape
+from urllib.parse import quote
+
+from . import dashboard_config, library
+
+_TITLES = {
+    "team-name": "Rename team",
+    "create-role": "Create role",
+    "edit-role": "Edit role",
+    "add-seat": "Add root seat",
+    "assign-role": "Assign role",
+    "save-role": "Save role",
+    "save-preset": "Save team preset",
+    "import-role": "Import saved role",
+    "terminal": "Open terminal",
+}
+
+
+def page(title, content, *, back, label="Back to team"):
+    from .teams_dashboard import _CSS
+
+    return (
+        f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+        f"<title>{escape(title)} · Harness</title><style>{_CSS}</style></head>"
+        f"<body><header><div><b>Harness</b><span>Local dashboard</span></div></header><main>"
+        f'<nav><a href="{escape(back)}">{escape(label)}</a></nav><h1>{escape(title)}</h1>{content}</main></body></html>'
+    )
+
+
+def _hidden(name, value):
+    return f'<input type="hidden" name="{escape(name)}" value="{escape(value)}">'
+
+
+def _input(name, label, value="", *, required=True):
+    return (
+        f'<label>{escape(label)}<input name="{escape(name)}" value="{escape(value)}"'
+        f' maxlength="256" {"required" if required else ""}></label>'
+    )
+
+
+def _select(name, label, options, selected=None):
+    choices = "".join(
+        f'<option value="{escape(value)}" {"selected" if value == selected else ""}>{escape(value)}</option>'
+        for value in options
+    )
+    return f'<label>{escape(label)}<select name="{name}" required>{choices}</select></label>'
+
+
+def _form(op, base, inputs, button, *, action="preview"):
+    return (
+        f'<form method="post" action="{action}">{_hidden("op", op)}{_hidden("base", base)}'
+        f'{inputs}<button type="submit">{escape(button)}</button></form>'
+    )
+
+
+def manage(repo, role=None):
+    view = dashboard_config.workspace(repo)
+    team, raw, base = view["team"], view["raw"], view["base"]
+    where = f'<p class="meta path">{escape(str(repo.worktree))}</p>'
+    roles = sorted(team["roles"])
+    roots = sorted(k for k in roles if team["roles"][k]["kind"] == "root")
+    if role is not None:
+        if role not in team["roles"]:
+            raise ValueError("Choose a configured role.")
+        definition = raw["roles"][role]
+        fields = (
+            _hidden("role", role)
+            + '<div class="fields">'
+            + _input("model", "Model", definition.get("model", ""), required=False)
+            + _input("effort", "Reasoning effort", definition.get("effort", ""), required=False)
+            + "</div>"
+            + '<label>Role instructions<textarea name="instructions" rows="12" required>\n'
+            + escape(view["files"][definition["instructions"]])
+            + "</textarea></label>"
+        )
+        body = (
+            where
+            + "<article><h2>Role settings</h2>"
+            + _form("edit-role", base, fields, "Preview changes", action="../preview")
+            + "</article>"
+        )
+        return page(role, body, back="../")
+    seat_forms = []
+    for alias in sorted(team["roots"].keys() | set(view["other_seats"])):
+        spec = team["roots"].get(alias)
+        seat_forms.append(
+            '<div class="item"><div><strong>'
+            + escape(alias)
+            + "</strong>"
+            + f'<div class="meta">{escape(spec["role"]) if spec else "Deployment-local seat"}</div></div>'
+            + _form("terminal", base, _hidden("alias", alias), "Review terminal action")
+            + "</div>"
+        )
+    roles_html = "".join(
+        f'<div class="item"><div><a href="role/{quote(name, safe="")}">{escape(name)}</a>'
+        f'<div class="meta">{escape(team["roles"][name]["kind"])}</div></div>'
+        f'<span class="meta">{escape(team["roles"][name].get("model", "Inherited model"))}</span></div>'
+        for name in roles
+    )
+    roster = "<article><h2>Root seats</h2>" + "".join(seat_forms)
+    if team["roots"]:
+        roster += (
+            "<details><summary>Assign a role to a seat</summary>"
+            + _form(
+                "assign-role",
+                base,
+                _select("alias", "Seat", sorted(team["roots"]))
+                + _select("role", "Root role", roots),
+                "Preview assignment",
+            )
+            + "</details>"
+        )
+    roster += (
+        "<details><summary>Add a root seat</summary>"
+        + _form(
+            "add-seat",
+            base,
+            _input("alias", "New seat name") + _select("role", "Root role", roots),
+            "Preview new seat",
+        )
+        + "</details></article>"
+    )
+    roles_panel = (
+        "<article><h2>Roles</h2>"
+        + roles_html
+        + "<details><summary>Create from an existing role</summary>"
+        + _form(
+            "create-role",
+            base,
+            _input("name", "New role name")
+            + _select("from_role", "Copy settings and instructions from", roles),
+            "Preview new role",
+        )
+        + "</details>"
+    )
+    roles_panel += (
+        "<details><summary>Import a saved role</summary>"
+        + _form(
+            "import-role",
+            base,
+            _input("reference", "Library reference (name@revision)"),
+            "Preview import",
+        )
+        + "</details></article>"
+    )
+    save = (
+        "<article><h2>Private library</h2><a href='library'>View saved revisions</a><details open><summary>Save team preset</summary>"
+        + _form("save-preset", base, _input("name", "Preset name"), "Review preset")
+        + "</details>"
+    )
+    save += (
+        "<details><summary>Save a role</summary>"
+        + _form(
+            "save-role",
+            base,
+            _select("role", "Role", roles) + _input("name", "Library name"),
+            "Review role export",
+        )
+        + "</details></article>"
+    )
+    rename = (
+        "<article><details><summary>Rename team</summary>"
+        + _form("team-name", base, _input("name", "Team name", team["team"]), "Preview rename")
+        + "</details></article>"
+    )
+    return page(
+        team["team"],
+        where + roster + roles_panel + save + rename,
+        back="../../../",
+        label="All teams",
+    )
+
+
+def saved(repo):
+    refs = library.saved_references(repo)
+    panels = []
+    for kind, title in (("roles", "Saved roles"), ("templates", "Saved team presets")):
+        entries = "".join(f"<li><code>{escape(ref)}</code></li>" for ref in refs[kind])
+        body = "<ul>" + entries + "</ul>" if entries else "<p>No saved revisions.</p>"
+        panels.append(f"<article><h2>{title}</h2>{body}</article>")
+    return page(
+        "Private library",
+        "".join(panels)
+        + "<p>Use a role reference in <strong>Import a saved role</strong>. Start another worktree from a saved preset with <code>harness init --template name@revision</code>.</p>",
+        back="./",
+    )
+
+
+def confirmation(repo, values, proposal, ticket):
+    op = values["op"]
+    content = f'<p class="meta path">{escape(str(repo.worktree))}</p><article>'
+    if op == "terminal":
+        label = {"launch": "Launch", "reattach": "Reattach", "resume": "Resume"}[proposal["action"]]
+        title = f"{label} {values['alias']}"
+        content += "<h2>Terminal action</h2><dl>"
+        for key, value in proposal.get("details", {}).items():
+            content += f"<dt>{escape(str(key))}</dt><dd>{escape(str(value))}</dd>"
+        content += "</dl>"
+    elif "reference" in proposal:
+        title = _TITLES[op]
+        content += f"<h2>{escape(proposal['reference'])}</h2><p>Save to your private library.</p><p>Roles: {escape(', '.join(proposal['roles']))}</p>"
+        content += (
+            "<details><summary>Included files</summary><ul>"
+            + "".join(f"<li>{escape(p)}</li>" for p in proposal["assets"])
+            + "</ul></details>"
+        )
+    else:
+        title = _TITLES[op]
+        seats = ", ".join(proposal["affected_seats"]) or "none"
+        content += f"<h2>Changes for the next launch</h2><p>Affected seats: {escape(seats)}</p>"
+        for item in proposal["files"]:
+            content += f"<h3>{escape(item['path'])}</h3><pre>{escape(item['incoming_diff'])}</pre>"
+        if not proposal["files"]:
+            content += "<p>Managed files already match.</p>"
+    content += (
+        '</article><form method="post" action="confirm">'
+        + _hidden("ticket", ticket)
+        + f'<button type="submit">Confirm {escape(title.lower())}</button></form>'
+    )
+    return page(title, content, back="./")
+
+
+def result(message):
+    return page("Action result", f"<article><p>{escape(message)}</p></article>", back="./")
