@@ -303,6 +303,11 @@ def _dispatch(args, repo, directory, graph):
                 "graph_preview": {
                     "base_revision": expected,
                     "enrollment": clean.get("enrollment", {"mode": "manual"}),
+                    "execution_refs": [
+                        {"slice": group["id"], **group["execution"]}
+                        for group in clean["slices"]
+                        if "execution" in group
+                    ],
                     "seats": sorted(
                         {node["seat"] for group in clean["slices"] for node in group["nodes"]}
                     ),

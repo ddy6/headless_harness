@@ -292,3 +292,28 @@ def test_launch_graph_is_explicit_and_managed_only(tmp_path, monkeypatch, capsys
     monkeypatch.undo()
     with pytest.raises(ValueError, match="--graph requires --managed"):
         launch.launch(discover(project), "engine", dry_run=True, graph_work=True)
+
+
+def test_preview_shows_execution_pins_without_applying(tmp_path, monkeypatch, capsys):
+    make_project(tmp_path, monkeypatch, capsys)
+    work = plain_plan()["slices"][0]["nodes"][0]
+    execution = {"id": "build", "seat": "engine", "nodes": [work]}
+    save_private(tmp_path / "work.json", execution)
+    plan = save_private(
+        tmp_path / "plan.json",
+        {
+            "schema": 1,
+            "enrollment": {"mode": "auto", "coordinator": "engine"},
+            "slices": [{"id": "candidate", "execution_file": "work.json"}],
+        },
+    )
+    preview = run_json(capsys, ["graph", "apply", str(plan), "--dry-run"])["graph_preview"]
+    (ref,) = preview["execution_refs"]
+    assert ref["slice"] == "candidate" and ref["id"] == "build" and ref["seat"] == "engine"
+    assert run_json(capsys, ["graph", "status"])["graph"]["revision"] is None
+    assert (
+        run_json(capsys, ["graph", "apply", str(plan)])["graph"]["plan"]["slices"][0]["execution"][
+            "revision"
+        ]
+        == ref["revision"]
+    )

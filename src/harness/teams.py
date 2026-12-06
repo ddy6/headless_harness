@@ -181,7 +181,14 @@ def _registered(state, row):
                 )
             },
         }
-        partial |= len(names) != 1 or any(len(paths) != 1 for paths in configured.values())
+        partial |= (
+            len(names) != 1
+            or any(
+                len(paths) != 1 or not paths.issubset(available) for paths in configured.values()
+            )
+            or any(item["worktree"] not in available for item in ledger if not item["retired"])
+            or bool(states["unknown"] or states["bound-unconfirmed"])
+        )
         team.update(coverage="partial" if partial else "available", counts=counts, seats=seats)
         return team, dep.directory
     except _ERRORS:

@@ -149,3 +149,17 @@ def test_local_dashboard_refresh_and_usage(tmp_path, monkeypatch, capsys):
         server.shutdown()
         worker.join(2)
         server.server_close()
+
+
+def test_unknown_worktree_is_partial(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    path = tmp_path / "team"
+    project(path, monkeypatch, capsys)
+    manifest = path / ".harness" / "team.toml"
+    manifest.write_text(
+        manifest.read_text().replace('worktree = "."', 'worktree = "../missing"', 1)
+    )
+    (team,) = teams.inventory()["teams"]
+    assert team["coverage"] == "partial"
+    assert team["counts"]["unknown"] == 1
+    assert team["counts"]["configured"] == 2
