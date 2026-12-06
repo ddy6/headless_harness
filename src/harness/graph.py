@@ -86,7 +86,7 @@ def validate(plan):
     """Return the canonical independent plan after validating the forward order and loops."""
     if (
         not isinstance(plan, dict)
-        or set(plan) != {"schema", "slices"}
+        or not {"schema", "slices"} <= plan.keys() <= {"schema", "slices", "enrollment"}
         or type(plan["schema"]) is not int
         or plan["schema"] != 1
         or not isinstance(plan["slices"], list)
@@ -99,7 +99,7 @@ def validate(plan):
     for group in plan["slices"]:
         if (
             not isinstance(group, dict)
-            or set(group) != {"id", "nodes"}
+            or not {"id", "nodes"} <= group.keys() <= {"id", "nodes", "execution"}
             or not isinstance(group["nodes"], list)
             or not group["nodes"]
         ):
@@ -113,6 +113,33 @@ def validate(plan):
             if count > 1024:
                 raise GraphError("A plan can contain at most 1024 nodes.")
             _validate_node(node, known)
+        if "execution" in group:
+            link = group["execution"]
+            if not isinstance(link, dict) or set(link) != {"id", "seat", "revision"}:
+                raise GraphError("A linked execution needs its plan ID, seat and revision.")
+            _name(link["id"], "execution ID")
+            if any(node["seat"] != link["seat"] for node in group["nodes"]):
+                raise GraphError("All linked execution nodes must belong to their designated seat.")
+            definition = {"id": link["id"], "seat": link["seat"], "nodes": group["nodes"]}
+            if link["revision"] != store.fingerprint(store.encoded(definition)):
+                raise GraphError("The linked execution revision differs from its pinned nodes.")
+    if "enrollment" in plan:
+        policy = plan["enrollment"]
+        if (
+            not isinstance(policy, dict)
+            or not {"mode"} <= policy.keys() <= {"mode", "coordinator"}
+            or policy["mode"] not in ("auto", "manual")
+        ):
+            raise GraphError("Enrollment requires auto or manual mode and an optional coordinator.")
+        if "coordinator" in policy:
+            coordinator = _name(policy["coordinator"], "coordinator seat")
+            if not any(node["seat"] == coordinator for _, node in _nodes(plan)):
+                raise GraphError("The designated coordinator must own a plan node.")
+    if any("execution" in group for group in plan["slices"]):
+        owner = plan.get("enrollment", {}).get("coordinator")
+        nodes = _nodes(plan)
+        if not owner or any(nodes[i][1]["seat"] != owner for i in (0, -1)):
+            raise GraphError("The designated coordinator must own the first and final node.")
     try:
         serialized = store.encoded(plan)
     except (ValueError, TypeError, RecursionError):
@@ -241,9 +268,13 @@ def _state(db, *, initialize=False):
 
 
 def _plan(db, state):
-    return json.loads(
-        db.execute("SELECT plan FROM revisions WHERE id=?", (state["revision"],)).fetchone()[0]
-    )
+    row = db.execute("SELECT plan FROM revisions WHERE id=?", (state["revision"],)).fetchone()
+    if row is None:
+        raise GraphConflict("The stored graph revision is missing.")
+    try:
+        return json.loads(row[0])
+    except (ValueError, TypeError):
+        raise GraphConflict("The stored graph revision is unreadable.") from None
 
 
 def _current(db, state):
@@ -284,6 +315,7 @@ def _report(db, state):
         "schema": 1,
         **_cursor(db, state),
         "plan": plan,
+        "coordinator_binding": _coordinator_owner(db) if state is not None else None,
         "seats": sorted({node["seat"] for _, node in _nodes(plan)}) if plan is not None else [],
         "history": [
             {**dict(row), "detail": json.loads(row["detail"])}
@@ -313,6 +345,35 @@ def cursor(directory):
             return _cursor(None, None)
         db.execute("BEGIN")
         return _cursor(db, _state(db))
+
+
+def enrollment(directory, seat, requested="auto"):
+    """Resolve an immutable launch pin from a single applied revision."""
+    if requested not in ("auto", "participant", "coordinator", "off"):
+        raise GraphError("Choose a supported graph mode.")
+    with _connection(directory) as db:
+        if db is not None:
+            db.execute("BEGIN")
+        state = _state(db) if db is not None else None
+        plan = validate(_plan(db, state)) if state is not None else {}
+        assigned = any(node["seat"] == seat for _, node in _nodes(plan)) if plan else False
+        policy = plan.get("enrollment", {})
+        designated = policy.get("coordinator")
+        if requested in ("participant", "coordinator") and not assigned:
+            raise GraphConflict("Apply a private graph that assigns work to this seat first.")
+        if requested == "coordinator" and designated != seat:
+            raise GraphConflict("The applied plan must designate this exact coordinator seat.")
+        effective = requested
+        if requested == "auto":
+            effective = "off"
+            if assigned and policy.get("mode") == "auto":
+                effective = "coordinator" if designated == seat else "participant"
+        return {
+            "requested": requested,
+            "mode": effective,
+            "coordinator": designated,
+            "revision": state["revision"] if state is not None else None,
+        }
 
 
 def draft(directory):
@@ -350,8 +411,8 @@ def _queue(db, revision, slot, handoff=None):
 
 def _last_handoff(db):
     found = db.execute(
-        """SELECT o.node,e.detail FROM events e JOIN occurrences o ON o.id=e.occurrence
-        WHERE e.kind='node-completed' ORDER BY e.seq DESC LIMIT 1"""
+        """SELECT o.id,o.seat,o.revision,o.node,e.detail,r.plan FROM events e JOIN occurrences o ON o.id=e.occurrence
+        JOIN revisions r ON r.id=o.revision WHERE e.kind='node-completed' ORDER BY e.seq DESC LIMIT 1"""
     ).fetchone()
     if found is None:
         return None
@@ -360,10 +421,15 @@ def _last_handoff(db):
         "node": json.loads(found["node"])["id"],
         "outcome": previous["outcome"],
         "evidence": previous["evidence"],
+        **(
+            {"occurrence": found["id"], "revision": found["revision"], "seat": found["seat"]}
+            if any("execution" in group for group in json.loads(found["plan"])["slices"])
+            else {}
+        ),
     }
 
 
-def _after_apply(db, state, old_nodes, new_nodes, revision):
+def _after_apply(db, state, old_nodes, new_nodes, revision, *, preview=False):
     indexes = {node["id"]: index for index, (_, node) in enumerate(old_nodes)}
     attempted = db.execute("SELECT node FROM occurrences WHERE token IS NOT NULL")
     frozen = max((indexes[json.loads(row[0])["id"]] + 1 for row in attempted), default=0)
@@ -378,12 +444,33 @@ def _after_apply(db, state, old_nodes, new_nodes, revision):
     if current is not None:
         index = indexes[json.loads(current["node"])["id"]]
         if current["phase"] != "queued":
+            old = json.loads(current["node"])
+            new = new_nodes[index][1]
+            if any(old.get(key) != new.get(key) for key in ("on_repeat", "on_changes")):
+                raise GraphConflict("Settle this occurrence before editing its active loop rules.")
+            return
+        if preview:
             return
         handoff = json.loads(current["handoff"]) if current["handoff"] is not None else None
         db.execute("UPDATE occurrences SET phase='superseded' WHERE id=?", (current["id"],))
+    elif preview:
+        return
     else:
         handoff = _last_handoff(db)
     _queue(db, revision, new_nodes[index] if len(new_nodes) > index else None, handoff)
+
+
+def preview(directory, clean, expected_revision):
+    """Check the same edit guards in a read transaction, without allocating a revision."""
+    require_private_path(directory)
+    with _connection(directory) as db:
+        if db is not None:
+            db.execute("BEGIN")
+        state = _state(db) if db is not None else None
+        if (state["revision"] if state is not None else None) != expected_revision:
+            raise GraphConflict("The graph revision changed. Read a fresh draft.")
+        if state is not None:
+            _after_apply(db, state, _nodes(_plan(db, state)), _nodes(clean), None, preview=True)
 
 
 def apply(directory, plan, *, expected_revision):
@@ -440,7 +527,33 @@ def _scope(seat, lineage, epoch):
         raise GraphError("Supply the exact generation epoch.")
 
 
-def reserve(directory, *, seat, lineage=None, epoch=None, boundary=None, operator=False):
+def _coordinator_owner(db):
+    row = db.execute(
+        "SELECT detail FROM events WHERE kind='coordinator-bound' ORDER BY seq DESC LIMIT 1"
+    ).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def rebind_coordinator(directory, *, seat, previous, replacement):
+    """Explicit operator transfer between exact generations on a settled graph boundary."""
+    with _write(directory) as (db, state):
+        current = _current(db, state)
+        if current is not None and current["phase"] != "queued" or state["blocked"]:
+            raise GraphConflict(
+                "Reconcile the current occurrence before transferring coordination."
+            )
+        if seat != _plan(db, state).get("enrollment", {}).get("coordinator"):
+            raise GraphConflict("The applied designation differs from this seat.")
+        if _coordinator_owner(db) != previous:
+            raise GraphConflict("The current coordinator binding differs from the expected owner.")
+        _scope(seat, replacement["lineage"], replacement["epoch"])
+        _event(db, None, "coordinator-bound", {"seat": seat, **replacement})
+        return _cursor(db, state)
+
+
+def reserve(
+    directory, *, seat, lineage=None, epoch=None, boundary=None, operator=False, enrollment_pin=None
+):
     """Claim the next occurrence exactly once before any prompt delivery."""
     _name(seat, "seat")
     if operator:
@@ -463,6 +576,35 @@ def reserve(directory, *, seat, lineage=None, epoch=None, boundary=None, operato
             ).fetchone()
         ):
             return None
+        plan = _plan(db, state)
+        group = next(group for group in plan["slices"] if group["id"] == current["slice"])
+        designation = plan.get("enrollment", {}).get("coordinator")
+        if not operator and enrollment_pin:
+            mode = enrollment_pin.get("mode")
+            if mode not in ("participant", "coordinator") or (
+                mode == "coordinator"
+                and (designation != seat or enrollment_pin.get("coordinator") != seat)
+            ):
+                raise GraphConflict(
+                    "The saved generation mode no longer matches the applied designation."
+                )
+        if not operator and designation == seat:
+            if (
+                not enrollment_pin
+                or enrollment_pin.get("mode") != "coordinator"
+                or enrollment_pin.get("coordinator") != seat
+            ):
+                raise GraphConflict(
+                    "This generation is not enrolled as the designated coordinator."
+                )
+            owner = {"seat": seat, "lineage": lineage, "epoch": epoch}
+            existing = _coordinator_owner(db)
+            if existing is not None and existing != owner:
+                raise GraphConflict(
+                    "The coordinator generation changed. Explicit operator rebind required."
+                )
+            if existing is None:
+                _event(db, current["id"], "coordinator-bound", owner)
         token = "g_" + secrets.token_urlsafe(24)
         db.execute(
             """UPDATE occurrences SET phase='reserved',token=?,lineage=?,epoch=?,boundary=?,
@@ -470,7 +612,10 @@ def reserve(directory, *, seat, lineage=None, epoch=None, boundary=None, operato
             (token, lineage, epoch, boundary, operator, current["id"]),
         )
         _event(db, current["id"], "delivery-reserved", {"seat": seat, "operator": operator})
-        return _project(_current(db, state))
+        claim = _project(_current(db, state))
+        if "execution" in group:
+            claim["execution"] = group["execution"]
+        return claim
 
 
 def _claim(db, state, token):
@@ -518,14 +663,20 @@ def defer_unsubmitted(directory, *, token):
         db.execute("UPDATE occurrences SET phase='not-submitted' WHERE id=?", (row["id"],))
         _event(db, row["id"], "operator-turn-won", {})
         handoff = json.loads(row["handoff"]) if row["handoff"] is not None else None
-        _queue(db, state["revision"], (row["slice"], json.loads(row["node"])), handoff)
+        latest = next(
+            slot
+            for slot in _nodes(_plan(db, state))
+            if slot[1]["id"] == json.loads(row["node"])["id"]
+        )
+        _queue(db, state["revision"], latest, handoff)
 
 
 def _finish(db, state, row, outcome, proof, operator, native_turn):
     node = json.loads(row["node"])
     if not isinstance(outcome, str) or outcome not in _OUTCOMES[node["kind"]]:
         raise GraphError("Choose an outcome supported by this node kind.")
-    slots = _nodes(_plan(db, state))
+    plan = _plan(db, state)
+    slots = _nodes(plan)
     index = next(i for i, (_, item) in enumerate(slots) if item["id"] == node["id"])
     next_slot = slots[index + 1] if index + 1 < len(slots) else None
     db.execute(
@@ -538,6 +689,8 @@ def _finish(db, state, row, outcome, proof, operator, native_turn):
         {"outcome": outcome, "evidence": proof, "operator": operator, "native_turn": native_turn},
     )
     handoff = {"node": node["id"], "outcome": outcome, "evidence": proof}
+    if any("execution" in group for group in plan["slices"]):
+        handoff.update(occurrence=row["id"], revision=row["revision"], seat=row["seat"])
     if outcome == "block":
         db.execute("UPDATE state SET paused=1,blocked='node-blocked' WHERE id=1")
     elif outcome in {"changes", "repeat"}:

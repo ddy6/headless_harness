@@ -72,3 +72,21 @@ If delivery is uncertain, inspect the original terminal. Use `graph reconcile TO
 A completed, blocked node can be retried with `graph reconcile TOKEN retry --evidence ...` or advanced with `advance`. Use `graph resume --evidence ...` after reconciliation. The prior outcome, decision and loop counts remain in private history.
 
 Graph revisions and receipts persist in the deployment’s private `graph.sqlite3` across CLI updates. Restoring this history to another directory requires a separate SQLite backup of that database. The standard deployment backup covers the operational ledger and managed files.
+
+## Enroll a fresh managed root
+
+New drafts propose `"enrollment": {"mode": "auto"}`. Check the assignment before applying it with `harness graph apply PATH --dry-run`. Once applied, a managed launch enrolls each assigned seat as a participant. A legacy plan, a manual plan, an unassigned seat or a draft alone leaves automatic graph work off. Use `harness launch ALIAS --managed --dry-run` to inspect the resolution. `--graph-mode off` opts out of an individual launch. `--graph-mode participant` and its existing alias `--graph` opt in for an assigned seat. A managed resume keeps the original generation's enrollment.
+
+## Link serial execution plans
+
+A private orchestration plan can designate a coordinator with `"enrollment": {"mode":"auto","coordinator":"lead"}`. Configure that exact seat in the team's manifest. Assign the first and final nodes to it. To link another root's execution plan, use a slice such as `{"id":"implementation","execution_file":"builder.json"}`. Place the execution file next to the orchestration file with owner-only permissions, outside Git. A minimal execution file looks like this.
+
+```json
+{"id":"build","seat":"builder","nodes":[
+  {"id":"implement","kind":"work","seat":"builder","task":"Implement the reviewed change."}
+]}
+```
+
+Use unique node IDs across the plan. Each linked file has one owner. Apply snapshots the file contents and records their revision. A private draft of an applied graph shows its pinned copies. Reapply the orchestration file with its expected base revision to pick up later edits to the separate files. A link may also carry `expected_revision` to insist on a reviewed execution revision. Ordinary inline slices and review loops can connect the linked groups.
+
+The assigned coordinator frames and closes work using the same durable turn and evidence receipts as other seats. Each successor receives its predecessor's outcome, evidence and occurrence reference. One occurrence runs at a time. An outstanding WAIT or unresolved delivery holds further native dispatch. A stale or different coordinator generation needs an explicit operator transfer at a settled boundary. Inspect `harness graph status --json` for the previous binding and `harness graph rebind-coordinator --help` for the exact previous and replacement generation arguments.

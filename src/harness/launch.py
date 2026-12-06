@@ -61,10 +61,14 @@ def launch(
     workspace_write: bool = False,
     delegate_mail: bool = False,
     graph_work: bool = False,
+    graph_mode: str | None = None,
     automatic_return: bool = False,
+    on_writer=None,
 ) -> dict:
     if automatic_return and not managed:
         raise ValueError("--automatic-return requires --managed.")
+    if graph_mode and (not managed or graph_work):
+        raise ValueError("Choose a single graph mode on a managed launch.")
     if graph_work and not managed:
         raise ValueError("--graph requires --managed.")
     if workspace_write and not managed:
@@ -125,13 +129,18 @@ def launch(
         # This request is immutable per launch. The managed transport separately
         # verifies the effective native policy before admitting mailbox calls.
         spec["managed_workspace_write"] = workspace_write
-        if graph_work:
-            from . import graph
+        from . import graph
 
-            if alias not in graph.report(deployment.directory if deployment else None)["seats"]:
-                raise store.StateConflict(
-                    "Apply a private graph that assigns work to this seat first."
-                )
+        try:
+            pin = graph.enrollment(
+                deployment.directory if deployment else None,
+                alias,
+                "participant" if graph_work else graph_mode or "auto",
+            )
+        except graph.GraphConflict as error:
+            raise store.StateConflict(str(error)) from error
+        spec["graph_enrollment"] = pin
+        if pin["mode"] in ("participant", "coordinator"):
             spec["managed_graph"] = True
         if automatic_return and not workspace_write:
             from .managed_delegation import profile_names
@@ -229,7 +238,9 @@ def launch(
         )
         store.launch_attempt(db, reservation)
     if managed:
-        return supervisor.run(deployment, reservation, alias, path, spec, argv)
+        if on_writer is None:
+            return supervisor.run(deployment, reservation, alias, path, spec, argv)
+        return supervisor.run(deployment, reservation, alias, path, spec, argv, on_writer=on_writer)
     try:
         os.chdir(path)
         os.execv(argv[0], argv)
@@ -344,6 +355,7 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
                 "The seat remains held. Inspect the original terminal."
             )
         roots[alias] = {
+            "graph_enrollment": requested.get("graph_enrollment"),
             "alias": alias,
             "role": requested.get("role"),
             "model": observed.get("model", requested.get("model")),
@@ -445,7 +457,7 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
     }
 
 
-def resume_managed(repo, alias, *, prompt=None):
+def resume_managed(repo, alias, *, prompt=None, on_writer=None, expected_generation=None):
     from . import mail, managed
 
     deployment = deployment_for(repo)
@@ -453,6 +465,11 @@ def resume_managed(repo, alias, *, prompt=None):
         raise store.StateConflict("Register this deployment before resuming a managed seat.")
     with store.connect(deployment.directory, deployment.id, readonly=True) as db:
         row = next((r for r in store.seats(db) if r["alias"] == alias), None)
+    if expected_generation is not None and (
+        row is None
+        or (row["lineage"], row["epoch"], row["native_thread"]) != tuple(expected_generation)
+    ):
+        raise store.StateConflict("The saved managed generation changed before resume.")
     pending_fork = row and row["phase"] == "reserved" and (row["spec"] or {}).get("fork")
     if not pending_fork and (
         not row
@@ -481,7 +498,9 @@ def resume_managed(repo, alias, *, prompt=None):
             for r, revision in revisions.items()
         }
         argv = host.launch_argv(report["cli_path"], path, spec, paths, alias=alias)
-        return managed.run(deployment, row, alias, path, spec, argv)
+        if on_writer is None:
+            return managed.run(deployment, row, alias, path, spec, argv)
+        return managed.run(deployment, row, alias, path, spec, argv, on_writer=on_writer)
     previous = mail.Root(row["lineage"], row["epoch"], row["native_thread"])
     argv = [
         report["cli_path"],
@@ -494,7 +513,11 @@ def resume_managed(repo, alias, *, prompt=None):
         if not prompt.strip():
             raise ValueError("Enter a prompt for the resumed terminal.")
         argv += ["--", prompt]
-    return managed.run(deployment, row, alias, path, row["spec"], argv, previous=previous)
+    if on_writer is None:
+        return managed.run(deployment, row, alias, path, row["spec"], argv, previous=previous)
+    return managed.run(
+        deployment, row, alias, path, row["spec"], argv, previous=previous, on_writer=on_writer
+    )
 
 
 def child_instructions(repo, alias, slot_name):

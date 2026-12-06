@@ -124,6 +124,7 @@ class ManagedMailbox:
         *,
         start_settings=None,
         permissions=None,
+        on_writer=None,
     ):
         self.deployment = deployment
         self.reservation = reservation
@@ -136,6 +137,7 @@ class ManagedMailbox:
         self.start_settings = start_settings or (spec.get("model"), spec.get("effort"))
         self.endpoint = endpoint
         self.previous = previous
+        self.on_writer = on_writer
         self.transport = None
         self.root = None
         self.thread = None
@@ -242,6 +244,15 @@ class ManagedMailbox:
                         self.root = mail.Root(
                             self.reservation["lineage"], self.reservation["epoch"], thread
                         )
+                if self.on_writer is not None:
+                    self.on_writer(
+                        {
+                            "lineage": self.root.lineage,
+                            "epoch": self.root.epoch,
+                            "thread": self.root.thread,
+                            "endpoint": self.endpoint,
+                        }
+                    )
                 self._record_root_settings(thread)
                 from .managed_usage import ManagedUsage
 
@@ -600,11 +611,13 @@ def _listen(mailbox, listener, stop):
                 continue
 
 
-def run(deployment, reservation, alias, worktree, spec, argv, *, previous=None):
+def run(deployment, reservation, alias, worktree, spec, argv, *, previous=None, on_writer=None):
     from .managed_transport import ManagedTransportError
 
     try:
-        return _run_session(deployment, reservation, alias, worktree, spec, argv, previous)
+        return _run_session(
+            deployment, reservation, alias, worktree, spec, argv, previous, on_writer
+        )
     except ManagedTransportError as error:
         raise store.UnresolvedEffect(f"Managed terminal connection stopped: {error}") from error
 
@@ -647,7 +660,7 @@ def seat_lock(directory, lineage):
         os.close(fd)
 
 
-def _run_session(deployment, reservation, alias, worktree, spec, argv, previous):
+def _run_session(deployment, reservation, alias, worktree, spec, argv, previous, on_writer):
     from .managed_transport import ManagedTransport
 
     control_dirs = ()
@@ -698,6 +711,7 @@ def _run_session(deployment, reservation, alias, worktree, spec, argv, previous)
             previous,
             start_settings=settings,
             permissions=permissions,
+            on_writer=on_writer,
         )
         stack.callback(mailbox.disconnected)
         options = {}

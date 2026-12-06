@@ -91,7 +91,9 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="enroll the managed reviewer for one-shot original-job returns",
     )
-    start.add_argument(
+    graph_modes = start.add_mutually_exclusive_group()
+    graph_modes.add_argument("--graph-mode", choices=("auto", "off", "participant", "coordinator"))
+    graph_modes.add_argument(
         "--graph",
         action="store_true",
         help="enable the pinned private graph handler for this managed generation",
@@ -127,9 +129,10 @@ def parser() -> argparse.ArgumentParser:
     )
     output_flag(usage_dashboard)
     output_flag(usage)
-    from . import graph_cli
+    from . import graph_cli, terminal_open
 
     graph_cli.register(commands, output_flag)
+    terminal_open.register(commands, output_flag)
     doctor = commands.add_parser("doctor", help="inspect local Codex capabilities")
     doctor.add_argument(
         "--host", action="store_true", help="inspect the local host and installed binary"
@@ -245,6 +248,10 @@ def parser() -> argparse.ArgumentParser:
 
 
 def dispatch(args: argparse.Namespace, *, native=None) -> dict:
+    if args.command == "open":
+        from . import terminal_open
+
+        return terminal_open.dispatch(args)
     if args.command == "doctor" and args.self_test:
         if args.ledger or args.host or args.migrate:
             raise ValueError("Run doctor --self-test separately from host and ledger checks.")
@@ -324,7 +331,11 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
         result = graph_cli.dispatch(
             args, repo, deployment.directory if deployment is not None else None
         )
-        if deployment and args.graph_action in {"apply", "resume", "complete"}:
+        if (
+            deployment
+            and not getattr(args, "dry_run", False)
+            and args.graph_action in {"apply", "resume", "complete"}
+        ):
             from .managed_graph import notify_ready
 
             notify_ready(deployment, result["graph"])
@@ -468,6 +479,7 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
             workspace_write=args.workspace_write,
             delegate_mail=args.delegate_mail,
             graph_work=args.graph,
+            graph_mode=args.graph_mode,
             automatic_return=args.automatic_return,
         )
     if args.command == "rebind":
@@ -655,6 +667,8 @@ def render(payload: dict, machine: bool) -> None:
             print(f"Graph is held: {graph_report['blocked']}", file=stream)
         if graph_report.get("history"):
             print(f"Recent graph receipts: {len(graph_report['history'])}", file=stream)
+    if "graph_preview" in payload:
+        print(json.dumps(payload["graph_preview"], indent=2), file=stream)
     if "graph_draft" in payload:
         draft = payload["graph_draft"]
         print(f"Private graph draft: {draft['path']}", file=stream)
@@ -687,6 +701,11 @@ def render(payload: dict, machine: bool) -> None:
         if row["model"] or row["effort"]:
             print(
                 f"Model: {row['model']}   Effort: {row['effort']} ({row['settings_source']})",
+                file=stream,
+            )
+        if pin := row.get("graph_enrollment"):
+            print(
+                f"Graph mode: {pin['mode']} (requested {pin['requested']}, admission revision {pin['revision'] or 'none'})",
                 file=stream,
             )
         if fork := row.get("fork"):
@@ -761,6 +780,8 @@ def render(payload: dict, machine: bool) -> None:
                     + ("available" if payload["workspace_write_available"] else "unavailable"),
                     file=stream,
                 )
+        if pin := spec.get("graph_enrollment"):
+            print(f"Graph mode: {pin['mode']} (requested {pin['requested']})", file=stream)
         if payload.get("launch_problem"):
             print(payload["launch_problem"], file=stream)
         print(f"Arguments: {json.dumps(payload['argv'])}", file=stream)

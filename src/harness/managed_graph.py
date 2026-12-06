@@ -128,6 +128,7 @@ class ManagedGraph:
                 lineage=root.lineage,
                 epoch=root.epoch,
                 boundary=boundary,
+                enrollment_pin=getattr(self.box, "spec", {}).get("graph_enrollment"),
             )
         if claim is None:
             return
@@ -137,10 +138,12 @@ class ManagedGraph:
             if claim.get("handoff")
             else ""
         )
+        execution = claim.get("execution")
+        link = f"Execution {execution['id']} at {execution['revision']}.\n" if execution else ""
         prompt = (
             f"Harness graph assignment {claim['token']}.\n"
             f"Slice {claim['slice']}, {step['kind']} step {step['id']}.\n"
-            f"{step['task']}\n{evidence}"
+            f"{link}{step['task']}\n{evidence}"
             "Use harness_graph in this turn with the assignment token, outcome and evidence. "
             "If this work needs a manual return or has an unresolved effect, record block. "
             "End this turn after reporting so Harness can release the next eligible step."

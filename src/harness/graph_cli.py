@@ -27,6 +27,9 @@ def register(commands, output_flag):
         "--expected-revision",
         help="required for a plain plan replacing an existing revision; drafts carry their base",
     )
+    apply_parser.add_argument(
+        "--dry-run", action="store_true", help="preview assigned seats and enrollment"
+    )
     output_flag(apply_parser)
     reserve = actions.add_parser("reserve", help="reserve the current node for operator work")
     reserve.add_argument("--seat", required=True)
@@ -56,6 +59,14 @@ def register(commands, output_flag):
         "--native-turn", help="exact observed native delivery turn when reconciling a managed send"
     )
     output_flag(reconcile)
+    rebind = actions.add_parser("rebind-coordinator", help="transfer a settled coordinator binding")
+    rebind.add_argument("--seat", required=True)
+    rebind.add_argument("--previous-seat", required=True)
+    rebind.add_argument("--previous-lineage", required=True)
+    rebind.add_argument("--previous-epoch", required=True, type=int)
+    rebind.add_argument("--lineage", required=True)
+    rebind.add_argument("--epoch", required=True, type=int)
+    output_flag(rebind)
     return parser
 
 
@@ -164,7 +175,14 @@ def _template(directory, repo):
                 "on_changes": {"target": "work-1", "limit": 2},
             }
         )
-    return {**current, "plan": {"schema": 1, "slices": [{"id": "slice-1", "nodes": nodes}]}}
+    return {
+        **current,
+        "plan": {
+            "schema": 1,
+            "enrollment": {"mode": "auto"},
+            "slices": [{"id": "slice-1", "nodes": nodes}],
+        },
+    }
 
 
 def _configured_seats(repo):
@@ -183,6 +201,46 @@ def dispatch(args, repo, directory):
         from .store import StateConflict
 
         raise StateConflict(str(error)) from error
+
+
+def link_executions(plan, source):
+    """Snapshot separate owner-private execution files when the operator applies a plan."""
+    from . import graph, store
+
+    if not isinstance(plan, dict) or not isinstance(plan.get("slices"), list):
+        return plan
+    groups = []
+    for group in plan["slices"]:
+        if not isinstance(group, dict) or "execution_file" not in group:
+            groups.append(group)
+            continue
+        if (
+            not {"id", "execution_file"}
+            <= group.keys()
+            <= {"id", "execution_file", "expected_revision"}
+        ):
+            raise graph.GraphError("Choose a slice ID and one execution file.")
+        name = group["execution_file"]
+        if not isinstance(name, str) or Path(name).name != name or name in (".", "..", ""):
+            raise graph.GraphError("Execution files must be named siblings of the private plan.")
+        execution = _private_input(Path(source).expanduser().parent / name)
+        if not isinstance(execution, dict) or set(execution) != {"id", "seat", "nodes"}:
+            raise graph.GraphError("An execution plan needs an ID, owner seat and ordered nodes.")
+        revision = store.fingerprint(store.encoded(execution))
+        if "expected_revision" in group and group["expected_revision"] != revision:
+            raise graph.GraphConflict("The referenced execution file changed since review.")
+        groups.append(
+            {
+                "id": group["id"],
+                "nodes": execution["nodes"],
+                "execution": {
+                    "id": execution["id"],
+                    "seat": execution["seat"],
+                    "revision": revision,
+                },
+            }
+        )
+    return {**plan, "slices": groups}
 
 
 def _dispatch(args, repo, directory, graph):
@@ -228,6 +286,7 @@ def _dispatch(args, repo, directory, graph):
                     raise ValueError(
                         "A plain plan needs --expected-revision; use graph draft to save a guarded base."
                     )
+        plan = link_executions(plan, args.plan)
         clean = graph.validate(plan)
         unknown_seats = sorted(
             {node["seat"] for group in clean["slices"] for node in group["nodes"]}
@@ -238,7 +297,49 @@ def _dispatch(args, repo, directory, graph):
                 "The plan refers to seat(s) not configured in this deployment: "
                 + ", ".join(unknown_seats)
             )
+        if getattr(args, "dry_run", False):
+            graph.preview(directory, clean, expected)
+            return {
+                "graph_preview": {
+                    "base_revision": expected,
+                    "enrollment": clean.get("enrollment", {"mode": "manual"}),
+                    "seats": sorted(
+                        {node["seat"] for group in clean["slices"] for node in group["nodes"]}
+                    ),
+                }
+            }
         return {"graph": graph.apply(directory, plan, expected_revision=expected)}
+    if action == "rebind-coordinator":
+        from . import store
+        from .discovery import deployment_for
+
+        deployment = deployment_for(repo)
+        if deployment is None:
+            raise graph.GraphConflict("Register a deployment and enroll a coordinator first.")
+        with store.connect(directory, deployment.id, readonly=True) as db:
+            row = db.execute(
+                """SELECT json_extract(s.spec,'$.graph_enrollment.mode') FROM
+                lineages l JOIN generations g ON g.lineage=l.id AND g.epoch=l.epoch
+                JOIN launch_intents i ON i.lineage=l.id AND i.epoch=l.epoch JOIN launch_specs s ON s.intent=i.id
+                WHERE l.alias=? AND l.id=? AND l.epoch=? AND l.retired=0 AND g.phase='active' AND g.native_thread IS NOT NULL""",
+                (args.seat, args.lineage, args.epoch),
+            ).fetchone()
+            if not row or row[0] != "coordinator":
+                raise graph.GraphConflict(
+                    "The replacement must be the enrolled active coordinator generation."
+                )
+            return {
+                "graph": graph.rebind_coordinator(
+                    directory,
+                    seat=args.seat,
+                    previous={
+                        "seat": args.previous_seat,
+                        "lineage": args.previous_lineage,
+                        "epoch": args.previous_epoch,
+                    },
+                    replacement={"lineage": args.lineage, "epoch": args.epoch},
+                )
+            }
     if action == "reserve":
         if directory is None:
             raise ValueError("Register a deployment and apply a graph before reserving work.")
