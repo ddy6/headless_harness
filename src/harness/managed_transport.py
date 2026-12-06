@@ -36,6 +36,12 @@ _DIRECT_TASK = re.compile(r"(?:/root/)?([A-Za-z0-9][A-Za-z0-9_-]{0,63})")
 _CHILD_LIMIT = 8
 _CHILD_TURN_LIMIT = 128
 _CHILD_MAIL = "harness_mail"
+
+
+class GraphTurnBusy(Exception):
+    """A graph prompt lost the idle boundary before submission."""
+
+
 _GLOBAL_READS = {
     "account/bedrock/checkGovCloudRequirements",
     "account/read",
@@ -227,6 +233,7 @@ class _Request:
     frontend_id: int | str | None = None
     front: wire.WebSocket | None = None
     sequence: int = 0
+    joined_turn: str | None = None
     reply: dict | None = None
     ready: threading.Event = field(default_factory=threading.Event)
 
@@ -502,7 +509,7 @@ class ManagedTransport:
             ):
                 raise ManagedRPCError(request.method, {"code": -32000})
             if request.method == "turn/start":
-                if self._turn_opening is not None:
+                if self._turn_opening is not None or self._turn_responses:
                     raise ManagedRPCError(request.method, {"code": -32000})
                 self._turn_opening = request
             self._next_id += 1
@@ -528,6 +535,43 @@ class ManagedTransport:
         ):
             raise ManagedRPCError(method, {"code": -32000})
         return self._request(method, params, timeout=timeout)
+
+    def idle_after(self, thread, boundary):
+        """Require the most recent joined turn and no competing native request."""
+        with self._state:
+            turn = self._turns.get(boundary)
+            return bool(
+                self._grants
+                and self._thread == thread
+                and turn
+                and turn.admitted
+                and turn.completed
+                and turn.writer
+                and next(reversed(self._turns)) == boundary
+                and self._active_turn is None
+                and self._turn_opening is None
+                and not self._turn_responses
+            )
+
+    def start_graph_turn(self, boundary, params):
+        """Submit ordinary graph work only while the original boundary is still idle locally."""
+        with self._state:
+            if not self.idle_after(params["threadId"], boundary):
+                raise GraphTurnBusy()
+            request = _Request("turn/start", self._turn_params("turn/start", params), "controller")
+            request_id = self._submit(request)
+        result = self._await_response(request, request_id, _RPC_TIMEOUT)
+        receipt = result.get("turn") if isinstance(result, dict) else None
+        turn_id = receipt.get("id") if isinstance(receipt, dict) else None
+        if not _identifier(turn_id):
+            raise ManagedTransportError("Graph input has no verified native turn.")
+        with self._state:
+            self._state.wait_for(
+                lambda: not self._grants or turn_id in self._turns, timeout=_PROOF_TIMEOUT
+            )
+            if not self._grants or request.joined_turn != turn_id:
+                raise ManagedTransportError("Graph input did not open a distinct verified turn.")
+        return result
 
     def _request(self, method, params=None, *, timeout=_RPC_TIMEOUT):
         request = _Request(method, dict(params or {}), "controller")
@@ -1385,6 +1429,7 @@ class ManagedTransport:
         self._turn_responses.pop(turn_id)
         if turn.writer is None and turn.sequence > request.sequence and self._grants:
             turn.writer = request.writer
+            request.joined_turn = turn_id
             for child in self._children.values():
                 if child.spawn.turn == turn_id:
                     child.spawn_joined = True

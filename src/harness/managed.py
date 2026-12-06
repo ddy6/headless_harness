@@ -89,9 +89,14 @@ def _signal(db, envelope):
         "SELECT endpoint FROM generations WHERE lineage=? AND epoch=? AND phase='active'",
         (envelope["recipient"], envelope["recipient_epoch"]),
     ).fetchone()
-    if not row or not (row["endpoint"] or "").startswith(ENDPOINT_PREFIX):
+    if row:
+        signal_endpoint(row["endpoint"], envelope["id"])
+
+
+def signal_endpoint(endpoint, hint):
+    if not (endpoint or "").startswith(ENDPOINT_PREFIX):
         return
-    path = Path(row["endpoint"][len(ENDPOINT_PREFIX) :])
+    path = Path(endpoint[len(ENDPOINT_PREFIX) :])
     if (
         path.name != "inbox"
         or not path.parent.name.startswith("harness-mail-")
@@ -101,7 +106,7 @@ def _signal(db, envelope):
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
             sender.setblocking(False)
-            sender.sendto(envelope["id"].encode("ascii"), os.fspath(path))
+            sender.sendto(hint.encode("ascii"), os.fspath(path))
     except OSError:
         pass  # A disconnected or backlogged peer can pick up the durable envelope.
 
@@ -139,6 +144,11 @@ class ManagedMailbox:
         self.usage = None
         self._resume_usage = None
         self.lock = threading.RLock()
+        self.graph = None
+        if spec.get("managed_graph") is True:
+            from .managed_graph import ManagedGraph
+
+            self.graph = ManagedGraph(self)
 
     def connect(self):
         return store.connect(self.deployment.directory, self.deployment.id)
@@ -307,10 +317,14 @@ class ManagedMailbox:
             with self.lock:
                 self._record_root_settings(self.thread)
         elif row.get("method") == "turn/completed":
+            turn = params.get("turn") or {}
             with self.lock:
-                if (params.get("turn") or {}).get("id") == self.active_turn:
-                    self.active_turn = None
-                    self.turn_started = None
+                if not self.active_turn or turn.get("id") != self.active_turn:
+                    return
+                self.active_turn = None
+                self.turn_started = None
+            if self.graph is not None:
+                self.graph.finished_turn(turn)
 
     def tool(self, params):
         try:
@@ -319,12 +333,16 @@ class ManagedMailbox:
             if (
                 root is None
                 or params.get("threadId") != root.thread
-                or params.get("tool") != TOOL
                 or params.get("namespace") not in (None, "functions")
                 or not self.transport.admitted_turn(root.thread, params.get("turnId"))
             ):
                 raise ActorUnavailable("Mailbox access requires this root's current managed turn.")
-            result = self.operate(root, params.get("arguments"))
+            if params.get("tool") == TOOL:
+                result = self.operate(root, params.get("arguments"))
+            elif self.graph is not None and params.get("tool") == "harness_graph":
+                result = self.graph.finish(root, params["turnId"], params.get("arguments"))
+            else:
+                raise ActorUnavailable("This tool is unavailable to the current managed root.")
             return {
                 "success": True,
                 "contentItems": [{"type": "inputText", "text": store.encoded(result)}],
@@ -448,6 +466,9 @@ class ManagedMailbox:
             return {"success": False, "contentItems": [{"type": "inputText", "text": str(exc)}]}
 
     def receive(self, message_id):
+        if message_id == "@graph" and self.graph is not None:
+            self.graph.check()
+            return
         with self.lock:
             root, turn = self.root, self.active_turn
         if root is None or not mail.TOKEN.fullmatch(message_id):
@@ -613,6 +634,11 @@ def _run_session(deployment, reservation, alias, worktree, spec, argv, previous)
             )
         )
         mailbox.transport = transport
+        tools = [spec_tool]
+        if mailbox.graph is not None:
+            from .managed_graph import TOOL_SPEC as graph_tool
+
+            tools.append(graph_tool)
         reader, closer = socket.socketpair()
         stack.enter_context(reader)
         stack.enter_context(closer)
@@ -628,7 +654,7 @@ def _run_session(deployment, reservation, alias, worktree, spec, argv, previous)
                     "config": {"model_reasoning_effort": settings[1]},
                     "ephemeral": False,
                     "approvalPolicy": "on-request",
-                    "dynamicTools": [spec_tool],
+                    "dynamicTools": tools,
                 },
                 on_started=mailbox.started,
                 **extra,

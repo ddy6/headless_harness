@@ -30,6 +30,8 @@ Run `harness launch engine` and `harness launch review` in separate terminals. T
 
 ## Ship an update locally
 
+For teams that follow work slices and review decisions, use a private graph. Each participating managed seat opts in at launch. [Graph setup and operator commands](graph.md)
+
 Give each pilot build a new package version. Commit the source and run the following from the clean development checkout. The build produces a wheel, `SHA256SUMS` and its installed qualification report under `dist/vVERSION/`.
 
 ~~~sh

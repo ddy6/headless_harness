@@ -86,6 +86,11 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="allow an enrolled startup mail handler to read and acknowledge assigned claims",
     )
+    start.add_argument(
+        "--graph",
+        action="store_true",
+        help="enable the pinned private graph handler for this managed generation",
+    )
     output_flag(start)
     status = commands.add_parser("status", help="read the local deployment and reservation state")
     status.add_argument("seat", nargs="?", help="inspect one seat and its startup slots")
@@ -117,6 +122,9 @@ def parser() -> argparse.ArgumentParser:
     )
     output_flag(usage_dashboard)
     output_flag(usage)
+    from . import graph_cli
+
+    graph_cli.register(commands, output_flag)
     doctor = commands.add_parser("doctor", help="inspect local Codex capabilities")
     doctor.add_argument(
         "--host", action="store_true", help="inspect the local host and installed binary"
@@ -303,6 +311,19 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
             result = usage_api.report(directory, seat=args.seat)
             message = None
         return {"usage": result, **({"message": message} if message else {})}
+    if args.command == "graph":
+        from . import graph_cli
+
+        repo = discover(Path.cwd())
+        deployment = deployment_for(repo)
+        result = graph_cli.dispatch(
+            args, repo, deployment.directory if deployment is not None else None
+        )
+        if deployment and args.graph_action in {"apply", "resume", "complete"}:
+            from .managed_graph import notify_ready
+
+            notify_ready(deployment, result["graph"])
+        return result
     transition = args.command in {"park", "resume", "refresh", "retire", "handoff"}
     if transition and native is None:
         raise ActorUnavailable(
@@ -441,6 +462,7 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
             managed=args.managed,
             workspace_write=args.workspace_write,
             delegate_mail=args.delegate_mail,
+            graph_work=args.graph,
         )
     if args.command == "rebind":
         deploy = rebind_deployment(
@@ -572,6 +594,42 @@ def render(payload: dict, machine: bool) -> None:
                 "No usage coverage: " + ", ".join(dashboard["no_coverage_worktrees"]),
                 file=stream,
             )
+    if "graph" in payload:
+        graph_report = payload["graph"] or {}
+        current = (
+            graph_report.get("current")
+            if "schema" in graph_report
+            else graph_report
+            if graph_report.get("occurrence") is not None
+            else None
+        )
+        print(f"Graph revision: {graph_report.get('revision') or 'not applied'}", file=stream)
+        if current:
+            print(
+                f"Current: {current['node']['id']} ({current['node']['kind']}) for "
+                f"{current['seat']} — {current['phase']}",
+                file=stream,
+            )
+            if current.get("token"):
+                print(f"Occurrence token: {current['token']}", file=stream)
+        else:
+            print(
+                "Graph complete."
+                if graph_report.get("complete")
+                else "No graph work is currently queued.",
+                file=stream,
+            )
+        if graph_report.get("paused"):
+            print("Graph is paused.", file=stream)
+        if graph_report.get("blocked"):
+            print(f"Graph is held: {graph_report['blocked']}", file=stream)
+        if graph_report.get("history"):
+            print(f"Recent graph receipts: {len(graph_report['history'])}", file=stream)
+    if "graph_draft" in payload:
+        draft = payload["graph_draft"]
+        print(f"Private graph draft: {draft['path']}", file=stream)
+        print(f"Base revision: {draft['expected_revision'] or 'none (initial plan)'}", file=stream)
+        print(draft["message"], file=stream)
     if "roots" in payload:
         if payload.get("configuration_error"):
             print(
@@ -696,7 +754,16 @@ def main(argv: list[str] | None = None) -> int:
     command = None
     try:
         args = parser().parse_args(argv)
-        command = " ".join(part for part in (args.command, getattr(args, "action", None)) if part)
+        command = " ".join(
+            part
+            for part in (
+                args.command,
+                getattr(args, "action", None),
+                getattr(args, "graph_action", None),
+                getattr(args, "usage_action", None),
+            )
+            if part
+        )
         data = dispatch(args)
         category = "ok"
     except InstallConflict as error:

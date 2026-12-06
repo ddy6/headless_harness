@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from harness import cli, dispatch, mail, managed, managed_delegation, store, waits
+from harness import cli, dispatch, graph, mail, managed, managed_delegation, store, waits
 from harness.config import compile_config, preset_files
 from harness.discovery import Deployment
 from harness.managed_policy import RootPermissions
@@ -797,3 +797,69 @@ def test_attachment_digest_is_private_and_checked_on_read(team):
         attachment.write_bytes(original.replace(b"x", b"y", 1))
         with pytest.raises(store.StateConflict, match="digest"):
             mail.read_claim(db, team.directory, team.review, claim["owner"], claim["claim"])
+
+
+@pytest.mark.parametrize("lost", [True, False])
+def test_managed_graph_respects_wait_owner_and_dispatches_once(team, monkeypatch, lost):
+    from harness.managed_transport import ManagedTransportError
+
+    plan = {
+        "schema": 1,
+        "slices": [
+            {
+                "id": "test",
+                "nodes": [
+                    {"id": "build", "kind": "work", "seat": "engine", "task": "Run fixture."}
+                ],
+            }
+        ],
+    }
+    graph.apply(team.directory, plan, expected_revision=None)
+    box = managed.ManagedMailbox(
+        Deployment(DEPLOYMENT_ID, team.directory),
+        {},
+        "engine",
+        team.directory,
+        {"managed_graph": True},
+        "fixture",
+    )
+    box.root, box.thread = team.engine, team.engine.thread
+    calls = []
+
+    def start(boundary, params):
+        calls.append(params["clientUserMessageId"])
+        if lost:
+            raise ManagedTransportError("fixture lost reply")
+        return {"turn": {"id": "work-turn"}}
+
+    box.transport = SimpleNamespace(
+        idle_after=lambda thread, boundary: boundary == "original",
+        start_graph_turn=start,
+        admitted_turn=lambda t, u: u == "work-turn",
+    )
+    monkeypatch.setattr(waits, "open_for", lambda *args: {"phase": "armed"})
+    box.graph.finished_turn({"id": "original", "status": "completed"})
+    assert not calls and graph.cursor(team.directory)["current"]["phase"] == "queued"
+    monkeypatch.setattr(waits, "open_for", lambda *args: None)
+    box.graph.finished_turn({"id": "original", "status": "interrupted"})
+    box.receive("@graph")
+    assert not calls
+    box.graph.finished_turn({"id": "original", "status": "completed"})
+    box.receive("@graph")
+    assert len(calls) == 1
+    if lost:
+        assert graph.cursor(team.directory)["blocked"] == "delivery-unknown"
+        return
+    params = {
+        "threadId": box.thread,
+        "turnId": "work-turn",
+        "tool": "harness_graph",
+        "arguments": {"token": calls[0], "outcome": "done", "evidence": "passed"},
+    }
+    assert not box.tool({**params, "threadId": team.review.thread})["success"]
+    assert not box.tool({**params, "turnId": "other"})["success"]
+    assert box.tool(params)["success"]
+    assert not box.tool(params)["success"]
+    assert graph.cursor(team.directory)["current"]["phase"] == "awaiting-turn"
+    box.graph.finished_turn({"id": "work-turn", "status": "completed"})
+    assert graph.cursor(team.directory)["complete"]

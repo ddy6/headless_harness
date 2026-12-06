@@ -3,6 +3,7 @@ import os
 import socket
 import subprocess
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
 import pytest
@@ -10,6 +11,7 @@ import pytest
 from harness import managed_wire as wire
 from harness.managed_policy import RootPermissions, runtime_controls
 from harness.managed_transport import (
+    GraphTurnBusy,
     ManagedRPCError,
     ManagedTransport,
     ManagedTransportError,
@@ -734,6 +736,130 @@ def test_native_turn_seen_before_controller_input_does_not_gain_authority(tmp_pa
     assert broker.writer_for(broker.thread, "unrequested") is None
     broker.item("unrequested", "foreign", {})
     assert not broker.callback("unrequested", "foreign", {})
+
+
+@pytest.fixture
+def graph_boundary(tmp_path):
+    broker = Broker(tmp_path)
+    broker.enroll()
+    boundary = "completed-terminal-turn"
+    broker.turn_start(boundary)
+    broker.event("turn/completed", turn={"id": boundary, "status": "completed"})
+    assert broker.idle_after(broker.thread, boundary)
+    params = {
+        "threadId": broker.thread,
+        "clientUserMessageId": "fixture-assignment",
+        "input": [{"type": "text", "text": "graph assignment"}],
+    }
+    return broker, boundary, params
+
+
+def test_pending_terminal_start_fences_graph_and_other_starts(graph_boundary, monkeypatch):
+    broker, boundary, params = graph_boundary
+    turn_id = "competing-terminal-turn"
+    broker.terminal_request(
+        "turn/start", {"threadId": broker.thread, "input": [{"type": "text", "text": "human"}]}
+    )
+    request_count = len(broker.native)
+    broker.native_reply({"turn": {"id": turn_id}})
+    assert broker.front.messages[-1]["result"]["turn"]["id"] == turn_id
+    assert broker.writer_for(broker.thread, turn_id) is None
+
+    with pytest.raises(GraphTurnBusy):
+        broker.start_graph_turn(boundary, params)
+    with pytest.raises(ManagedRPCError):
+        broker.request("turn/start", params, timeout=0.01)
+    broker.terminal_request("turn/start", params, request_id="second-terminal-start")
+    assert broker.front.messages[-1]["id"] == "second-terminal-start"
+    assert "error" in broker.front.messages[-1]
+    assert len(broker.native) == request_count
+
+    broker.event("turn/started", turn={"id": turn_id})
+    broker.drain_actions()
+    assert broker.writer_for(broker.thread, turn_id) == "terminal"
+    with pytest.raises(GraphTurnBusy):
+        broker.start_graph_turn(boundary, params)
+    assert len(broker.native) == request_count
+
+    original_send = broker._send
+
+    def acknowledge_steer(row):
+        original_send(row)
+        broker.native_reply({"turnId": turn_id})
+
+    monkeypatch.setattr(broker, "_send", acknowledge_steer)
+    steer = {**params, "expectedTurnId": turn_id}
+    assert broker.request("turn/steer", steer, timeout=0.01) == {"turnId": turn_id}
+    assert broker.native[-1]["method"] == "turn/steer"
+    assert broker.native[-1]["params"] == steer
+    assert broker.writer_for(broker.thread, turn_id) == "terminal"
+
+
+def test_graph_reply_reusing_prior_turn_cannot_confirm_delivery(graph_boundary, monkeypatch):
+    broker, boundary, params = graph_boundary
+    request_count = len(broker.native)
+    original_send = broker._send
+
+    def reply_with_prior_turn(row):
+        original_send(row)
+        broker.native_reply({"turn": {"id": boundary}})
+
+    monkeypatch.setattr(broker, "_send", reply_with_prior_turn)
+    with pytest.raises(ManagedTransportError, match="distinct verified turn"):
+        broker.start_graph_turn(boundary, params)
+    broker.drain_actions()
+
+    assert broker.native[request_count:] == [
+        {"id": broker.native[-1]["id"], "method": "turn/start", "params": params}
+    ]
+    assert broker.writer_for(broker.thread, boundary) == "terminal"
+    assert broker.committed == [broker.thread, (broker.thread, boundary, "terminal")]
+
+
+@pytest.mark.parametrize("response_first", [True, False])
+def test_graph_accepts_only_its_own_reply_joined_to_fresh_start(
+    graph_boundary, monkeypatch, response_first
+):
+    broker, boundary, params = graph_boundary
+    request_count = len(broker.native)
+    emitted, awaiting_start = threading.Event(), threading.Event()
+    original_send = broker._send
+    original_wait = broker._state.wait
+
+    def record_send(row):
+        original_send(row)
+        emitted.set()
+
+    def record_wait(timeout=None):
+        awaiting_start.set()
+        return original_wait(timeout)
+
+    monkeypatch.setattr(broker, "_send", record_send)
+    monkeypatch.setattr(broker._state, "wait", record_wait)
+    turn_id = "fresh-graph-turn"
+    reply = {"turn": {"id": turn_id}}
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        submitted = executor.submit(broker.start_graph_turn, boundary, params)
+        assert emitted.wait(2)
+        assert broker.native[request_count:] == [
+            {"id": broker.native[-1]["id"], "method": "turn/start", "params": params}
+        ]
+        if response_first:
+            broker.native_reply(reply)
+            assert awaiting_start.wait(2)
+        else:
+            broker.event("turn/started", turn={"id": turn_id})
+        assert not submitted.done()
+        assert broker.writer_for(broker.thread, turn_id) is None
+        if response_first:
+            broker.event("turn/started", turn={"id": turn_id})
+        else:
+            broker.native_reply(reply)
+        assert submitted.result(timeout=2) == reply
+
+    broker.drain_actions()
+    assert broker.writer_for(broker.thread, turn_id) == "controller"
+    assert broker.committed[-1] == (broker.thread, turn_id, "controller")
 
 
 def test_changed_policy_refuses_input_and_invalidates_existing_grant(tmp_path):

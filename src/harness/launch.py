@@ -59,7 +59,10 @@ def launch(
     managed: bool = False,
     workspace_write: bool = False,
     delegate_mail: bool = False,
+    graph_work: bool = False,
 ) -> dict:
+    if graph_work and not managed:
+        raise ValueError("--graph requires --managed.")
     if workspace_write and not managed:
         raise ValueError("--workspace-write requires --managed.")
     if delegate_mail and not managed:
@@ -114,6 +117,14 @@ def launch(
         # This request is immutable per launch. The managed transport separately
         # verifies the effective native policy before admitting mailbox calls.
         spec["managed_workspace_write"] = workspace_write
+        if graph_work:
+            from . import graph
+
+            if alias not in graph.report(deployment.directory if deployment else None)["seats"]:
+                raise store.StateConflict(
+                    "Apply a private graph that assigns work to this seat first."
+                )
+            spec["managed_graph"] = True
         if delegate_mail and not workspace_write:
             from . import managed_delegation
 
