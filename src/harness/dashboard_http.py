@@ -113,7 +113,8 @@ def server(*, controls=True):
             parts = route.split("/")
             try:
                 if not route:
-                    document = render(teams.inventory(), controls=controls)
+                    report, directories = teams.snapshot()
+                    document = render(report, controls=controls, directories=directories)
                 elif len(parts) == 2 and parts[0] == "usage":
                     report, directories = teams.snapshot()
                     identifier = parts[1]

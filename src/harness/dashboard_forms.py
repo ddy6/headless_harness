@@ -165,9 +165,11 @@ def manage(repo, role=None):
         + _form("team-name", base, _input("name", "Team name", team["team"]), "Preview rename")
         + "</details></article>"
     )
+    from .teams_dashboard import graph_progress
+
     return page(
         team["team"],
-        where + roster + roles_panel + save + rename,
+        where + graph_progress(view["deployment_directory"]) + roster + roles_panel + save + rename,
         back="../../../",
         label="All teams",
     )

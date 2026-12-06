@@ -38,12 +38,22 @@ def workspace(repo):
     if dep is None:
         raise store.StateConflict("This worktree is no longer registered. Refresh Teams.")
     with store.connect(dep.directory, dep.id, readonly=True) as db:
-        other_seats = [
-            row[0]
-            for row in db.execute("SELECT alias FROM lineages WHERE retired=0 ORDER BY alias")
-            if row[0] not in compiled["roots"]
-        ]
-    return {"files": files, "base": base, "raw": raw, "team": compiled, "other_seats": other_seats}
+        launch_states = dict(db.execute(
+            """SELECT l.alias,i.phase FROM lineages l LEFT JOIN launch_intents i
+            ON i.lineage=l.id AND i.epoch=l.epoch WHERE l.retired=0"""
+        ).fetchall())
+    return {
+        "files": files,
+        "base": base,
+        "raw": raw,
+        "team": compiled,
+        "other_seats": sorted(launch_states.keys() - compiled["roots"].keys()),
+        "fresh_seats": {
+            alias for alias in compiled["roots"]
+            if alias not in launch_states or launch_states[alias] == "failed"
+        },
+        "deployment_directory": dep.directory,
+    }
 
 
 def _transform(repo, values, files):
@@ -116,14 +126,15 @@ def _edit(repo, values, dry_run, check_target):
 
 def preview(repo, values):
     op = values.get("op")
-    if op not in _FIELDS or set(values) != _FIELDS[op] | {"op", "base"}:
+    fields = set(values) - {"access"} if op == "terminal" else set(values)
+    if op not in _FIELDS or fields != _FIELDS[op] | {"op", "base"}:
         raise ValueError("The submitted form does not match this dashboard operation.")
     files = _check_base(repo, values)
     intent = {"values": values}
     if op == "terminal":
         from . import dashboard_terminal
 
-        choice = dashboard_terminal.describe(repo, values["alias"])
+        choice = dashboard_terminal.describe(repo, values["alias"], access=values.get("access"))
         if not choice["action"]:
             raise store.StateConflict(
                 choice["reason"] or "Inspect the original seat before opening."

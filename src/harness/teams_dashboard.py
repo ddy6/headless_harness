@@ -32,6 +32,7 @@ button{background:var(--accent);border:0;border-radius:.35rem;color:var(--card);
 .item,.fields{display:flex;gap:1rem;align-items:center;justify-content:space-between}.fields label{flex:1;min-width:0}.item{padding:.55rem 0;border-bottom:1px solid var(--line)}.item form{margin:0}
 details+details,.item+details,h2+details{margin-top:.65rem}article small{display:block;margin-top:.55rem}.manage{margin:.5rem .5rem .2rem 0}
 dd{margin:0 0 .5rem;overflow-wrap:anywhere}dt{font-weight:600}@media(max-width:38rem){.fields{display:grid}}
+.progress{margin-block:1rem;overflow-wrap:anywhere}.progress p{margin:.25rem 0;white-space:pre-wrap}
 """
 _LABELS = {
     "bound-unconfirmed": "Bound · connection unconfirmed",
@@ -46,7 +47,45 @@ _LABELS = {
 }
 
 
-def render(report, *, controls=True):
+def graph_progress(directory):
+    """Render the current private occurrence on demand, including on passive pages."""
+    from . import graph
+
+    try:
+        state = graph.cursor(directory) if directory is not None else None
+        if state is None:
+            label = "Unavailable"
+        elif state["revision"] is None:
+            label = "No plan applied"
+        elif state["complete"]:
+            label = "Complete"
+        elif state["blocked"]:
+            label = "Blocked"
+        elif state["paused"]:
+            label = "Paused"
+        else:
+            current = state["current"]
+            review = current["node"]["kind"] == "review"
+            delivered = "Review in progress" if review else "In progress"
+            label = {
+                "queued": "Awaiting review" if review else "Queued",
+                "reserved": "Awaiting delivery",
+                "delivered": "Delivered to operator" if current["operator"] else delivered,
+                "awaiting-turn": "Awaiting turn completion",
+            }.get(current["phase"], "Needs inspection")
+        fields = ""
+        if state and (current := state["current"]):
+            node = current["node"]
+            fields = (
+                f"<p><strong>{escape(current['seat'])}</strong> · {escape(node['id'])}</p>"
+                f"<p>{escape(node['task'])}</p>"
+            )
+    except (KeyError, TypeError, ValueError):
+        label, fields = "Unavailable", ""
+    return f'<div class="progress"><strong>Graph</strong> · {label}{fields}</div>'
+
+
+def render(report, *, controls=True, directories=None):
     records = report["teams"]
     measured = [team["counts"] for team in records if team["counts"] is not None]
     totals = [
@@ -91,6 +130,8 @@ def render(report, *, controls=True):
                 "</thead><tbody>" + "".join(rows) + "</tbody></table></details>"
             )
             parts.append(f'<p class="meta"><a href="usage/{ident}">View usage</a></p>')
+        if directories is not None:
+            parts.append(graph_progress(directories.get(team["deployment"])))
         if controls and counters is not None:
             configs = team.get("configurations", [])
             for cfg in configs:

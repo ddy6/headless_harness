@@ -8,7 +8,7 @@ from threading import Thread
 from types import SimpleNamespace
 from urllib.request import urlopen
 
-from harness import discovery, presence, store, teams, teams_dashboard
+from harness import discovery, graph, presence, store, teams, teams_dashboard
 from harness.cli import main
 
 
@@ -124,7 +124,9 @@ def test_local_dashboard_refresh_and_usage(tmp_path, monkeypatch, capsys):
     try:
         with urlopen(url, timeout=3) as page:
             html = page.read().decode()
-            assert "Root details" in html and f"usage/{dep.id}" in html
+            assert (
+                "Root details" in html and f"usage/{dep.id}" in html and "No plan applied" in html
+            )
             assert page.headers["Cache-Control"] == "no-store"
             assert page.headers["Referrer-Policy"] == "same-origin"
         with urlopen(url + "usage/" + dep.id, timeout=3) as page:
@@ -164,3 +166,47 @@ def test_unknown_worktree_is_partial(tmp_path, monkeypatch, capsys):
     assert team["coverage"] == "partial"
     assert team["counts"]["unknown"] == 1
     assert team["counts"]["configured"] == 2
+
+
+def test_progress_tracks_private_occurrence_without_exposing_delivery_or_evidence(tmp_path):
+    directory = tmp_path / "private"
+    directory.mkdir(mode=0o700)
+    progress = teams_dashboard.graph_progress
+    assert "No plan applied" in progress(directory) and not list(directory.iterdir())
+    assert "Unavailable" in progress(None)
+    review = {"id": "verify", "kind": "review", "seat": "review", "task": "Check A < B."}
+    plan = {"schema": 1, "slices": [{"id": "pilot", "nodes": [review]}]}
+    graph.apply(directory, plan, expected_revision=None)
+    panel = progress(directory)
+    assert "Awaiting review" in panel and "<strong>review</strong>" in panel
+    assert "Check A &lt; B." in panel
+    graph.pause(directory, evidence="PRIVATE-PAUSE")
+    assert "Paused" in progress(directory)
+    graph.resume(directory, evidence="PRIVATE-RESUME")
+    scope = {"seat": "review", "lineage": "test-lineage", "epoch": 1}
+    token = graph.reserve(directory, boundary="boundary", **scope)["token"]
+    assert "Awaiting delivery" in progress(directory)
+    graph.delivery(directory, token=token, disposition="delivered", native_turn="private-turn")
+    assert "Review in progress" in progress(directory)
+    graph.complete(
+        directory,
+        token=token,
+        outcome="approve",
+        evidence="PRIVATE-RESULT",
+        native_turn="private-turn",
+        **scope,
+    )
+    panel = progress(directory)
+    assert "Awaiting turn completion" in panel
+    assert all(value not in panel for value in (token, "test-lineage", "private-turn", "PRIVATE"))
+    graph.end_turn(
+        directory,
+        token=token,
+        native_turn="private-turn",
+        lineage="test-lineage",
+        epoch=1,
+        status="completed",
+    )
+    assert "Complete" in progress(directory) and review["id"] not in progress(directory)
+    (directory / graph.DATABASE).write_bytes(b"broken")
+    assert "Unavailable" in progress(directory)
