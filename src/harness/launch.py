@@ -258,6 +258,7 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
     transitions = []
     held = []
     settings = {}
+    startup_issues = {}
     if deploy:
         with store.connect(deploy.directory, deploy.id, readonly=True) as db:
             if seat is None:
@@ -269,6 +270,19 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
                 for r in db.execute("SELECT * FROM observed_settings")
             }
             rows = {r["alias"]: r for r in store.seats(db)}
+            for row in rows.values():
+                if (
+                    row["launch_state"] == "attempted"
+                    and row["spec"]
+                    and "managed_workspace_write" in row["spec"]
+                ):
+                    issue = db.execute(
+                        """SELECT detail FROM events WHERE lineage=? AND epoch=?
+                        AND kind='managed-startup-refused' ORDER BY seq DESC LIMIT 1""",
+                        (row["lineage"], row["epoch"]),
+                    ).fetchone()
+                    if issue:
+                        startup_issues[row["alias"]] = json.loads(issue["detail"])["reason"]
             fork_threads = {
                 row["lineage"]: json.loads(row["receipt"])["thread"]
                 for row in db.execute(
@@ -323,6 +337,11 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
         if current and current["phase"] == "parked":
             next_action = (
                 "Inspect the parked handoff and any pending successor before reconnecting."
+            )
+        if alias in startup_issues:
+            next_action = (
+                f"Managed startup issue: {startup_issues[alias]}. "
+                "The seat remains held. Inspect the original terminal."
             )
         roots[alias] = {
             "alias": alias,

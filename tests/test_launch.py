@@ -327,6 +327,28 @@ def test_interrupted_before_exec_remains_inspectable_and_occupied(project, monke
     assert (row["epoch"], row["launch_state"], row["binding"]) == (1, "reserved", "unverified")
 
 
+def test_managed_startup_diagnostic_is_visible_without_releasing_the_seat(
+    project, monkeypatch, capsys
+):
+    from harness import managed
+
+    monkeypatch.setattr(os, "isatty", lambda _: True)
+    monkeypatch.setattr(managed, "availability", lambda report: None)
+
+    def refuse(deployment, reservation, alias, path, spec, argv):
+        box = managed.ManagedMailbox(deployment, reservation, alias, path, spec, "fixture")
+        box.startup_issue("terminal setting mismatch (model)")
+        raise store.UnresolvedEffect("Original terminal is held")
+
+    monkeypatch.setattr(managed, "run", refuse)
+    assert main(["launch", "engine", "--managed", "--json"]) != 0
+    capsys.readouterr()
+    assert main(["status", "engine", "--json"]) == 0
+    row = json.loads(capsys.readouterr().out)["seat"]
+    assert row["launch_state"] == "attempted" and row["binding"] == "unverified"
+    assert "terminal setting mismatch (model)" in row["next_action"]
+
+
 def test_unavailable_cli_can_preview_but_cannot_reserve(project, monkeypatch, capsys):
     monkeypatch.setattr(
         launch.host,

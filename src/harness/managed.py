@@ -158,6 +158,21 @@ class ManagedMailbox:
     def connect(self):
         return store.connect(self.deployment.directory, self.deployment.id)
 
+    def startup_issue(self, reason):
+        lineage, epoch = self.reservation["lineage"], self.reservation["epoch"]
+        try:
+            with self.connect() as db, store.transaction(db):
+                pending = db.execute(
+                    """SELECT 1 FROM launch_intents WHERE id=? AND lineage=? AND epoch=?
+                    AND phase='attempted'""",
+                    (self.reservation["intent"], lineage, epoch),
+                ).fetchone()
+                if pending:
+                    store.event(db, "managed-startup-refused", lineage, epoch, {"reason": reason})
+        except (OSError, ValueError, sqlite3.Error):
+            # Diagnostics do not decide enrollment or release a reservation.
+            return
+
     def started(self, result):
         thread = result.get("thread") or {}
         if (
@@ -714,6 +729,9 @@ def _run_session(deployment, reservation, alias, worktree, spec, argv, previous)
                 on_admitted=mailbox.admitted,
                 root_permissions=mailbox.permissions,
                 usage_enabled=mailbox._usage_timing_open,
+                on_startup_issue=mailbox.startup_issue
+                if not previous and not spec.get("fork")
+                else None,
                 **options,
             )
         )

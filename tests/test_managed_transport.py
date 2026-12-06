@@ -928,6 +928,66 @@ def test_opted_in_usage_uses_receipt_order_even_when_callbacks_wait(tmp_path, mo
     assert set(broker.front.messages[-1]) == {"method", "params"}
 
 
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [
+        ("approvalPolicy", "terminal setting mismatch (approvalPolicy)"),
+        ("private-field-name", "unrecognized terminal field"),
+    ],
+)
+def test_first_local_refusal_records_only_its_bounded_reason(tmp_path, key, expected):
+    issues = []
+    broker = Broker(tmp_path, on_startup_issue=issues.append)
+    broker.enroll()
+    params = {"threadId": broker.thread, "input": [], key: "private-value"}
+    broker.terminal_request("turn/start", params)
+    broker.terminal_request("turn/start", params)
+    broker.drain_actions()
+    assert issues == [expected]
+    assert [row["method"] for row in broker.native] == ["thread/start"]
+
+
+def test_native_first_turn_refusal_records_only_its_code(tmp_path):
+    issues = []
+    broker = Broker(tmp_path, on_startup_issue=issues.append)
+    broker.enroll()
+    broker.terminal_request("turn/start", {"threadId": broker.thread, "input": []})
+    broker._handle_server(
+        {"id": broker.native[-1]["id"], "error": {"code": -32600, "message": "private error"}}
+    )
+    broker.drain_actions()
+    assert issues == ["native refusal (-32600)"]
+
+
+@pytest.mark.parametrize(
+    ("provider", "selection", "accepted"),
+    [
+        ("openai", "standard", True),
+        ("openai", None, True),
+        ("openai", "daybreakBlue", False),
+        ("openai", "daybreakRed", False),
+        ("openai", "unknown", False),
+        ("custom", "standard", False),
+    ],
+)
+def test_managed_openai_turn_preserves_only_explicit_standard_selection(
+    tmp_path, provider, selection, accepted
+):
+    broker = Broker(tmp_path)
+    broker.terminal_request("thread/start", {})
+    broker.native_reply(broker.start_result() | {"modelProvider": provider})
+    broker.drain_actions()
+    params = {"threadId": broker.thread, "input": [], "cyberAccessProgram": selection}
+    broker.terminal_request("turn/start", params)
+    if accepted:
+        expected = params if selection else {"threadId": broker.thread, "input": []}
+        assert broker.native[-1]["method"] == "turn/start"
+        assert broker.native[-1]["params"] == expected
+    else:
+        assert [row["method"] for row in broker.native] == ["thread/start"]
+        assert "error" in broker.front.messages[-1]
+
+
 def test_changed_policy_refuses_input_and_invalidates_existing_grant(tmp_path):
     broker = Broker(tmp_path)
     broker.enroll()

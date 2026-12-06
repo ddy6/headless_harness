@@ -107,7 +107,8 @@ class ManagedTransportError(RuntimeError):
 class ManagedRPCError(ManagedTransportError):
     """A matched negative response from the native process or local precheck."""
 
-    def __init__(self, method, error, params=None):
+    def __init__(self, method, error, params=None, *, refusal=None):
+        self.refusal = refusal
         raw_code = error.get("code")
         self.code = raw_code if type(raw_code) is int else None
         expected = (params or {}).get("expectedTurnId")
@@ -335,6 +336,7 @@ class ManagedTransport:
         settings=(),
         root_permissions=None,
         usage_enabled=None,
+        on_startup_issue=None,
     ):
         if not Path(codex).is_absolute() or not Path(worktree).is_absolute():
             raise ValueError("Managed Codex executable and worktree must be absolute")
@@ -356,6 +358,7 @@ class ManagedTransport:
         self.on_tool, self.on_event, self.on_admitted = on_tool, on_event, on_admitted
         self.on_child_tool = on_child_tool
         self._usage_enabled = usage_enabled
+        self._startup_issue_handler = on_startup_issue
         self._usage_clock_closed = False
         self._usage_end = None
         self.lifetime = object()
@@ -1110,6 +1113,15 @@ class ManagedTransport:
             }
         )
 
+    def _startup_issue(self, reason):
+        # At most one diagnostic per new terminal. The callback only receives
+        # a broker-defined reason, never frontend values or native error text.
+        with self._state:
+            handler = self._startup_issue_handler
+            self._startup_issue_handler = None
+        if handler is not None:
+            self._schedule(handler, reason)
+
     def _handle_front(self, front, message):
         request_id, method = message.get("id"), message.get("method")
         params = message.get("params", {})
@@ -1207,7 +1219,9 @@ class ManagedTransport:
         elif method in {"turn/start", "turn/steer", "turn/interrupt"}:
             try:
                 params = self._turn_params(method, params)
-            except ManagedRPCError:
+            except ManagedRPCError as error:
+                if method == "turn/start":
+                    self._startup_issue(error.refusal or "terminal grant unavailable")
                 self._refuse(front, request_id)
                 return
         elif method not in _GLOBAL_READS and not (
@@ -1225,11 +1239,14 @@ class ManagedTransport:
         ):
             if method in _POLICY_METHODS:
                 self._revoke()
+                self._startup_issue(f"terminal policy request refused ({method})")
             self._refuse(front, request_id)
             return
         try:
             self._submit(_Request(method, params, "terminal", request_id, front))
         except ManagedRPCError:
+            if method == "turn/start":
+                self._startup_issue("terminal submission unavailable")
             self._refuse(front, request_id)
 
     def _model_selection(self, params):
@@ -1262,6 +1279,15 @@ class ManagedTransport:
 
     def _turn_params(self, method, params):
         allowed = set(_TURN_INPUT)
+        # The OpenAI TUI can explicitly select standard treatment on ordinary
+        # turns. Preserve that choice on the native request, including when
+        # omission could select a different account default.
+        if (
+            method == "turn/start"
+            and self._scope.get("modelProvider") == "openai"
+            and params.get("cyberAccessProgram") == "standard"
+        ):
+            allowed.add("cyberAccessProgram")
         if method == "turn/steer":
             allowed.add("expectedTurnId")
         elif method == "turn/interrupt":
@@ -1275,11 +1301,11 @@ class ManagedTransport:
             "model": self._scope.get("model"),
             "effort": self._scope.get("reasoningEffort"),
         }
-        if (
-            not self._started
-            or self._thread is None
-            or params.get("threadId") != self._thread
-            or any(
+        if not self._started or self._thread is None or params.get("threadId") != self._thread:
+            self._revoke()
+            raise ManagedRPCError(method, {"code": -32000}, refusal="terminal thread mismatch")
+        for key, value in params.items():
+            if (
                 key not in allowed
                 and value is not None
                 and not (
@@ -1302,11 +1328,19 @@ class ManagedTransport:
                         )
                     )
                 )
-                for key, value in params.items()
-            )
-        ):
-            self._revoke()
-            raise ManagedRPCError(method, {"code": -32000})
+            ):
+                self._revoke()
+                known = (
+                    comparable.keys()
+                    | _DEFAULT_TURN_FIELDS
+                    | {"collaborationMode", "turnTrigger", "cyberAccessProgram"}
+                )
+                reason = (
+                    f"terminal setting mismatch ({key})"
+                    if key in known
+                    else "unrecognized terminal field"
+                )
+                raise ManagedRPCError(method, {"code": -32000}, refusal=reason)
         if method != "turn/interrupt" and not self._grants:
             raise ManagedRPCError(method, {"code": -32000})
         return {key: value for key, value in params.items() if key in allowed}
@@ -1462,6 +1496,8 @@ class ManagedTransport:
             request.reply = reply
         delivered = True
         if request.front is not None:
+            if request.method == "thread/start" and "error" in reply:
+                self._startup_issue("native thread start refused")
             if request.method in {"thread/start", "thread/resume"} and "result" in reply:
                 self._schedule(self._finish_start, request, reply["result"])
             else:
@@ -1469,6 +1505,15 @@ class ManagedTransport:
         with self._state:
             if request.method == "turn/start":
                 self._turn_opening = None
+                if request.front is not None and self._startup_issue_handler is not None:
+                    if "error" in reply:
+                        code = reply["error"].get("code")
+                        reason = (
+                            f"native refusal ({code})" if type(code) is int else "native refusal"
+                        )
+                        self._startup_issue(reason)
+                    else:
+                        self._startup_issue_handler = None
                 result = reply.get("result")
                 if delivered and isinstance(result, dict):
                     turn_id = result.get("turn", {}).get("id")
@@ -1483,6 +1528,7 @@ class ManagedTransport:
             self._on_started(result)
         except Exception:
             self._revoke()
+            self._startup_issue("native thread enrollment failed")
             self._refuse(request.front, request.frontend_id)
             return
         self._started = True
@@ -1529,6 +1575,7 @@ class ManagedTransport:
                     or not _identifier(settings.get("effort"))
                 ):
                     self._revoke()
+                    self._startup_issue("native settings changed outside the verified scope")
                 else:
                     self._scope.update(
                         model=settings["model"], reasoningEffort=settings.get("effort")
