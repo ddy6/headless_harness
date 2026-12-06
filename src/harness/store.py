@@ -390,35 +390,39 @@ def launch_attempt(db, reservation: dict) -> None:
 
 
 def reserve_effect(db, effect_id: str, lineage: str, epoch: int, kind: str, request: dict) -> None:
+    with transaction(db):
+        reserve_effect_in_transaction(db, effect_id, lineage, epoch, kind, request)
+
+
+def reserve_effect_in_transaction(db, effect_id, lineage, epoch, kind, request):
+    if not db.in_transaction:
+        raise StateConflict("Reserving an external effect requires a transaction.")
     if not effect_id.strip() or not kind.strip():
         raise ValueError("An external attempt requires an effect ID and kind.")
     checksum = fingerprint(encoded(request))
-    with transaction(db):
-        _owner(db, lineage, epoch)
-        phase = db.execute(
-            "SELECT phase FROM generations WHERE lineage=? AND epoch=?", (lineage, epoch)
-        ).fetchone()
-        if phase is None or phase["phase"] not in {"reserved", "active"}:
-            raise StateConflict("A parked or superseded generation cannot reserve a new effect.")
-        old = db.execute("SELECT * FROM effects WHERE id=?", (effect_id,)).fetchone()
-        if old is not None:
-            if (old["lineage"], old["epoch"], old["kind"], old["request_hash"]) != (
-                lineage,
-                epoch,
-                kind,
-                checksum,
-            ):
-                raise StateConflict("Effect identity is already bound to a different operation.")
-            if old["status"] == "unknown":
-                raise UnresolvedEffect(
-                    "This effect has been reserved. Reconcile its original outcome."
-                )
-            raise StateConflict("The effect already has a terminal disposition.")
-        db.execute(
-            "INSERT INTO effects VALUES(?,?,?,?,?,'unknown',NULL)",
-            (effect_id, lineage, epoch, kind, checksum),
-        )
-        event(db, "effect-reserved", lineage, epoch, {"id": effect_id, "kind": kind})
+    _owner(db, lineage, epoch)
+    phase = db.execute(
+        "SELECT phase FROM generations WHERE lineage=? AND epoch=?", (lineage, epoch)
+    ).fetchone()
+    if phase is None or phase["phase"] not in {"reserved", "active"}:
+        raise StateConflict("A parked or superseded generation cannot reserve a new effect.")
+    old = db.execute("SELECT * FROM effects WHERE id=?", (effect_id,)).fetchone()
+    if old is not None:
+        if (old["lineage"], old["epoch"], old["kind"], old["request_hash"]) != (
+            lineage,
+            epoch,
+            kind,
+            checksum,
+        ):
+            raise StateConflict("Effect identity is already bound to a different operation.")
+        if old["status"] == "unknown":
+            raise UnresolvedEffect("This effect has been reserved. Reconcile its original outcome.")
+        raise StateConflict("The effect already has a terminal disposition.")
+    db.execute(
+        "INSERT INTO effects VALUES(?,?,?,?,?,'unknown',NULL)",
+        (effect_id, lineage, epoch, kind, checksum),
+    )
+    event(db, "effect-reserved", lineage, epoch, {"id": effect_id, "kind": kind})
 
 
 def record_effect(db, effect_id: str, lineage: str, epoch: int, status: str, receipt: dict) -> None:

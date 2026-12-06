@@ -689,6 +689,11 @@ def render(payload: dict, machine: bool) -> None:
                 f"Model: {row['model']}   Effort: {row['effort']} ({row['settings_source']})",
                 file=stream,
             )
+        if fork := row.get("fork"):
+            print(
+                f"Fork {fork['state']} from {fork['source']} through turn {fork['turn']}.",
+                file=stream,
+            )
         if "mail_channel" in row:
             print(f"Managed mail channel: {row['mail_channel']}", file=stream)
         if "workspace_access" in row:

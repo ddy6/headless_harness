@@ -1,6 +1,7 @@
 """Resolve a seat and hand its original terminal to the installed Codex executable."""
 
 import hashlib
+import json
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -252,6 +253,7 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
     rows = {}
     children = {}
     uncertain = {}
+    fork_threads = {}
     pending_waits = []
     transitions = []
     held = []
@@ -267,6 +269,12 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
                 for r in db.execute("SELECT * FROM observed_settings")
             }
             rows = {r["alias"]: r for r in store.seats(db)}
+            fork_threads = {
+                row["lineage"]: json.loads(row["receipt"])["thread"]
+                for row in db.execute(
+                    "SELECT lineage,receipt FROM effects WHERE kind='native-fork' AND status='confirmed'"
+                )
+            }
             for child in db.execute(
                 "SELECT * FROM child_bindings ORDER BY lineage,epoch,slot,ordinal"
             ):
@@ -337,6 +345,26 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
             "unresolved_effect_count": uncertain.get(current["lineage"], 0) if current else 0,
             "next_action": next_action,
         }
+        if current and requested.get("fork"):
+            origin = requested["fork"]
+            thread = fork_threads.get(current["lineage"])
+            stage = "adopted"
+            if current["phase"] == "reserved":
+                stage = "pending-adoption" if thread else "unresolved"
+                roots[alias]["next_action"] = (
+                    f"Open harness resume {alias} --managed."
+                    if thread
+                    else f"Run harness root branch {origin['alias']} --as {alias} --recover."
+                )
+            roots[alias]["fork"] = {
+                "source": origin["alias"],
+                "source_thread": origin["thread"],
+                "source_lineage": origin["lineage"],
+                "source_epoch": origin["epoch"],
+                "turn": origin["turn"],
+                "thread": thread,
+                "state": stage,
+            }
         if current and (
             "managed_workspace_write" in requested
             or (current.get("endpoint") or "").startswith("managed-mail:")
@@ -406,7 +434,8 @@ def resume_managed(repo, alias, *, prompt=None):
         raise store.StateConflict("Register this deployment before resuming a managed seat.")
     with store.connect(deployment.directory, deployment.id, readonly=True) as db:
         row = next((r for r in store.seats(db) if r["alias"] == alias), None)
-    if (
+    pending_fork = row and row["phase"] == "reserved" and (row["spec"] or {}).get("fork")
+    if not pending_fork and (
         not row
         or row["phase"] != "active"
         or not (row["endpoint"] or "").startswith(managed.ENDPOINT_PREFIX)
@@ -417,8 +446,23 @@ def resume_managed(repo, alias, *, prompt=None):
     if problem or not os.isatty(0) or not os.isatty(1):
         raise LaunchUnavailable(problem or "Resume this seat at an interactive terminal.")
     path = Path(row["worktree"]).resolve(strict=True)
-    if discover(path).common_dir != repo.common_dir:
-        raise store.StateConflict("The original managed worktree moved to another deployment.")
+    selected = discover(path)
+    if selected.worktree != path or selected.common_dir != repo.common_dir:
+        raise store.StateConflict(
+            "The original managed worktree no longer matches this deployment."
+        )
+    if pending_fork:
+        if prompt is not None:
+            raise ValueError("First adopt the pending branch with its pinned startup instructions.")
+        spec = row["spec"]
+        revisions = {spec["role"]: spec["role_revision"]}
+        revisions.update({s["role"]: s["role_revision"] for s in spec["slots"].values()})
+        paths = {
+            r: deployment.directory / "role-snapshots" / revision / (r + ".md")
+            for r, revision in revisions.items()
+        }
+        argv = host.launch_argv(report["cli_path"], path, spec, paths, alias=alias)
+        return managed.run(deployment, row, alias, path, spec, argv)
     previous = mail.Root(row["lineage"], row["epoch"], row["native_thread"])
     argv = [
         report["cli_path"],

@@ -10,7 +10,7 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from . import dispatch, mail, store
@@ -614,6 +614,24 @@ def _resume_settings(deployment, previous, defaults, *, binding):
     return (row["model"], row["effort"]) if row["model"] is not None else defaults
 
 
+@contextmanager
+def seat_lock(directory, lineage):
+    store.private_dir(directory)
+    fd = os.open(
+        directory / f"managed-{lineage}.lock", os.O_NOFOLLOW | os.O_RDWR | os.O_CREAT, 0o600
+    )
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise store.StateConflict(
+                "The original managed terminal still owns this seat."
+            ) from error
+        yield
+    finally:
+        os.close(fd)
+
+
 def _run_session(deployment, reservation, alias, worktree, spec, argv, previous):
     from .managed_transport import ManagedTransport
 
@@ -628,16 +646,14 @@ def _run_session(deployment, reservation, alias, worktree, spec, argv, previous)
         worktree, reservation, spec, control_dirs=control_dirs
     )
     with ExitStack() as stack:
-        store.private_dir(deployment.directory)
-        lock_path = deployment.directory / f"managed-{reservation['lineage']}.lock"
-        fd = os.open(lock_path, os.O_NOFOLLOW | os.O_RDWR | os.O_CREAT, 0o600)
-        stack.callback(os.close, fd)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise store.StateConflict(
-                "The original managed terminal still owns this seat."
-            ) from error
+        stack.enter_context(seat_lock(deployment.directory, reservation["lineage"]))
+        resume_id = previous.thread if previous else None
+        if spec.get("fork") and previous is None:
+            from .forks import claim_adoption
+
+            with store.connect(deployment.directory, deployment.id) as db:
+                reservation, resume_id = claim_adoption(db, reservation)
+            argv = [argv[0], "resume", *argv[1:-2], resume_id, "--", argv[-1]]
         settings = spec["model"], spec["effort"]
         if previous:
             settings = _resume_settings(
@@ -701,6 +717,18 @@ def _run_session(deployment, reservation, alias, worktree, spec, argv, previous)
                 **options,
             )
         )
+        if spec.get("fork") and previous is None:
+            from . import fork_native
+
+            origin = spec["fork"]
+            try:
+                fork_native.verify_destination(
+                    transport, origin["thread"], origin["turn"], origin["tag"], spec, resume_id
+                )
+            except fork_native.NativeForkError as error:
+                raise store.UnresolvedEffect(
+                    f"First adoption requires the unused fork at the saved cutoff. {error}"
+                ) from error
         mailbox.transport = transport
         tools = [spec_tool]
         if mailbox.job_returns is not None:
@@ -717,7 +745,7 @@ def _run_session(deployment, reservation, alias, worktree, spec, argv, previous)
         worker = threading.Thread(target=_listen, args=(mailbox, listener, reader), daemon=True)
         worker.start()
         try:
-            extra = {"resume_thread_id": previous.thread} if previous else {}
+            extra = {"resume_thread_id": resume_id} if resume_id else {}
             code = transport.run_new_tui(
                 argv=argv,
                 start_params={

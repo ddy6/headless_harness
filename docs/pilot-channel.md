@@ -63,3 +63,6 @@ The hourly rate divides matched root and verified-child tokens by observed conne
 The private store retains daily aggregates for 30 days, with separate caps of 256 tracked threads and 256 managed seats by default. Set the bounds with `harness usage enable --retention-days 7 --max-threads 64`. Reports omit expired days. The next recording write removes expired rows. `harness usage disable` stops collection and keeps retained observations available. Enabling timed collection preserves historical token counts. Dev9 and dev11 read the token counts. Timed observations begin with dev12.
 
 Use `harness usage dashboard --to /private/path/team.html --open` to view a snapshot in your browser. Choose a fresh output filename. Add `--seat engine` to focus on a root or `--compare-worktree /path/to/another/team` to include another deployment. The HTML file works offline and contains the selected statistics.
+
+
+The pilot also supports branching a connected managed root with `harness root branch engine --as experiment`. A branch can use another role and a linked Git worktree. [CLI examples and recovery](prototype.md#branch-a-managed-root)

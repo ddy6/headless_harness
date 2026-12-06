@@ -252,6 +252,12 @@ def launch_argv(
             "reviewer binding is unverified, retain the original job handle, leave the guarded WAIT "
             "unassigned and report manual return to the operator. On manual return inspect the original handle first."
         )
+    if spec.get("fork"):
+        return_guidance += (
+            " This is the first turn of a separate Harness lineage. Treat the copied conversation"
+            " as history. Use this seat's pinned role, fresh children and current operator grants."
+            " The source retains ownership of its jobs, handles, mail and return assignments."
+        )
     guidance = _STARTUP.format(
         native_role_guidance=native_role_guidance, return_guidance=return_guidance
     )

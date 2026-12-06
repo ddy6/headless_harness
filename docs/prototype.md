@@ -80,3 +80,21 @@ On macOS with Codex 0.173.0, `harness launch engine --managed --automatic-return
 The reviewer checks the original parent after the due time. A competing human turn or withdrawal before dispatch prevents the wake. An unknown send stays recorded for reconciliation. Reconnecting preserves pending work and its handle reference.
 
 On a guarded return, the root polls its original handle first, then calls `harness_wait` with action `report`, the cycle, the handle as a string, and the observed status. A successful report closes that WAIT and makes its reviewer available for another job. The ledger labels the inspection `parent-reported`. A missing report, mismatched handle, or unconfirmed return leaves the WAIT open. Status `running` records that the job was still running when inspected.
+
+
+## Branch a managed root
+
+On the qualified macOS Codex 0.173.0 host, start from a second terminal in the initialized deployment. Supply a fresh seat alias. The source can continue working.
+
+```sh
+harness root branch engine --as experiment --dry-run
+harness root branch engine --as experiment --at <completed-turn-id> --no-launch
+harness status experiment
+harness resume experiment --managed
+```
+
+Replace `<completed-turn-id>` with the ID from the preview, or omit `--at` to select the most recent completed turn at execution. Codex copies the conversation through that turn. Harness checks the native parent and the latest copied turn without storing messages. Without `--no-launch`, an interactive command opens the destination immediately. Outside an interactive terminal the command leaves the branch pending for a later managed resume.
+
+A configured destination alias uses its configured role and worktree. An unconfigured alias defaults to the source role and worktree. Supply `--role <root-role>` or `--worktree /path/to/linked/worktree` to override those defaults. Harness pins the destination instructions in deployment state. The command leaves tracked project configuration untouched. The destination uses the read-only managed permission profile and on-request approvals. Its first interactive turn verifies its own binding and starts the children assigned by its role. Previously approved role routes then apply to its new identity. The source keeps its children, jobs, waits, mail and grants. An inherited native goal is cleared on the new thread before adoption.
+
+If the creation response is interrupted, inspect `harness status experiment` and run `harness root branch engine --as experiment --recover --no-launch`. Add `--candidate <native-thread-id>` to check a known candidate. Once a native creation may have been submitted, recovery checks persisted origin, tag and history before confirming an existing thread. An ambiguous result or a goal found during cold recovery stays held for operator inspection. Keep the pending thread unused until first adoption so its cutoff can still be verified.

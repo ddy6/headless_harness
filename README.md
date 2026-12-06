@@ -86,6 +86,9 @@ The development CLI includes an opt-in managed root mailbox for Codex 0.173.0 on
 
 Use `harness status review` to inspect the recorded channel and `harness resume review --managed` to reconnect the same thread. Submit a prompt in Codex to verify the new terminal connection. You can also supply that first turn with `--prompt`. A repeated claim by that root recovers its original claim ID. The shipped v0.0.2 launcher and the default development launch remain operator-controlled. For one-shot job returns on a new read-only managed seat, add `--automatic-return`. The returned root polls the original handle and reports the result to release its reviewer. [Managed returns](docs/prototype.md#return-to-a-running-job) To let a pinned startup handler read and acknowledge claims assigned by its root, add `--delegate-mail` to the managed launch. [Delegated mail](docs/prototype.md#delegate-to-an-existing-startup-mail-handler)
 
+To branch a connected managed root at its latest completed turn, run `harness root branch engine --as experiment` in another terminal. The new seat gets its own lineage and role assignment. Use `--dry-run` to see the selected turn. [Branching and recovery](docs/prototype.md#branch-a-managed-root)
+
+
 `harness peers` lists adopted roots, and `harness peers --from engine` shows the
 directional routes from an adopted engine seat. `harness inbox list [seat] --json`
 shows envelope metadata and claim status. Bodies stay in private deployment

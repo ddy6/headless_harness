@@ -7,6 +7,20 @@ from .install import InstallConflict
 
 
 def register(commands, roles, roots, output_flag):
+    branch = roots.add_parser("branch", help="fork a managed root at a completed turn")
+    branch.add_argument("name", help="source seat")
+    branch.add_argument("--as", dest="destination", required=True, help="new seat name")
+    branch.add_argument("--at", help="inclusive source turn (defaults to latest completed)")
+    branch.add_argument("--role", help="configured destination root role")
+    branch.add_argument("--worktree", help="existing destination worktree in the same deployment")
+    branch.add_argument("--dry-run", action="store_true", help="preview the resolved cutoff")
+    branch.add_argument(
+        "--no-launch", action="store_true", help="leave the new seat pending adoption"
+    )
+    branch.add_argument("--recover", action="store_true", help="reconcile the reserved fork")
+    branch.add_argument("--candidate", help="native thread ID to check during recovery")
+    output_flag(branch)
+
     def edit(subparsers, action):
         p = subparsers.add_parser(action)
         p.add_argument("name")
@@ -130,6 +144,10 @@ def run(repo, args, *, native=None):
                 raise ValueError("Choose a configured root role.")
             return {"result": role["slots"]}
     if args.command == "root":
+        if args.action == "branch":
+            from .forks import branch
+
+            return branch(repo, args)
         if getattr(args, "new_lineage", False):
             if not deploy:
                 raise InstallConflict("No retired seat in this deployment.")
