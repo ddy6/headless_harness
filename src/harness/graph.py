@@ -463,7 +463,7 @@ def reserve(directory, *, seat, lineage=None, epoch=None, boundary=None, operato
             ).fetchone()
         ):
             return None
-        token = secrets.token_urlsafe(24)
+        token = "g_" + secrets.token_urlsafe(24)
         db.execute(
             """UPDATE occurrences SET phase='reserved',token=?,lineage=?,epoch=?,boundary=?,
             operator=? WHERE id=?""",

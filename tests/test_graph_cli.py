@@ -239,6 +239,9 @@ def test_managed_delivery_reconcile_requires_and_records_exact_native_turn(
     from harness.discovery import deployment_for, discover
 
     deployment = deployment_for(discover(project))
+    # A URL-safe random suffix can begin with a dash. The full token must still
+    # work as a positional argument alongside options in a recovery command.
+    monkeypatch.setattr(graph.secrets, "token_urlsafe", lambda _: "--random-suffix")
     claim = graph.reserve(
         deployment.directory,
         seat="engine",
