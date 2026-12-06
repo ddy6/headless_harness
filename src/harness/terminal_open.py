@@ -67,16 +67,21 @@ def dispatch(args):
     )
 
 
-def _paths(deployment, alias):
+def _paths(deployment, alias, *, create=True):
     if not isinstance(alias, str) or not _ALIAS.fullmatch(alias):
         raise ValueError("Choose a valid seat alias.")
     store.private_dir(deployment.directory)
-    family = deployment.directory / "terminal-open"
-    family.mkdir(mode=0o700, exist_ok=True)
-    store.private_dir(family)
-    directory = family / alias
-    directory.mkdir(mode=0o700, exist_ok=True)
-    store.private_dir(directory)
+    directory = deployment.directory
+    for name in ("terminal-open", alias):
+        directory /= name
+        if create:
+            directory.mkdir(mode=0o700, exist_ok=True)
+        try:
+            store.private_dir(directory)
+        except FileNotFoundError:
+            if create:
+                raise
+            return None
     return directory
 
 
@@ -135,14 +140,21 @@ def _write(path, value):
 
 
 @contextmanager
-def _operation(path):
+def _operation(path, *, wait=False):
     fd = os.open(path, os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDWR | os.O_CREAT, 0o600)
     try:
         _private_file(os.fstat(fd))
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise store.StateConflict("Another opener already owns this seat operation.") from error
+        deadline = time.monotonic() + _TIMEOUT if wait else 0
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as error:
+                if not wait or time.monotonic() >= deadline:
+                    raise store.StateConflict(
+                        "Another opener already owns this seat operation."
+                    ) from error
+                time.sleep(0.02)
         yield
     finally:
         os.close(fd)
@@ -164,7 +176,7 @@ def _locked(path):
         os.close(fd)
 
 
-def _ledger(deployment, alias):
+def _opener_ledger(deployment, alias, *, history):
     with store.connect(deployment.directory, deployment.id, readonly=True) as db:
         row = next((r for r in store.seats(db) if r["alias"] == alias), None)
         if row and row["phase"] == "reserved" and (row["spec"] or {}).get("fork"):
@@ -174,7 +186,13 @@ def _ledger(deployment, alias):
             if proof and proof["status"] == "confirmed" and proof["phase"] == "attempted":
                 value = json.loads(proof["receipt"])
                 row["pending_fork_thread"] = value.get("thread")
-        return row
+        from .launch import open_history
+
+        return row, open_history(db, alias) if history else None
+
+
+def _ledger(deployment, alias):
+    return _opener_ledger(deployment, alias, history=False)[0]
 
 
 def _generation(row):
@@ -284,7 +302,14 @@ class _Tmux:
             raise store.UnresolvedEffect("tmux could not verify the recorded seat terminal.")
         return _pane(result.stdout)
 
-    def attach(self, pane, session):
+    def attached(self, pane):
+        result = self._query("display-message", "-p", "-t", pane["pane_id"], "#{session_attached}")
+        count = result.stdout.strip()
+        if result.returncode or not re.fullmatch(r"[0-9]+", count):
+            raise store.UnresolvedEffect("tmux could not verify if the seat already has a client.")
+        return int(count) > 0
+
+    def attach(self, pane, session, *, unattached=False):
         # Evaluate identity in the same tmux command queue as attach. The
         # compared values came from the bounded pane parser, never a shell.
         condition = "1"
@@ -294,6 +319,8 @@ class _Tmux:
             strict=True,
         ):
             condition = "#{&&:" + condition + ",#{==:#{" + name + "}," + pane[field] + "}}"
+        if unattached:
+            condition = "#{&&:" + condition + ",#{==:#{session_attached},0}}"
         status = subprocess.call(
             [
                 *self.prefix,
@@ -371,9 +398,8 @@ def _matches_writer(deployment, row, proof):
     )
 
 
-def _prior(deployment, alias, directory, ticket, tmux, requested):
+def _prior(deployment, directory, ticket, row, tmux, requested):
     proof, held = _worker_proof(directory, ticket)
-    row = _ledger(deployment, alias)
     if ticket["kind"] == "tmux":
         if tmux is None:
             tmux = _Tmux(deployment)
@@ -387,8 +413,6 @@ def _prior(deployment, alias, directory, ticket, tmux, requested):
             ):
                 if requested and requested != ticket["options"]:
                     raise store.StateConflict("Use the original seat settings when reattaching.")
-                if saved is None:
-                    _write(directory / "current.json", {**ticket, "pane": actual})
                 return tmux, actual
             raise store.UnresolvedEffect(
                 "The seat pane is starting or its owner is unverified. Inspect the original terminal."
@@ -418,18 +442,20 @@ def _wait_boot(directory, ticket, pane):
     )
 
 
-def _ticket(deployment, repo, alias, directory, kind, options):
+def _preview_launch(repo, alias, options):
     from . import launch
 
-    row = _ledger(deployment, alias)
+    preview = launch.launch(repo, alias, dry_run=True, managed=True, **options)
+    if not preview["cli_available"]:
+        raise launch.LaunchUnavailable(preview["launch_problem"] or "Managed Codex is unavailable.")
+    return preview
+
+
+def _ticket(deployment, repo, alias, directory, kind, options, row, pin):
     action = _selection(deployment, row)
-    if action == "launch":
-        preview = launch.launch(repo, alias, dry_run=True, managed=True, **options)
-        if not preview["cli_available"]:
-            raise launch.LaunchUnavailable(
-                preview["launch_problem"] or "Managed Codex is unavailable."
-            )
-    elif options:
+    if action == "launch" and pin is None:
+        _preview_launch(repo, alias, options)
+    if action == "resume" and options:
         raise store.StateConflict(
             "Resume uses the saved generation settings. Open this seat without launch overrides."
         )
@@ -446,16 +472,206 @@ def _ticket(deployment, repo, alias, directory, kind, options):
         "session": "harness-" + store.fingerprint(alias)[:12] + "-" + token[:12],
         "options": options,
     }
+    if pin is not None:
+        ticket.update(target=pin["target"], expected_config=pin["configuration"])
     _write(directory / "current.json", ticket)
     return ticket
 
 
-def open_terminal(repo, alias, *, foreground=False, detach=False, options=None):
+def _current(deployment, alias, directory, tmux, options, *, history=False):
+    previous = _read(directory / "current.json") if directory else None
+    row, watermark = _opener_ledger(deployment, alias, history=history)
+    pane = None
+    if previous is not None:
+        _check_ticket(previous, deployment, alias)
+        tmux, pane = _prior(deployment, directory, previous, row, tmux, options)
+    return previous, row, watermark, tmux, pane
+
+
+def _bound_target(repo, row):
+    from .launch import open_target
+
+    path = Path(row["worktree"])
+    selected = discover(path)
+    if selected.worktree != path or (selected.common_dir, selected.device, selected.inode) != (
+        repo.common_dir,
+        repo.device,
+        repo.inode,
+    ):
+        raise store.StateConflict("The saved seat worktree no longer matches this deployment.")
+    return open_target(path)
+
+
+def _decision(repo, deployment, alias, directory, current):
+    from . import host, launch, managed
+
+    previous, row, history, tmux, pane = current
+    if pane is not None and tmux.attached(pane):
+        raise store.StateConflict("The original seat terminal is already attached.")
+    window = _read(directory / "window.json") if directory else None
+    if pane is not None and window and window.get("ticket") == previous["token"]:
+        if window.get("phase") != "finished":
+            raise store.UnresolvedEffect(
+                "The previous Terminal window is unconfirmed. Use the original terminal or harness open."
+            )
+    action = "reattach" if pane is not None else _selection(deployment, row)
+    configuration = None
+    settings = None
+    if action == "launch":
+        preview = _preview_launch(repo, alias, {})
+        if preview["deployment"] != deployment.id:
+            raise store.StateConflict("The configured seat deployment changed.")
+        configuration = launch.open_configuration(
+            deployment,
+            Path(preview["worktree"]),
+            preview["config_digest"],
+            preview["resolved"],
+            history,
+        )
+        target = configuration["target"]
+        settings = {
+            "Model": preview["resolved"]["model"],
+            "Effort": preview["resolved"]["effort"],
+            "Workspace access": preview["workspace_mode"],
+        }
+    else:
+        if action == "resume" and (problem := managed.availability(host.host_report())):
+            raise launch.LaunchUnavailable(problem)
+        target = _bound_target(repo, row)
+    return {
+        "deployment": deployment.id,
+        "config_worktree": launch.open_target(repo.worktree),
+        "alias": alias,
+        "action": action,
+        "target": target,
+        "generation": _generation(row),
+        "history": history,
+        "owner": _owner(row),
+        "ticket": previous["token"] if previous else None,
+        "pane": pane,
+        "window": window.get("id") if window else None,
+        "configuration": configuration,
+        "settings": settings,
+    }
+
+
+def _owner(row):
+    if row is None:
+        return None
+    return store.fingerprint(
+        store.encoded(
+            [
+                _generation(row),
+                row["phase"],
+                row["launch_state"],
+                row["endpoint"],
+                row.get("pending_fork_thread"),
+                row["config_digest"],
+                row["role_revision"],
+            ]
+        )
+    )
+
+
+def _reserve_window(directory, ticket, pane, pin):
+    window = {
+        "id": secrets.token_hex(16),
+        "ticket": ticket["token"],
+        "pane": pane,
+        "action": pin["action"],
+        "target": pin["target"],
+        "owner": pin["owner"],
+        "phase": "queued",
+    }
+    _write(directory / "window.json", window)
+    return window["id"]
+
+
+def _window_path(directory, request):
+    if not _TOKEN.fullmatch(request):
+        raise store.StateConflict("The Terminal window request is invalid.")
+    return directory / f"window-{request}.command"
+
+
+def _attach_window(repo, deployment, alias, directory, request):
+    from .launch import LaunchUnavailable
+
+    if not os.isatty(0) or not os.isatty(1):
+        raise LaunchUnavailable("The requested Terminal window has no interactive TTY.")
+    script = _window_path(directory, request)
+    tmux = _Tmux(deployment)
+    with _operation(directory / "operation.lock", wait=True):
+        window = _read(directory / "window.json")
+        ticket = _read(directory / "current.json")
+        if (
+            not window
+            or not ticket
+            or window.get("id") != request
+            or window.get("phase") != "queued"
+            or window.get("ticket") != ticket.get("token")
+        ):
+            raise store.StateConflict("This Terminal window request is stale or already used.")
+        _check_ticket(ticket, deployment, alias)
+        proof, held = _worker_proof(directory, ticket)
+        pane = tmux.find(ticket["session"])
+        if (
+            pane != window.get("pane")
+            or pane != ticket.get("pane")
+            or not _verified_pane(pane, proof, held)
+        ):
+            raise store.UnresolvedEffect(
+                "The Terminal window could not verify its original tmux pane."
+            )
+        row = _ledger(deployment, alias)
+        # A newly opened pane may be waiting for the operator to enter its first
+        # prompt. Its exact private worker can be attached before writer adoption.
+        action = window.get("action")
+        if action == "reattach":
+            bound = _matches_writer(deployment, row, proof) and _owner(row) == window.get("owner")
+        elif action == ticket["action"] and window.get("target") == ticket.get("target"):
+            if proof.get("writer"):
+                bound = _matches_writer(deployment, row, proof)
+            else:
+                bound = action == "launch" or _generation(row) == ticket["generation"]
+        else:
+            bound = False
+        if not bound or (
+            row and row["phase"] == "active" and _bound_target(repo, row) != window["target"]
+        ):
+            raise store.StateConflict("The confirmed Terminal writer or worktree changed.")
+        _write(directory / "window.json", {**window, "phase": "attaching"})
+        script.unlink(missing_ok=True)
+    tmux.attach(pane, ticket["session"], unattached=True)
+    with _operation(directory / "operation.lock", wait=True):
+        current = _read(directory / "window.json")
+        if current and current.get("id") == request:
+            _write(directory / "window.json", {**current, "phase": "finished"})
+
+
+def describe_terminal(repo, alias):
+    """Inspect a registered seat without creating an opener or launch receipt."""
+    from .launch import LaunchUnavailable
+
+    deployment = deployment_for(repo)
+    if deployment is None:
+        raise LaunchUnavailable("Run harness init in this deployment before opening a seat.")
+    directory = _paths(deployment, alias, create=False)
+    if directory and _locked(directory / "operation.lock"):
+        raise store.StateConflict("Another opener already owns this seat operation.")
+    current = _current(deployment, alias, directory, _Tmux(deployment), {}, history=True)
+    return _decision(repo, deployment, alias, directory, current)
+
+
+def open_terminal(
+    repo, alias, *, foreground=False, detach=False, options=None, expected=None, show=None
+):
     """Open an interactive operator endpoint using the current deployment ledger."""
     from .launch import LaunchUnavailable
 
     if foreground and detach:
         raise ValueError("Choose either current-terminal or detached mode.")
+    if (expected is None) != (show is None) or (expected is not None and (not detach or options)):
+        raise ValueError("A dashboard terminal needs a confirmed detached open without overrides.")
     if not detach and (not os.isatty(0) or not os.isatty(1)):
         raise LaunchUnavailable(
             "Opening an interactive terminal requires a TTY. Use --detach to leave it open."
@@ -465,18 +681,35 @@ def open_terminal(repo, alias, *, foreground=False, detach=False, options=None):
     deployment = deployment_for(repo)
     if deployment is None:
         raise LaunchUnavailable("Run harness init in this deployment before opening a seat.")
+    if expected is not None and (
+        deployment.id != expected.get("deployment") or alias != expected.get("alias")
+    ):
+        raise store.StateConflict("The confirmed deployment or seat changed.")
     tmux = None if foreground else _Tmux(deployment)
     directory = _paths(deployment, alias)
     options = dict(options or {})
-    pane, ticket = None, None
+    ticket, window = None, None
     with _operation(directory / "operation.lock"):
-        previous = _read(directory / "current.json")
-        if previous is not None:
-            _check_ticket(previous, deployment, alias)
-            tmux, pane = _prior(deployment, alias, directory, previous, tmux, options)
+        current = _current(
+            deployment, alias, directory, tmux, options, history=expected is not None
+        )
+        previous, row, _, tmux, pane = current
+        if expected is not None and expected != _decision(
+            repo, deployment, alias, directory, current
+        ):
+            raise store.StateConflict(
+                "The confirmed terminal action changed. Review the seat again."
+            )
         if pane is None:
             ticket = _ticket(
-                deployment, repo, alias, directory, "foreground" if foreground else "tmux", options
+                deployment,
+                repo,
+                alias,
+                directory,
+                "foreground" if foreground else "tmux",
+                options,
+                row,
+                expected,
             )
             if not foreground:
                 pane = tmux.create(repo, alias, ticket)
@@ -486,6 +719,10 @@ def open_terminal(repo, alias, *, foreground=False, detach=False, options=None):
                     raise store.UnresolvedEffect(
                         "The new seat pane changed before it could be opened."
                     )
+        elif previous.get("pane") is None:
+            _write(directory / "current.json", {**previous, "pane": pane})
+        if show is not None:
+            window = _reserve_window(directory, ticket or previous, pane, expected)
     if foreground:
         if ticket is None:
             raise store.StateConflict(
@@ -493,8 +730,16 @@ def open_terminal(repo, alias, *, foreground=False, detach=False, options=None):
             )
         return _run_worker(repo, deployment, alias, directory, ticket["token"])
     disposition = ticket["action"] if ticket else "reattach"
+    if show is not None:
+        show(repo, alias, directory, window)
     if not detach:
         tmux.attach(pane, (ticket or previous)["session"])
+    if show is not None:
+        return {
+            "alias": alias,
+            "terminal": {"mode": "tmux", "disposition": disposition, "window": "requested"},
+            "message": f"Requested a Terminal window for {alias}.",
+        }
     return {
         "alias": alias,
         "terminal": {"mode": "tmux", "disposition": disposition, "detached": detach},
@@ -550,14 +795,19 @@ def _run_worker(repo, deployment, alias, directory, token):
 
         try:
             if ticket["action"] == "resume":
+                target = ticket.get("target")
                 return launch.resume_managed(
                     repo,
                     alias,
                     expected_generation=ticket["generation"],
                     on_writer=on_writer,
+                    **({"expected_target": target} if target is not None else {}),
                 )
+            options = ticket["options"]
+            if (expected_config := ticket.get("expected_config")) is not None:
+                options = {**options, "expected_config": expected_config}
             return launch.launch(
-                repo, alias, dry_run=False, managed=True, on_writer=on_writer, **ticket["options"]
+                repo, alias, dry_run=False, managed=True, on_writer=on_writer, **options
             )
         finally:
             # Preserve a consumed attempt even when no writer was adopted.
@@ -568,12 +818,19 @@ def _worker_main():
     from .launch import LaunchUnavailable
 
     try:
-        alias, token = sys.argv[1:]
+        window = sys.argv[1:2] == ["--attach-window"]
+        alias, token = sys.argv[2:] if window else sys.argv[1:]
         repo = discover(Path.cwd())
         deployment = deployment_for(repo)
         if deployment is None:
             raise store.StateConflict("The terminal deployment is unavailable.")
-        _run_worker(repo, deployment, alias, _paths(deployment, alias), token)
+        if window:
+            directory = _paths(deployment, alias, create=False)
+            if directory is None:
+                raise store.StateConflict("The Terminal window has no recorded attempt.")
+            _attach_window(repo, deployment, alias, directory, token)
+        else:
+            _run_worker(repo, deployment, alias, _paths(deployment, alias), token)
     except (ValueError, OSError, LaunchUnavailable, store.UnresolvedEffect) as error:
         print(str(error), file=sys.stderr)
         return 1

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -14,6 +15,28 @@ from .discovery import Repository, deployment_for, discover
 
 class LaunchUnavailable(RuntimeError):
     """The operator's host cannot perform this launch."""
+
+
+def open_target(path):
+    info = path.stat()
+    return [str(path), info.st_dev, info.st_ino]
+
+
+def open_history(db, alias):
+    row = db.execute(
+        "SELECT id,epoch,retired FROM lineages WHERE alias=? ORDER BY rowid DESC LIMIT 1", (alias,)
+    ).fetchone()
+    return list(row) if row else None
+
+
+def open_configuration(deployment, path, digest, spec, history):
+    return {
+        "deployment": deployment.id,
+        "target": open_target(path),
+        "config": digest,
+        "resolved": store.fingerprint(store.encoded(spec)),
+        "history": history,
+    }
 
 
 def _materialize(directory: Path, assets: dict[Path, str]) -> None:
@@ -64,6 +87,7 @@ def launch(
     graph_mode: str | None = None,
     automatic_return: bool = False,
     on_writer=None,
+    expected_config=None,
 ) -> dict:
     if automatic_return and not managed:
         raise ValueError("--automatic-return requires --managed.")
@@ -75,7 +99,8 @@ def launch(
         raise ValueError("--workspace-write requires --managed.")
     if delegate_mail and not managed:
         raise ValueError("--delegate-mail requires --managed.")
-    files = read_config(repo.worktree / ".harness")
+    config_dir = repo.worktree / ".harness"
+    files = read_config(config_dir)
     report = host.host_report()
     overrides = {
         key: value for key, value in {"model": model, "effort": effort}.items() if value is not None
@@ -224,7 +249,26 @@ def launch(
     assets = {
         path: files[resolved["roles"][role]["instructions"]] for role, path in role_paths.items()
     }
-    with store.connect(deployment.directory, deployment.id) as db:
+    config_guard = nullcontext()
+    if expected_config is not None:
+        from .edits import PENDING
+        from .install import locked_directory
+
+        config_guard = locked_directory(config_dir, create=False)
+    with config_guard, store.connect(deployment.directory, deployment.id) as db:
+        if expected_config is not None:
+            current = next((row for row in store.seats(db) if row["alias"] == alias), None)
+            if (
+                (current and current["launch_state"] != "failed")
+                or os.path.lexists(config_dir / PENDING)
+                or read_config(config_dir) != files
+                or open_configuration(
+                    deployment, path, resolved["digest"], spec, open_history(db, alias)
+                )
+                != expected_config
+            ):
+                raise store.StateConflict("The confirmed launch settings or seat changed.")
+            existing = current
         _materialize(deployment.directory, assets)
         reservation = store.reserve_launch(
             db,
@@ -457,7 +501,9 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
     }
 
 
-def resume_managed(repo, alias, *, prompt=None, on_writer=None, expected_generation=None):
+def resume_managed(
+    repo, alias, *, prompt=None, on_writer=None, expected_generation=None, expected_target=None
+):
     from . import mail, managed
 
     deployment = deployment_for(repo)
@@ -487,6 +533,12 @@ def resume_managed(repo, alias, *, prompt=None, on_writer=None, expected_generat
         raise store.StateConflict(
             "The original managed worktree no longer matches this deployment."
         )
+    if expected_target is not None and (
+        selected.device != repo.device
+        or selected.inode != repo.inode
+        or open_target(path) != expected_target
+    ):
+        raise store.StateConflict("The confirmed managed worktree changed before resume.")
     if pending_fork:
         if prompt is not None:
             raise ValueError("First adopt the pending branch with its pinned startup instructions.")
