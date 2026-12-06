@@ -144,6 +144,11 @@ class ManagedMailbox:
         self.usage = None
         self._resume_usage = None
         self.lock = threading.RLock()
+        self.job_returns = None
+        if spec.get("managed_wait_reviewer"):
+            from .managed_wait import WaitEnrollment
+
+            self.job_returns = WaitEnrollment(self)
         self.graph = None
         if spec.get("managed_graph") is True:
             from .managed_graph import ManagedGraph
@@ -238,6 +243,8 @@ class ManagedMailbox:
                     self._close_usage()
                 finally:
                     self._resume_usage = None
+            if self.job_returns is not None:
+                self.job_returns.sessions.admitted(turn)
             self.active_turn = turn
             self.turn_started = time.monotonic()
             if self.usage is not None:
@@ -308,6 +315,8 @@ class ManagedMailbox:
                 store.event(db, "managed-disconnected", self.root.lineage, self.root.epoch, {})
 
     def event(self, row, stamp=None):
+        if self.job_returns is not None:
+            self.job_returns.observe(row)
         params = row.get("params") or {}
         if (
             self.previous is not None
@@ -366,6 +375,26 @@ class ManagedMailbox:
                 raise ActorUnavailable("Mailbox access requires this root's current managed turn.")
             if params.get("tool") == TOOL:
                 result = self.operate(root, params.get("arguments"))
+            elif self.job_returns is not None and params.get("tool") == "harness_wait":
+                args = params.get("arguments")
+                if (
+                    isinstance(args, dict)
+                    and set(args) == {"action", "cycle"}
+                    and args["action"] == "withdraw"
+                ):
+                    from .waits import withdraw
+
+                    with self.connect() as db:
+                        row = withdraw(db, root, args["cycle"])
+                    result = {
+                        "cycle": row["id"],
+                        "phase": row["phase"],
+                        "attempt_reserved": bool(row["pushed"]),
+                    }
+                elif isinstance(args, dict) and args.get("action") == "report":
+                    result = self.job_returns.report(root, params["turnId"], args)
+                else:
+                    result = self.job_returns.prepare(root, params["turnId"], args)
             elif self.graph is not None and params.get("tool") == "harness_graph":
                 result = self.graph.finish(root, params["turnId"], params.get("arguments"))
             else:
@@ -445,6 +474,16 @@ class ManagedMailbox:
 
         try:
             root = self.root
+            if (
+                self.job_returns is not None
+                and root is not None
+                and params.get("tool") == "harness_wait"
+            ):
+                result = self.job_returns.child_due(params, participant)
+                return {
+                    "success": True,
+                    "contentItems": [{"type": "inputText", "text": store.encoded(result)}],
+                }
             if (
                 root is None
                 or params.get("threadId") != participant.get("child")
@@ -632,7 +671,7 @@ def _run_session(deployment, reservation, alias, worktree, spec, argv, previous)
         stack.callback(mailbox.disconnected)
         options = {}
         spec_tool = TOOL_SPEC
-        if spec.get("managed_mail_handlers"):
+        if spec.get("managed_mail_handlers") or mailbox.job_returns is not None:
             import copy
 
             from .managed_delegation import role_files
@@ -642,6 +681,7 @@ def _run_session(deployment, reservation, alias, worktree, spec, argv, previous)
                 "role_files": role_files(deployment.directory, directory, spec),
                 "on_child_tool": mailbox.child_tool,
             }
+        if spec.get("managed_mail_handlers"):
             spec_tool = copy.deepcopy(TOOL_SPEC)
             spec_tool["inputSchema"]["properties"]["action"]["enum"].append("checkpoint")
             spec_tool["description"] += (
@@ -663,6 +703,10 @@ def _run_session(deployment, reservation, alias, worktree, spec, argv, previous)
         )
         mailbox.transport = transport
         tools = [spec_tool]
+        if mailbox.job_returns is not None:
+            from .managed_wait import TOOL_SPEC as wait_tool
+
+            tools.append(wait_tool)
         if mailbox.graph is not None:
             from .managed_graph import TOOL_SPEC as graph_tool
 
@@ -696,4 +740,9 @@ def _run_session(deployment, reservation, alias, worktree, spec, argv, previous)
             raise store.UnresolvedEffect(
                 "Managed terminal stopped before a verified clean exit. Inspect harness status."
             )
-    return {"alias": alias, "actor_mode": MODE, "wake_mode": "manual", "terminal_exit": code}
+    return {
+        "alias": alias,
+        "actor_mode": MODE,
+        "wake_mode": "guarded-dispatch" if mailbox.job_returns is not None else "manual",
+        "terminal_exit": code,
+    }

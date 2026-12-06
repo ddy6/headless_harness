@@ -151,6 +151,9 @@ def _startup_packet(spec: Mapping, role_paths: Mapping, alias: str) -> dict:
     startup = []
     reader = [sys.executable, "-I", str(Path(__file__).resolve().with_name("__main__.py"))]
     planned = 0
+    native_profiles = dict(spec.get("managed_mail_handlers", {}))
+    if spec.get("managed_wait_reviewer"):
+        native_profiles["reviewer"] = spec["managed_wait_reviewer"]
     for name, slot in slots.items():
         _token(name, "slot name", _ROLE_NAME)
         if not isinstance(slot, Mapping):
@@ -167,8 +170,8 @@ def _startup_packet(spec: Mapping, role_paths: Mapping, alias: str) -> dict:
                 {
                     "slot": name,
                     **(
-                        {"native_agent_type": spec["managed_mail_handlers"][name]}
-                        if name in spec.get("managed_mail_handlers", {})
+                        {"native_agent_type": native_profiles[name]}
+                        if name in native_profiles
                         else {}
                     ),
                     "activation": activation,
@@ -211,7 +214,7 @@ For each listed startup slot, use direct native child spawn with clean context (
 
 Leave demand slots unused. Keep work within this terminal and its new children. Automatic wake, dispatch and background jobs are outside this startup assignment. After reporting READY or the actual limitation, end this turn and leave the terminal open for the operator.
 
-For a later operator-authorized job, use seat_status_argv from the worktree to inspect the recorded generation, binding, startup slots and return mode. If the parent or its reviewer binding is unverified, retain the original job handle, leave the guarded WAIT unassigned and report manual return to the operator. On manual return inspect the original handle first.
+{return_guidance}
 
 Startup packet follows.
 """
@@ -224,14 +227,34 @@ def launch_argv(
     packet = _startup_packet(spec, role_paths, alias)
     effort = _token(spec.get("effort"), "root effort")
     native_role_guidance = ""
-    if spec.get("managed_mail_handlers"):
+    if spec.get("managed_mail_handlers") or spec.get("managed_wait_reviewer"):
         native_role_guidance = (
             "For a slot with native_agent_type, use that exact native type and the slot name as "
             "task_name. Its native profile supplies the pinned instructions. Give it a short "
             "assignment to reply exactly READY and end its turn. For every other startup slot, "
             "follow the default procedure. "
         )
-    guidance = _STARTUP.format(native_role_guidance=native_role_guidance)
+    if spec.get("managed_wait_reviewer"):
+        return_guidance = (
+            "For a later operator-authorized running job, retain its original session ID. "
+            "Call harness_wait with action prepare, that handle as a string, and due_in_seconds. "
+            "Only supply latest_dispatch_in_seconds when the assignment calls for a cutoff. "
+            "Give the returned packet once to its named reviewer with direct native followup_task. "
+            "Instruct the reviewer to wait until due_ns on the given monotonic clock and boot, "
+            "then call harness_wait once with action due and that cycle. End your turn after assignment. "
+            "If preparation fails, retain the handle for manual return. On return, inspect that handle first."
+            " In its guarded return turn, report the observed status with harness_wait for the same cycle and handle."
+        )
+    else:
+        return_guidance = (
+            "For a later operator-authorized job, use seat_status_argv from the worktree to inspect "
+            "the recorded generation, binding, startup slots and return mode. If the parent or its "
+            "reviewer binding is unverified, retain the original job handle, leave the guarded WAIT "
+            "unassigned and report manual return to the operator. On manual return inspect the original handle first."
+        )
+    guidance = _STARTUP.format(
+        native_role_guidance=native_role_guidance, return_guidance=return_guidance
+    )
     return [
         _absolute(cli_path, "Codex executable"),
         "--cd",

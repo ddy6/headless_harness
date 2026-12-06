@@ -50,6 +50,37 @@ def test_one_assignment_and_recover_unknown_at_original_handle(active):
     assert prepare(db, root) != cycle
 
 
+@pytest.mark.parametrize(
+    "phase,receipt,accepted",
+    [
+        ("awaiting-inspection", None, False),
+        ("awaiting-inspection", {"state": "delivered", "id": "opaque"}, False),
+        ("awaiting-inspection", {"state": "unknown", "native_turn": "return"}, False),
+        ("withdrawn", {"state": "delivered", "native_turn": "return"}, False),
+        ("push-unknown", {"state": "delivered", "id": "return", "native_turn": "return"}, True),
+    ],
+)
+def test_report_requires_matching_dispatch_receipt_even_if_a_turn_is_recorded(
+    active, phase, receipt, accepted
+):
+    db, _, root, peer = active
+    cycle = prepare(db, root)
+    db.execute(
+        "UPDATE waits SET turn='return',phase=?,checked=1,pushed=1,push_receipt=? WHERE id=?",
+        (phase, store.encoded(receipt) if receipt else None, cycle),
+    )
+    with pytest.raises(store.StateConflict):
+        waits.reported(db, peer, cycle, RESULT, turn="return")
+    if accepted:
+        waits.reported(db, root, cycle, RESULT, turn="return")
+        waits.finish(db, root, cycle, "engine-reviewer", "push-delivered")
+        assert waits.open_for(db, root) is None
+    else:
+        with pytest.raises(store.StateConflict):
+            waits.reported(db, root, cycle, RESULT, turn="return")
+        assert waits.open_for(db, root)["inspection"] is None
+
+
 def test_parent_turn_between_check_and_reservation_fences_return(active):
     db, _, root, _ = active
     cycle = prepare(db, root)
@@ -180,7 +211,8 @@ def test_mail_respects_real_wait_until_original_inspection(active, seat):
         assert take().claims[0]["owner"] == "engine-reviewer"
 
 
-def test_opt_in_sibling_transfer_requires_exact_acknowledgment(active):
+@pytest.mark.parametrize("withdrawn", [False, True])
+def test_opt_in_sibling_transfer_requires_exact_acknowledgment(active, withdrawn):
     db, _, _, review = active
     files = preset_files("small-team")
     files["team.toml"] = files["team.toml"].replace(
@@ -198,6 +230,8 @@ def test_opt_in_sibling_transfer_requires_exact_acknowledgment(active):
     assert not waits.begin_check(db, review, cycle, "review-reviewer", **CLOCK)
     with pytest.raises(store.StateConflict):
         waits.accept_transfer(db, review, cycle, "engine-reviewer", **CLOCK)
+    if withdrawn:
+        waits.withdraw(db, review, cycle)
     waits.accept_transfer(db, review, cycle, "review-relay", **CLOCK)
     row = waits.packet(db, cycle)
     assert (row["deadline"], row["expires"], row["owner"], row["pushed"]) == (
@@ -207,7 +241,8 @@ def test_opt_in_sibling_transfer_requires_exact_acknowledgment(active):
         0,
     )
     assert not waits.begin_check(db, review, cycle, "review-reviewer", **CLOCK)
-    assert waits.begin_check(db, review, cycle, "review-relay", **CLOCK)
+    assert row["phase"] == ("withdrawn" if withdrawn else "armed")
+    assert waits.begin_check(db, review, cycle, "review-relay", **CLOCK) is not withdrawn
 
 
 @pytest.mark.parametrize("mode", ["manual", "guard-busy", "delivered", "lost", "wrong-endpoint"])
@@ -337,3 +372,102 @@ def test_manual_fallback_anchors_original_future_deadline_without_native_check(b
     assert result.disposition == "manual-return" and result.recorded and not result.check_attempted
     with connect() as db:
         assert waits.packet(db, cycle)["phase"] == "awaiting-inspection"
+
+
+def test_state_scoped_grant_survives_elapsed_time_only_for_its_original_owner(bound_team):
+    directory, root, _ = bound_team
+    child = "engine-reviewer"
+    with store.connect(directory, "team") as db:
+        packet = waits.prepare(
+            db, root, child, RESULT, clock="monotonic_ns", boot="boot-1", deadline=10
+        )
+        assert packet["expires"] is None
+        cycle = packet["id"]
+        waits.assigned(db, root, cycle, child, "native-assignment")
+
+    def connect():
+        return store.connect(directory, "team")
+
+    now = 10**17
+    observation = return_clock.ParentCheck(
+        root.thread, root.lineage, root.epoch, return_clock.ParentState.IDLE, "fixture"
+    )
+    calls = []
+
+    def send(original, parent):
+        assert original.expires_ns is None and original.job_id == RESULT.reference
+        calls.append(original.cycle_id)
+        return return_clock.PushReceipt(return_clock.PushState.DELIVERED, "one-receipt")
+
+    with connect() as db:
+        assert waits.open_for(db, root)["expires"] is None
+        assert not waits.begin_check(db, root, cycle, child, **{**CLOCK, "now": 9})
+        assert not waits.begin_check(
+            db, root, cycle, child, **{**CLOCK, "now": now, "boot": "next"}
+        )
+    result = waits.run_cycle(
+        connect,
+        root,
+        cycle,
+        child,
+        read_clock=lambda: return_clock.ClockReading("monotonic_ns", "boot-1", now),
+        sleep=lambda seconds: pytest.fail("already due"),
+        check_parent=lambda original, *, timeout_ms: observation,
+        send_guarded=send,
+    )
+    assert result.disposition == return_clock.ReturnDisposition.PUSH_DELIVERED
+    assert calls == [cycle]
+    with connect() as db:
+        assert not waits.reserve_push(db, root, cycle, child, **{**CLOCK, "now": now})
+        assert waits.packet(db, cycle)["pushed"] == 1
+
+
+@pytest.mark.parametrize("already_reserved", [False, True])
+def test_withdraw_leaves_ownership_and_any_inflight_attempt_visible(active, already_reserved):
+    db, _, root, peer = active
+    child = "engine-reviewer"
+    cycle = prepare(db, root)
+    assert waits.begin_check(db, root, cycle, child, **CLOCK)
+    waits.record_check(
+        db,
+        root,
+        cycle,
+        child,
+        return_clock.ParentCheck(
+            root.thread, root.lineage, root.epoch, return_clock.ParentState.IDLE, "fixture"
+        ),
+    )
+    if already_reserved:
+        assert waits.reserve_push(db, root, cycle, child, **CLOCK)
+    with pytest.raises(store.StateConflict):
+        waits.withdraw(db, peer, cycle)
+    row = waits.withdraw(db, root, cycle)
+    assert row["phase"] == "withdrawn" and row["pushed"] == int(already_reserved)
+    assert waits.withdraw(db, root, cycle) == row
+    assert not waits.reserve_push(db, root, cycle, child, **CLOCK)
+    if already_reserved:
+        waits.finish(db, root, cycle, child, "push-unknown")
+        assert waits.packet(db, cycle)["phase"] == "withdrawn"
+    assert waits.open_for(db, root)["job"] == RESULT.reference
+    waits.record_turn(db, root, cycle, "manual")
+    waits.inspected(
+        db, root, cycle, replace(RESULT, status="completed"), turn="manual", first_action=True
+    )
+    assert waits.withdraw(db, root, cycle)["phase"] == "closed"
+
+
+@pytest.mark.parametrize("inspected", [False, True])
+def test_late_assignment_receipt_reconciles_without_rearming(active, inspected):
+    db, _, root, _ = active
+    cycle = prepare(db, root, assigned=False)
+    waits.withdraw(db, root, cycle)
+    if inspected:
+        waits.record_turn(db, root, cycle, "manual")
+        waits.inspected(db, root, cycle, RESULT, turn="manual", first_action=True)
+    with pytest.raises(store.StateConflict):
+        waits.assigned(db, root, cycle, "wrong-reviewer", "native-receipt")
+    waits.assigned(db, root, cycle, "engine-reviewer", "native-receipt")
+    row = waits.packet(db, cycle)
+    assert row["assignment"] == "native-receipt"
+    assert row["phase"] == ("closed" if inspected else "withdrawn")
+    assert not waits.begin_check(db, root, cycle, "engine-reviewer", **CLOCK)

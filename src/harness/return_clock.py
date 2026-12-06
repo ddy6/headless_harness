@@ -21,7 +21,7 @@ class ReturnCycle:
     clock_source: str
     boot_id: str
     deadline_ns: int
-    expires_ns: int
+    expires_ns: int | None = None
     job_kind: str = "session"
 
     def __post_init__(self) -> None:
@@ -42,8 +42,11 @@ class ReturnCycle:
             raise ValueError("A return cycle job kind must be session or job")
         if (
             type(self.deadline_ns) is not int
-            or type(self.expires_ns) is not int
-            or not 0 <= self.deadline_ns < self.expires_ns
+            or self.deadline_ns < 0
+            or (
+                self.expires_ns is not None
+                and (type(self.expires_ns) is not int or self.expires_ns <= self.deadline_ns)
+            )
         ):
             raise ValueError("A return cycle needs a valid monotonic deadline and expiry")
 
@@ -89,10 +92,17 @@ class PushState(StrEnum):
 class PushReceipt:
     state: PushState
     receipt_id: str | None = None
+    native_turn: str | None = None
 
 
 def valid_receipt(receipt):
     if not isinstance(receipt, PushReceipt) or not isinstance(receipt.state, PushState):
+        return False
+    if receipt.native_turn is not None and (
+        receipt.state is not PushState.DELIVERED
+        or not isinstance(receipt.native_turn, str)
+        or not 0 < len(receipt.native_turn.strip()) <= 256
+    ):
         return False
     if receipt.state is PushState.DELIVERED:
         return isinstance(receipt.receipt_id, str) and 0 < len(receipt.receipt_id.strip()) <= 256
@@ -182,8 +192,9 @@ def run_return(
     """Wait on the original clock and perform at most one check and one push.
 
     Reservations must commit before returning True and decline existing attempts.
-    The guarded sender must validate the original binding, expiry and current idle
-    writer while delivering the cycle as one operation. It inherits the model.
+    The guarded sender checks the original binding and idle writer at dispatch.
+    Preserve explicit grant limits. An ordinary cycle can omit a cutoff.
+    A receipt can settle a consumed attempt after dispatch. The sender inherits the model.
     ``is_open`` reads the local cycle at boundaries. Its use never polls the parent.
     The already assigned review callback enforces its supplied maximum duration.
     """
@@ -222,7 +233,9 @@ def run_return(
         ):
             return ReturnDisposition.CLOCK_CHANGED
         reading = current
-        return ReturnDisposition.EXPIRED if current.monotonic_ns >= cycle.expires_ns else None
+        if cycle.expires_ns is not None and current.monotonic_ns >= cycle.expires_ns:
+            return ReturnDisposition.EXPIRED
+        return None
 
     def settle(disposition: ReturnDisposition, *, record: bool = True) -> ReturnResult:
         result = replace(progress, disposition=disposition)

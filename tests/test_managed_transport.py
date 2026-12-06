@@ -754,6 +754,14 @@ def graph_boundary(tmp_path):
     return broker, boundary, params
 
 
+def test_local_eligibility_ends_before_dispatch(graph_boundary):
+    broker, boundary, params = graph_boundary
+    before = list(broker.native)
+    assert broker.begin_idle_turn(boundary, params, eligible=lambda: False) is None
+    assert broker.native == before
+    assert broker.idle_after(broker.thread, boundary)
+
+
 def test_pending_terminal_start_fences_graph_and_other_starts(graph_boundary, monkeypatch):
     broker, boundary, params = graph_boundary
     turn_id = "competing-terminal-turn"

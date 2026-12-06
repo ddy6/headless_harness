@@ -26,7 +26,7 @@ harness launch engine --dry-run
 harness launch review --dry-run
 ~~~
 
-Run `harness launch engine` and `harness launch review` in separate terminals. The default launcher uses the operator’s Codex workspace permissions. For independent editing, create a linked review worktree, then use `harness root set review --worktree /absolute/path/to/review` before launching. Repeat initialization in an unrelated repository for a separate team. The opt-in managed launcher supports authenticated mail on macOS with Codex 0.173.0 and uses read-only filesystem access. Job return remains manual. [Launcher modes](prototype.md)
+Run `harness launch engine` and `harness launch review` in separate terminals. The default launcher uses the operator’s Codex workspace permissions. For independent editing, create a linked review worktree, then use `harness root set review --worktree /absolute/path/to/review` before launching. Repeat initialization in an unrelated repository for a separate team. The opt-in managed launcher supports authenticated mail on macOS with Codex 0.173.0 and uses read-only filesystem access. To opt into guarded job return on a new read-only seat with a startup reviewer, use `harness launch engine --managed --automatic-return`. [Launcher modes](prototype.md)
 
 ## Ship an update locally
 

@@ -6,6 +6,11 @@ from dataclasses import dataclass
 
 from . import return_clock, store
 
+# All timed grants store a positive cutoff strictly after their nonnegative due time.
+# The existing NOT NULL ledger can represent an absent cutoff with zero. Older
+# clients consider that value already expired, including when rolling back.
+_NO_CUTOFF = 0
+
 
 @dataclass(frozen=True)
 class OwnedResult:
@@ -41,8 +46,8 @@ def _has_duty(db, child, duty):
     )
 
 
-def prepare(db, root, child, result, *, clock, boot, deadline, expires, cycle_id=None):
-    """Reserve before issuing the one direct native follow-up. A lost response cannot reassign it."""
+def prepare(db, root, child, result, *, clock, boot, deadline, expires=None, cycle_id=None):
+    """Prepare one native assignment. A missing cutoff leaves eligibility tied to cycle state."""
     if (
         result.parent != root.thread
         or result.status != "running"
@@ -51,7 +56,9 @@ def prepare(db, root, child, result, *, clock, boot, deadline, expires, cycle_id
         raise store.StateConflict("Only this parent's running result can receive a WAIT.")
     if not all(isinstance(v, str) and 0 < len(v) <= 256 for v in (clock, boot, result.reference)):
         raise ValueError("WAIT requires bounded clock, boot and result references.")
-    if not all(type(v) is int for v in (deadline, expires)) or not 0 <= deadline < expires < 2**63:
+    if type(deadline) is not int or not 0 <= deadline < 2**63:
+        raise ValueError("The WAIT requires a nonnegative monotonic due time.")
+    if expires is not None and (type(expires) is not int or not deadline < expires < 2**63):
         raise ValueError("The original deadline must precede expiry.")
     with store.transaction(db):
         spec = _current(db, root)
@@ -92,7 +99,7 @@ def prepare(db, root, child, result, *, clock, boot, deadline, expires, cycle_id
                     clock,
                     boot,
                     deadline,
-                    expires,
+                    _NO_CUTOFF if expires is None else expires,
                     int(spec.get("sibling_wait_transfer") is True),
                 ),
             )
@@ -108,7 +115,14 @@ def packet(db, cycle):
     row = db.execute("SELECT * FROM waits WHERE id=?", (cycle,)).fetchone()
     if row is None:
         raise store.StateConflict("Unknown WAIT cycle.")
-    return dict(row)
+    return _decode_wait(row)
+
+
+def _decode_wait(row):
+    result = dict(row)
+    if result["expires"] == _NO_CUTOFF:
+        result["expires"] = None
+    return result
 
 
 def _bound(db, root, cycle):
@@ -124,9 +138,15 @@ def assigned(db, root, cycle, child, receipt):
         raise ValueError("A direct native assignment requires a bounded receipt.")
     with store.transaction(db):
         row = _bound(db, root, cycle)
-        if (row["phase"], row["owner"]) != ("assignment-unknown", child):
+        if (
+            row["phase"] not in {"assignment-unknown", "withdrawn", "closed"}
+            or row["assignment"] is not None
+            or row["original_child"] != child
+            or row["owner"] != child
+        ):
             raise store.StateConflict("The original WAIT assignment has already been consumed.")
-        db.execute("UPDATE waits SET phase='armed',assignment=? WHERE id=?", (receipt, cycle))
+        phase = "armed" if row["phase"] == "assignment-unknown" else row["phase"]
+        db.execute("UPDATE waits SET phase=?,assignment=? WHERE id=?", (phase, receipt, cycle))
         store.event(db, "wait-assigned", root.lineage, root.epoch, {"cycle": cycle})
 
 
@@ -135,7 +155,7 @@ def open_for(db, root):
         "SELECT * FROM waits WHERE lineage=? AND epoch=? AND parent=? AND phase!='closed'",
         (root.lineage, root.epoch, root.thread),
     ).fetchone()
-    return dict(row) if row else None
+    return _decode_wait(row) if row else None
 
 
 def mail_owner(db, root):
@@ -147,7 +167,8 @@ def _due(row, child, clock, boot, now):
     return (
         type(now) is int
         and (row["owner"], row["clock"], row["boot"]) == (child, clock, boot)
-        and row["deadline"] <= now < row["expires"]
+        and row["deadline"] <= now
+        and (row["expires"] is None or now < row["expires"])
     )
 
 
@@ -228,10 +249,10 @@ def finish(db, root, cycle, child, disposition):
             if row["disposition"] == disposition:
                 return
             raise store.StateConflict("The WAIT already has a different outcome.")
-        if row["phase"] not in {"armed", "checking", "push-unknown", "closed"}:
+        if row["phase"] not in {"armed", "checking", "push-unknown", "withdrawn", "closed"}:
             raise store.StateConflict("Reconcile the outstanding assignment or transfer.")
         db.execute(
-            """UPDATE waits SET disposition=?,phase=CASE WHEN phase='closed' THEN phase
+            """UPDATE waits SET disposition=?,phase=CASE WHEN phase IN ('closed','withdrawn') THEN phase
                    ELSE 'awaiting-inspection' END WHERE id=?""",
             (disposition, cycle),
         )
@@ -276,18 +297,30 @@ def accept_transfer(db, root, cycle, target, *, clock, boot, now):
     with store.transaction(db):
         row = _bound(db, root, cycle)
         if (
-            row["turn"]
-            or row["phase"] != "transfer-unknown"
+            row["phase"] not in {"transfer-unknown", "withdrawn", "closed"}
+            or (row["phase"] == "transfer-unknown" and row["turn"])
+            or row["owner"] == target
             or row["transfer_target"] != target
             or (clock, boot) != (row["clock"], row["boot"])
-            or now >= row["expires"]
+            or (row["expires"] is not None and now >= row["expires"])
             or not _child(db, root, target)
         ):
             raise store.StateConflict(
                 "The sibling transfer requires its original live acknowledgment."
             )
-        db.execute("UPDATE waits SET phase='armed',owner=? WHERE id=?", (target, cycle))
+        phase = "armed" if row["phase"] == "transfer-unknown" else row["phase"]
+        db.execute("UPDATE waits SET phase=?,owner=? WHERE id=?", (phase, target, cycle))
         store.event(db, "wait-transfer-accepted", root.lineage, root.epoch, {"cycle": cycle})
+
+
+def withdraw(db, root, cycle):
+    """End automated eligibility. Preserve the original job and any send already reserved."""
+    with store.transaction(db):
+        row = _bound(db, root, cycle)
+        if row["phase"] not in {"withdrawn", "closed"}:
+            db.execute("UPDATE waits SET phase='withdrawn' WHERE id=?", (cycle,))
+            store.event(db, "wait-withdrawn", root.lineage, root.epoch, {"cycle": cycle})
+        return packet(db, cycle)
 
 
 def record_turn(db, root, cycle, turn):
@@ -314,28 +347,54 @@ def inspected(db, root, cycle, result, *, turn, first_action):
             or not turn
         ):
             raise store.StateConflict("Inspect the original owned result first in the return turn.")
-        if result.status not in ("running", "completed", "failed", "cancelled"):
-            raise store.UnresolvedEffect("The owned inspection result is unresolved.")
-        stamp = store.encoded(
-            {
-                "kind": result.kind,
-                "reference": result.reference,
-                "status": result.status,
-                "turn": turn,
-            }
-        )
-        if row["phase"] == "closed":
-            if row["inspection"] == stamp:
-                return
+        _close_inspection(db, root, row, result, turn)
+
+
+def reported(db, root, cycle, result, *, turn):
+    """Close from the authenticated parent's report on its acknowledged dispatch turn."""
+    with store.transaction(db):
+        row = _bound(db, root, cycle)
+        receipt = json.loads(row["push_receipt"] or "{}")
+        if (
+            not turn
+            or (result.parent, result.kind, result.reference, turn)
+            != (root.thread, row["job_kind"], row["job"], row["turn"])
+            or row["phase"] not in ("push-unknown", "awaiting-inspection", "closed")
+            or row["pushed"] != 1
+            or not isinstance(receipt, dict)
+            or receipt.get("state") != "delivered"
+            or receipt.get("native_turn") != turn
+        ):
+            raise store.StateConflict("Report the original handle in its confirmed return turn.")
+        return _close_inspection(db, root, row, result, turn, parent_report=True)
+
+
+def _close_inspection(db, root, row, result, turn, *, parent_report=False):
+    if result.status not in ("running", "completed", "failed", "cancelled"):
+        raise store.UnresolvedEffect("The owned inspection result is unresolved.")
+    detail = {
+        "kind": result.kind,
+        "reference": result.reference,
+        "status": result.status,
+        "turn": turn,
+    }
+    event = {"cycle": row["id"], "status": result.status}
+    if parent_report:
+        detail["source"] = event["source"] = "parent-reported"
+    stamp = store.encoded(detail)
+    if row["phase"] == "closed":
+        if row["inspection"] != stamp:
             raise store.StateConflict("The WAIT already has a different inspection receipt.")
-        db.execute("UPDATE waits SET phase='closed',inspection=? WHERE id=?", (stamp, cycle))
+    else:
+        db.execute("UPDATE waits SET phase='closed',inspection=? WHERE id=?", (stamp, row["id"]))
         store.event(
             db,
-            "wait-inspected",
+            "wait-inspection-reported" if parent_report else "wait-inspected",
             root.lineage,
             root.epoch,
-            {"cycle": cycle, "status": result.status},
+            event,
         )
+    return {**event, "phase": "closed"}
 
 
 pending = store.pending_returns
@@ -424,10 +483,20 @@ def run_cycle(
                 row = packet(db, cycle)
                 if row["pushed"] != 1 or row["push_receipt"] is not None:
                     raise store.StateConflict("The push receipt requires its reserved attempt.")
-                stamp = store.encoded({"state": receipt.state.value, "id": receipt.receipt_id})
+                detail = {"state": receipt.state.value, "id": receipt.receipt_id}
+                if receipt.native_turn is not None:
+                    detail["native_turn"] = receipt.native_turn
+                stamp = store.encoded(detail)
                 if len(stamp.encode()) > 2048:
                     raise ValueError("Oversized push receipt.")
                 db.execute("UPDATE waits SET push_receipt=? WHERE id=?", (stamp, cycle))
+                # A manual inspection may have already recorded its own turn. Preserve
+                # that evidence alongside the subsequently acknowledged dispatch.
+                if receipt.native_turn and row["turn"] is None and row["phase"] != "closed":
+                    db.execute("UPDATE waits SET turn=? WHERE id=?", (receipt.native_turn, cycle))
+                    store.event(
+                        db, "wait-turn-observed", root.lineage, root.epoch, {"cycle": cycle}
+                    )
         return receipt
 
     return return_clock.run_return(

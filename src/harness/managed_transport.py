@@ -559,24 +559,32 @@ class ManagedTransport:
                 and not self._turn_responses
             )
 
-    def start_graph_turn(self, boundary, params):
-        """Submit ordinary graph work only while the original boundary is still idle locally."""
+    def begin_idle_turn(self, boundary, params, *, eligible=None):
+        """Serialize the final idle-boundary check and write, without waiting on a native reply."""
         with self._state:
             if not self.idle_after(params["threadId"], boundary):
                 raise GraphTurnBusy()
             request = _Request("turn/start", self._turn_params("turn/start", params), "controller")
-            request_id = self._submit(request)
+            if eligible is not None and not eligible():
+                return None
+            return request, self._submit(request)
+
+    def start_graph_turn(self, boundary, params):
+        return self.finish_idle_turn(*self.begin_idle_turn(boundary, params))
+
+    def finish_idle_turn(self, request, request_id):
+        """Join this specific submission to its native turn after releasing the caller's ledger."""
         result = self._await_response(request, request_id, _RPC_TIMEOUT)
         receipt = result.get("turn") if isinstance(result, dict) else None
         turn_id = receipt.get("id") if isinstance(receipt, dict) else None
         if not _identifier(turn_id):
-            raise ManagedTransportError("Graph input has no verified native turn.")
+            raise ManagedTransportError("Managed input has no verified native turn.")
         with self._state:
             self._state.wait_for(
                 lambda: not self._grants or turn_id in self._turns, timeout=_PROOF_TIMEOUT
             )
             if not self._grants or request.joined_turn != turn_id:
-                raise ManagedTransportError("Graph input did not open a distinct verified turn.")
+                raise ManagedTransportError("Managed input did not open a distinct verified turn.")
         return result
 
     def _request(self, method, params=None, *, timeout=_RPC_TIMEOUT):
@@ -1721,15 +1729,26 @@ class ManagedTransport:
             not _thread_uuid(child_id)
             or not _identifier(turn_id)
             or not _identifier(call_id)
-            or params.get("tool") != _CHILD_MAIL
             or not self._allowed_tool(params)
             or not isinstance(args, dict)
-            or args.get("action") not in ("read", "ack")
-            or not _identifier(args.get("claim_id"))
         ):
             return None
-        fields = {"action", "claim_id"} | ({"disposition"} if args["action"] == "ack" else set())
-        if args.keys() - fields or any(not isinstance(value, str) for value in args.values()):
+        if params.get("tool") == _CHILD_MAIL:
+            if args.get("action") not in ("read", "ack") or not _identifier(args.get("claim_id")):
+                return None
+            fields = {"action", "claim_id"} | (
+                {"disposition"} if args["action"] == "ack" else set()
+            )
+            if args.keys() - fields or any(not isinstance(value, str) for value in args.values()):
+                return None
+        elif params.get("tool") == "harness_wait":
+            if (
+                set(args) != {"action", "cycle"}
+                or args["action"] != "due"
+                or not _identifier(args["cycle"])
+            ):
+                return None
+        else:
             return None
         with self._state:
             child = self._children.get(child_id)

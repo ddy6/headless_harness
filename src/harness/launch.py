@@ -60,7 +60,10 @@ def launch(
     workspace_write: bool = False,
     delegate_mail: bool = False,
     graph_work: bool = False,
+    automatic_return: bool = False,
 ) -> dict:
+    if automatic_return and not managed:
+        raise ValueError("--automatic-return requires --managed.")
     if graph_work and not managed:
         raise ValueError("--graph requires --managed.")
     if workspace_write and not managed:
@@ -105,7 +108,11 @@ def launch(
         from . import managed as supervisor
 
         managed_problem = supervisor.availability(report)
-        if workspace_write and delegate_mail:
+        if workspace_write and automatic_return:
+            managed_problem = (
+                "This host cannot enroll a read-only WAIT reviewer on a writable root."
+            )
+        elif workspace_write and delegate_mail:
             managed_problem = supervisor.WRITABLE_HANDLER_LIMIT
         elif workspace_write and not managed_problem:
             from .managed_policy import runtime_controls
@@ -125,6 +132,19 @@ def launch(
                     "Apply a private graph that assigns work to this seat first."
                 )
             spec["managed_graph"] = True
+        if automatic_return and not workspace_write:
+            from .managed_delegation import profile_names
+
+            reviewer = spec["slots"].get("reviewer", {})
+            if (
+                reviewer.get("activation") != "startup"
+                or reviewer.get("count") != 1
+                or "wait-owner" not in resolved["roles"][reviewer["role"]]["duties"]
+            ):
+                raise ValueError(
+                    "Automatic return requires one declared startup reviewer with the wait-owner duty."
+                )
+            spec["managed_wait_reviewer"] = profile_names(spec, names=("reviewer",))["reviewer"]
         if delegate_mail and not workspace_write:
             from . import managed_delegation
 
@@ -152,7 +172,9 @@ def launch(
             "argv": preview,
             "actor_mode": supervisor.MODE if managed else ACTOR_MODE,
             "managed": managed,
-            "wake_mode": "manual",
+            "wake_mode": "guarded-dispatch"
+            if automatic_return and not managed_problem
+            else "manual",
             "policy_source": (
                 "Worktree-scoped Codex profile, on-request approvals (explicit opt-in)"
                 if managed and workspace_write
@@ -333,6 +355,8 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
                 roots[alias]["delegated_mail_slots"] = list(requested["managed_mail_handlers"])
             detached = current["endpoint"] == "managed-mail:disconnected"
             roots[alias]["mail_channel"] = "disconnected" if detached else "recorded"
+            if requested.get("managed_wait_reviewer") and not detached:
+                roots[alias]["wake_mode"] = "guarded-dispatch"
             if detached:
                 roots[alias]["next_action"] = (
                     f"Reconnect the same thread with harness resume {alias} --managed."
@@ -351,6 +375,7 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
     }
     if seat is not None:
         row = roots[seat]
+        summary["wake_mode"] = row.get("wake_mode", "manual")
         summary["actor_mode"] = row.get("actor_mode", ACTOR_MODE)
         if row["epoch"] is None:
             row["settings_source"] = "configuration"
@@ -360,6 +385,9 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
     modes = {root.get("actor_mode", ACTOR_MODE) for root in roots.values()}
     if modes:
         summary["actor_mode"] = next(iter(modes)) if len(modes) == 1 else "mixed"
+    wake_modes = {root.get("wake_mode", "manual") for root in roots.values()}
+    if wake_modes:
+        summary["wake_mode"] = next(iter(wake_modes)) if len(wake_modes) == 1 else "mixed"
     return {
         **summary,
         "held": held,

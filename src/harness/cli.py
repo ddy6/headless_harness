@@ -87,6 +87,11 @@ def parser() -> argparse.ArgumentParser:
         help="allow an enrolled startup mail handler to read and acknowledge assigned claims",
     )
     start.add_argument(
+        "--automatic-return",
+        action="store_true",
+        help="enroll the managed reviewer for one-shot original-job returns",
+    )
+    start.add_argument(
         "--graph",
         action="store_true",
         help="enable the pinned private graph handler for this managed generation",
@@ -463,6 +468,7 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
             workspace_write=args.workspace_write,
             delegate_mail=args.delegate_mail,
             graph_work=args.graph,
+            automatic_return=args.automatic_return,
         )
     if args.command == "rebind":
         deploy = rebind_deployment(

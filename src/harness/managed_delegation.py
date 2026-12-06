@@ -10,9 +10,9 @@ from . import dispatch, mail, store, waits
 _RECEIPT_IDS = ("spawn_turn", "spawn_item", "boot_turn")
 
 
-def profile_names(spec):
+def profile_names(spec, *, names=None):
     result = {}
-    for name in spec.get("peer_mail_handlers", ()):
+    for name in spec.get("peer_mail_handlers", ()) if names is None else names:
         slot = spec["slots"][name]
         if slot["activation"] == "startup" and slot["count"] == 1:
             identity = [
@@ -30,11 +30,15 @@ def profile_names(spec):
 
 def role_files(directory, scratch, spec):
     """Derive per-server role TOMLs from immutable launch snapshots, including on resume."""
-    declared = spec.get("managed_mail_handlers", {})
-    if not declared:
-        return {}
-    if declared != profile_names(spec):
+    declared = dict(spec.get("managed_mail_handlers", {}))
+    if declared and declared != profile_names(spec):
         raise store.StateConflict("Recorded native mail role names differ from their launch pins.")
+    wait_profile = spec.get("managed_wait_reviewer")
+    if wait_profile:
+        names = profile_names(spec, names=("reviewer",))
+        if names["reviewer"] != wait_profile:
+            raise store.StateConflict("Recorded reviewer differs from its WAIT launch pin.")
+        declared.update(names)
     result = {}
     for name, profile in declared.items():
         slot = spec["slots"][name]
@@ -64,9 +68,14 @@ def role_files(directory, scratch, spec):
     return result
 
 
-def binding(root, spec, participant):
+def binding(root, spec, participant, *, wait_reviewer=False):
     """Translate host-proven facts through this generation's configured duty."""
-    for name, profile in spec.get("managed_mail_handlers", {}).items():
+    profiles = (
+        {"reviewer": spec["managed_wait_reviewer"]}
+        if wait_reviewer
+        else spec.get("managed_mail_handlers", {})
+    )
+    for name, profile in profiles.items():
         slot = spec["slots"][name]
         if (
             participant.get("parent") == root.thread
@@ -85,10 +94,10 @@ def binding(root, spec, participant):
                 root.epoch,
                 name,
                 slot["role"],
-                frozenset({"peer-mail"}),
+                frozenset({"wait-owner"} if wait_reviewer else {"peer-mail"}),
                 dispatch.ChildState.READY,
             )
-    raise store.StateConflict("The native child does not match its pinned mail slot and policy.")
+    raise store.StateConflict("The native child does not match its pinned slot and policy.")
 
 
 def _bind_ready(db, root, spec, observations):
@@ -210,6 +219,12 @@ def checkpoint(db, root, spec, active_seconds, transport, *, reconnected=False):
         participants = (
             transport.ready_participants(prior=prior) if prior else transport.ready_participants()
         )
+        if spec.get("managed_wait_reviewer") and "reviewer" not in spec.get(
+            "managed_mail_handlers", {}
+        ):
+            participants = [
+                row for row in participants if row["profile"] != spec["managed_wait_reviewer"]
+            ]
         return _bind_ready(db, root, spec, participants)
 
     mail._actor(db, root)
