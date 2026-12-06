@@ -223,3 +223,16 @@ def test_launch_rejects_unbounded_roster_or_nonabsolute_role_asset(tmp_path, lau
             {**role_paths, "luna": Path("relative.md")},
             alias="engine",
         )
+
+
+@pytest.mark.parametrize(
+    "version,available", [("0.173.0", True), ("0.174.0", True), ("0.175.0", False)]
+)
+def test_managed_host_versions(monkeypatch, version, available):
+    from harness import managed
+
+    report = {"native_launch_available": True, "cli_version": version}
+    monkeypatch.setattr(managed.sys, "platform", "darwin")
+    assert (managed.availability(report) is None) is available
+    monkeypatch.setattr(managed.sys, "platform", "linux")
+    assert managed.availability(report)

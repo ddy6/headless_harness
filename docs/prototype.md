@@ -40,7 +40,7 @@ The development mail adapter commits each message to the inbox before it attempt
 
 ### Managed root mail in the development CLI
 
-On macOS with Codex 0.173.0, preview each seat with `harness launch SEAT --managed --dry-run`. Start the seats in their own terminals with `harness launch engine --managed` and `harness launch review --managed`. Each uses the native Codex terminal, the built-in read-only profile and on-request approvals. The managed launcher holds the connection to that terminal and registers its first verified turn. A root can use the native `harness_mail` tool to list its inbox, publish a message, claim it, read its body and acknowledge it. A correlated reply includes the original message ID. The operator can inspect envelope metadata with `harness inbox list review --json`.
+On macOS with Codex 0.173.0 or 0.174.0, preview each seat with `harness launch SEAT --managed --dry-run`. Start the seats in their own terminals with `harness launch engine --managed` and `harness launch review --managed`. Each uses the native Codex terminal, the built-in read-only profile and on-request approvals. The managed launcher holds the connection to that terminal and registers its first verified turn. A root can use the native `harness_mail` tool to list its inbox, publish a message, claim it, read its body and acknowledge it. A correlated reply includes the original message ID. The operator can inspect envelope metadata with `harness inbox list review --json`.
 
 Run `harness resume review --managed` after closing the review terminal. Enter an ordinary prompt to verify the new connection to the same thread. An open claim can be recovered by claiming its message ID again. A failed notice leaves the message available for pickup. The read-only managed mailbox applies to the enrolled roots. Opt-in delegated handlers are described below. Job return defaults to manual. A new read-only managed root can opt into automatic return. The default launcher continues to inherit the operator’s Codex settings. The managed path starts a Harness supervisor, a Codex app server and a foreground Codex terminal per seat.
 
@@ -75,7 +75,7 @@ If the checkpoint response is lost, another checkpoint can return the existing o
 
 ## Return to a running job
 
-On macOS with Codex 0.173.0, `harness launch engine --managed --automatic-return` opts a read-only root into one-shot job return. The seat needs one startup reviewer with the `wait-owner` duty. Use `--dry-run` to preview the launch. The root retains its original shell handle and assigns its verified reviewer the cycle and due time. A caller may supply a latest time to submit the wake. An ordinary WAIT has no expiry.
+On macOS with Codex 0.173.0 or 0.174.0, `harness launch engine --managed --automatic-return` opts a read-only root into one-shot job return. The seat needs one startup reviewer with the `wait-owner` duty. Use `--dry-run` to preview the launch. The root retains its original shell handle and assigns its verified reviewer the cycle and due time. A caller may supply a latest time to submit the wake. An ordinary WAIT has no expiry.
 
 The reviewer checks the original parent after the due time. A competing human turn or withdrawal before dispatch prevents the wake. An unknown send stays recorded for reconciliation. Reconnecting preserves pending work and its handle reference.
 
@@ -84,7 +84,7 @@ On a guarded return, the root polls its original handle first, then calls `harne
 
 ## Branch a managed root
 
-On the qualified macOS Codex 0.173.0 host, start from a second terminal in the initialized deployment. Supply a fresh seat alias. The source can continue working.
+On macOS with Codex 0.173.0 or 0.174.0, start from a second terminal in the initialized deployment. Supply a fresh seat alias. The source can continue working.
 
 ```sh
 harness root branch engine --as experiment --dry-run

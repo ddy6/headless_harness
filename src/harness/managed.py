@@ -63,8 +63,8 @@ TOOL_SPEC = {
 def availability(report):
     if not report["native_launch_available"]:
         return report.get("launch_problem") or "Codex unavailable"
-    if sys.platform != "darwin" or report.get("cli_version") != "0.173.0":
-        return "managed launch currently requires macOS and Codex 0.173.0"
+    if sys.platform != "darwin" or report.get("cli_version") not in {"0.173.0", "0.174.0"}:
+        return "managed launch currently requires macOS and Codex 0.173.0 or 0.174.0"
     return None
 
 
