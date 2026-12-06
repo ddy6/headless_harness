@@ -129,10 +129,11 @@ def plan_files(
 
 
 @contextmanager
-def locked_directory(directory: Path):
+def locked_directory(directory: Path, *, create=True):
     if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
         raise InstallConflict(".harness must be a directory within this worktree.")
-    directory.mkdir(mode=0o755, exist_ok=True)
+    if create:
+        directory.mkdir(mode=0o755, exist_ok=True)
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)

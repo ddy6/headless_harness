@@ -161,7 +161,7 @@ def recover(directory):
     return False
 
 
-def apply(project, transform, *, dry_run=False, pin=None):
+def apply(project, transform, *, dry_run=False, pin=None, guard=None):
     directory = project / ".harness"
 
     def plan():
@@ -169,6 +169,8 @@ def apply(project, transform, *, dry_run=False, pin=None):
         if not lock:
             raise InstallConflict("Run harness init before editing roles and seats.")
         before = read_config(directory)
+        if guard is not None:
+            guard(before)
         after = transform(dict(before))
         old, new = compile_portable(before)[0], compile_portable(after)[0]
         paths = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
@@ -217,7 +219,9 @@ def apply(project, transform, *, dry_run=False, pin=None):
         if managed_path(directory, PENDING).exists():
             raise InstallConflict("Complete the recorded edit with harness init before previewing.")
         return plan()[0]
-    with locked_directory(directory):
+    with locked_directory(directory, create=guard is None):
+        if guard is not None and managed_path(directory, PENDING).exists():
+            raise InstallConflict("Resolve the pending configuration edit with harness init first.")
         recover(directory)
         result, journal = plan()
         if result["files"] or (

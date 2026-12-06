@@ -85,19 +85,58 @@ def _compile(files, catalog):
     return compile_config(files, catalog=catalog), catalog
 
 
-def _save(repo, kind, name, files, pins) -> str:
+def _latest(directory):
+    revisions = []
+    for path in directory.iterdir():
+        match = _VERSION_FILE.fullmatch(path.name)
+        if match:
+            discovery._private_node(path, directory=False)
+            revisions.append(int(match.group(1)))
+    return max(revisions, default=0)
+
+
+def latest(repo, kind, name):
+    """Read a library head without creating a directory or a revision."""
+    if kind not in ("roles", "templates"):
+        raise LibraryConflict("Unsupported library kind.")
+    path = discovery._state_directory(repo)
+    for part in (None, "library", kind, _name(name)):
+        if part is not None:
+            path /= part
+        if not discovery._private_node(path, directory=True):
+            return 0
+    return _latest(path)
+
+
+def saved_references(repo):
+    """List the latest named versions in this operator's private library, on request."""
+    root = discovery._state_directory(repo)
+    result = {"roles": [], "templates": []}
+    if not discovery._private_node(root, directory=True) or not discovery._private_node(
+        root / "library", directory=True
+    ):
+        return result
+    for kind, entries in result.items():
+        folder = root / "library" / kind
+        if discovery._private_node(folder, directory=True):
+            for path in sorted(folder.iterdir()):
+                if _NAME.fullmatch(path.name):
+                    rev = latest(repo, kind, path.name)
+                    if rev:
+                        entries.append(f"{path.name}@{rev}")
+    return result
+
+
+def _save(repo, kind, name, files, pins, *, expected_latest=None) -> str:
     try:
         directory = _location(repo, kind, name, create=True)
         lock = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            revisions = []
-            for path in directory.iterdir():
-                match = _VERSION_FILE.fullmatch(path.name)
-                if match:
-                    discovery._private_node(path, directory=False)
-                    revisions.append(int(match.group(1)))
-            revision = max(revisions, default=0) + 1
+            previous = _latest(directory)
+            if expected_latest is not None and previous != expected_latest:
+                raise LibraryConflict("A newer library revision exists. Review the save again.")
+            revision = previous + 1
             payload = {
                 "schema": 1,
                 "kind": kind,
@@ -236,7 +275,7 @@ def _read(repo, kind, ref, catalog):
     return dict(files), compiled["role_revisions"], catalog
 
 
-def save_template(repo, files: Mapping[str, str], name: str, *, catalog=None) -> str:
+def prepare_template(files: Mapping[str, str], name: str, *, catalog=None):
     """Save the template's roles and logical layout without local worktrees."""
     _name(name)
     _, catalog = _compile(files, catalog)
@@ -245,7 +284,12 @@ def save_template(repo, files: Mapping[str, str], name: str, *, catalog=None) ->
         root.pop("worktree", None)
     portable = _portable_files(manifest, files)
     pinned = _compile(portable, catalog)[0]["role_revisions"]
-    return _save(repo, "templates", name, portable, pinned)
+    return portable, pinned
+
+
+def save_template(repo, files, name, *, catalog=None, expected_latest=None) -> str:
+    portable, pinned = prepare_template(files, name, catalog=catalog)
+    return _save(repo, "templates", name, portable, pinned, expected_latest=expected_latest)
 
 
 def template_files(repo, ref: str, *, catalog=None) -> dict[str, str]:
@@ -253,7 +297,7 @@ def template_files(repo, ref: str, *, catalog=None) -> dict[str, str]:
     return _read(repo, "templates", ref, catalog)[0]
 
 
-def save_role(repo, files: Mapping[str, str], role: str, as_name: str, *, catalog=None) -> str:
+def prepare_role(files: Mapping[str, str], role: str, as_name: str, *, catalog=None):
     """Save the named role and the exact child roles it references."""
     _name(as_name)
     compiled, catalog = _compile(files, catalog)
@@ -289,7 +333,12 @@ def save_role(repo, files: Mapping[str, str], role: str, as_name: str, *, catalo
     pinned = _compile(portable, catalog)[0]["role_revisions"]
     if any(pinned[child] != compiled["role_revisions"][child] for child in children):
         raise LibraryConflict("Export changed a pinned child role")
-    return _save(repo, "roles", as_name, portable, pinned)
+    return portable, pinned
+
+
+def save_role(repo, files, role, as_name, *, catalog=None, expected_latest=None) -> str:
+    portable, pinned = prepare_role(files, role, as_name, catalog=catalog)
+    return _save(repo, "roles", as_name, portable, pinned, expected_latest=expected_latest)
 
 
 def import_role(repo, files: Mapping[str, str], ref: str, *, catalog=None) -> dict[str, str]:
