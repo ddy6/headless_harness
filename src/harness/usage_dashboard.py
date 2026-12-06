@@ -74,6 +74,40 @@ def write(
     if target.exists() or target.is_symlink():
         raise ValueError("The dashboard output already exists; choose a new path.")
     scope = f"seat {seat}" if seat else "team"
+    document = render(datasets, scope)
+    encoded = document.encode("utf-8")
+    flags = os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY
+    try:
+        fd = os.open(target, flags, 0o600)
+    except FileExistsError as error:
+        raise ValueError("The dashboard output already exists; choose a new path.") from error
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
+    try:
+        opened = webbrowser.open(target.as_uri()) if open_browser else False
+    except (OSError, webbrowser.Error):
+        opened = False
+    return {
+        "path": str(target),
+        "scope": scope,
+        "comparison_count": len(datasets) - 1,
+        "opened": bool(opened),
+        "coverage_mode": "observed-only",
+        "no_coverage_worktrees": [
+            item["label"]
+            for item in datasets
+            if not (item["coverage"]["threads"] or item["timing"]["days"])
+        ],
+    }
+
+
+def render(datasets, scope, *, navigation=""):
     head = (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -83,7 +117,7 @@ def write(
         "h1{font-size:1.8rem}table{border-collapse:collapse;width:100%;margin:1.5rem 0}"
         "th,td{padding:.65rem;border-bottom:1px solid #ccd1d1;text-align:left}"
         "th{background:#f4f6f7}.muted{color:#566573}code{white-space:nowrap}</style></head><body>"
-        f"<h1>Harness usage snapshots</h1><p>Scope: {html.escape(scope)}. "
+        f"{navigation}<h1>Harness usage snapshots</h1><p>Scope: {html.escape(scope)}. "
         "Native counters and root time observed during managed connections.</p>"
         "<table><thead><tr><th>Worktree</th><th>Recording</th><th>Coverage</th>"
         "<th>Root input / output / total</th><th>Child input / output / total</th>"
@@ -131,7 +165,7 @@ def write(
                 "<th>Inclusive tokens/h</th><th>Matched tokens</th><th>Clock gaps</th>"
                 f"</tr></thead><tbody>{rows}</tbody></table></details>"
             )
-    document = (
+    return (
         head + "".join(body) + "</tbody></table>"
         '<p class="muted">Team time sums observed connected hours across managed roots. '
         "The rate includes root and verified child tokens matched to those hours. "
@@ -139,36 +173,6 @@ def write(
         + "".join(days)
         + "</body></html>\n"
     )
-    encoded = document.encode("utf-8")
-    flags = os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY
-    try:
-        fd = os.open(target, flags, 0o600)
-    except FileExistsError as error:
-        raise ValueError("The dashboard output already exists; choose a new path.") from error
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(encoded)
-            stream.flush()
-            os.fsync(stream.fileno())
-    except BaseException:
-        target.unlink(missing_ok=True)
-        raise
-    try:
-        opened = webbrowser.open(target.as_uri()) if open_browser else False
-    except (OSError, webbrowser.Error):
-        opened = False
-    return {
-        "path": str(target),
-        "scope": scope,
-        "comparison_count": len(datasets) - 1,
-        "opened": bool(opened),
-        "coverage_mode": "observed-only",
-        "no_coverage_worktrees": [
-            item["label"]
-            for item in datasets
-            if not (item["coverage"]["threads"] or item["timing"]["days"])
-        ],
-    }
 
 
 def _timing_cells(timing):

@@ -593,14 +593,22 @@ class ManagedMailbox:
             raise
 
 
-def _listen(mailbox, listener, stop):
+def _listen(mailbox, listener, stop, presence=None):
     with selectors.DefaultSelector() as events:
         events.register(listener, selectors.EVENT_READ)
         events.register(stop, selectors.EVENT_READ)
+        if presence is not None:
+            events.register(presence, selectors.EVENT_READ)
         while True:
             ready = events.select()
             if any(key.fileobj is stop for key, _ in ready):
                 return
+            if presence is not None and any(key.fileobj is presence for key, _ in ready):
+                from .presence import answer
+
+                answer(presence, mailbox)
+                if not any(key.fileobj is listener for key, _ in ready):
+                    continue
             data = listener.recv(512)
             if len(data) > 128 or not data.isascii():
                 continue
@@ -774,7 +782,12 @@ def _run_session(deployment, reservation, alias, worktree, spec, argv, previous,
         reader, closer = socket.socketpair()
         stack.enter_context(reader)
         stack.enter_context(closer)
-        worker = threading.Thread(target=_listen, args=(mailbox, listener, reader), daemon=True)
+        presence = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+        presence.bind(str(path.with_name("presence")))
+        presence.listen(4)
+        worker = threading.Thread(
+            target=_listen, args=(mailbox, listener, reader, presence), daemon=True
+        )
         worker.start()
         try:
             extra = {"resume_thread_id": resume_id} if resume_id else {}

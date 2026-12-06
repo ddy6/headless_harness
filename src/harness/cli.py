@@ -133,6 +133,15 @@ def parser() -> argparse.ArgumentParser:
 
     graph_cli.register(commands, output_flag)
     terminal_open.register(commands, output_flag)
+    teams = commands.add_parser("teams", help="inspect all locally registered teams")
+    output_flag(teams)
+    dashboard = teams.add_subparsers(dest="teams_action").add_parser(
+        "dashboard", help="serve the local Teams and Usage pages"
+    )
+    dashboard.add_argument(
+        "--open", action="store_true", help="open the local dashboard in your browser"
+    )
+
     doctor = commands.add_parser("doctor", help="inspect local Codex capabilities")
     doctor.add_argument(
         "--host", action="store_true", help="inspect the local host and installed binary"
@@ -252,6 +261,15 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
         from . import terminal_open
 
         return terminal_open.dispatch(args)
+    if args.command == "teams":
+        from . import teams
+
+        if args.teams_action == "dashboard":
+            from . import teams_dashboard
+
+            teams_dashboard.serve(open_browser=args.open)
+            return {}
+        return {"teams": teams.inventory()}
     if args.command == "doctor" and args.self_test:
         if args.ledger or args.host or args.migrate:
             raise ValueError("Run doctor --self-test separately from host and ledger checks.")
@@ -543,6 +561,17 @@ def render(payload: dict, machine: bool) -> None:
     if "roles" in payload:
         for name, role in sorted(payload["roles"].items()):
             print(f"{name:<18} {role['kind']}", file=stream)
+    if "teams" in payload:
+        overview = payload["teams"]
+        print(
+            f"{len(overview['teams'])} registered teams · {overview['refreshed_at']}", file=stream
+        )
+        for team in overview["teams"]:
+            print(f"{team['repository']}  {team['deployment']}  {team['coverage']}", file=stream)
+            for seat in team["seats"]:
+                print(
+                    f"  {seat['alias']:<18} {seat['status']}  {seat['worktree'] or ''}", file=stream
+                )
     if "usage" in payload:
         usage_report = payload["usage"]
         enabled = usage_report.get("enabled") is True

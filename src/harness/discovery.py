@@ -167,7 +167,7 @@ def discover(path: Path) -> Repository:
     )
 
 
-def _state_directory(repo: Repository) -> Path:
+def _state_directory(repo: Repository | None = None) -> Path:
     override = os.environ.get("XDG_STATE_HOME")
     if override:
         base = Path(override)
@@ -181,7 +181,7 @@ def _state_directory(repo: Repository) -> Path:
     if target.is_symlink():
         raise DiscoveryConflict(f"Harness private state directory is a symlink: {target}")
     state = target.resolve()
-    if any(
+    if repo is not None and any(
         state.is_relative_to(path) for path in (repo.worktree, repo.common_dir, *repo.worktrees)
     ):
         raise DiscoveryConflict(
@@ -344,10 +344,7 @@ def deployment_for(repo: Repository, *, create: bool = False) -> Deployment | No
         if not create:
             # Harness registries use rollback journals. Opening an externally converted
             # WAL registry even with mode=ro can create shared-memory sidecars.
-            with registry.open("rb") as stream:
-                stream.seek(18)
-                if 2 in stream.read(2):
-                    raise DiscoveryConflict("Registry WAL mode is unsupported for inspection")
+            _check_registry_journal(registry)
         mode = "rw" if create else "ro"
         with closing(
             sqlite3.connect(registry.as_uri() + f"?mode={mode}", uri=True, timeout=5)
@@ -357,6 +354,53 @@ def deployment_for(repo: Repository, *, create: bool = False) -> Deployment | No
                 return _resolve_deployment(connection, state, repo, identity, create)
     except (OSError, RuntimeError, sqlite3.Error) as error:
         raise DiscoveryConflict(f"Could not access private deployment registry: {error}") from error
+
+
+def _check_registry_journal(registry):
+    with registry.open("rb") as stream:
+        stream.seek(18)
+        if 2 in stream.read(2):
+            raise DiscoveryConflict("Registry WAL mode is unsupported for inspection")
+
+
+def registrations():
+    """Snapshot only this install's existing registration rows, without creating state."""
+    state = _state_directory()
+    registry = state / "registry.sqlite3"
+    if not _private_node(state, directory=True) or not _private_node(registry, directory=False):
+        return state, []
+    _check_registry_journal(registry)
+    with closing(sqlite3.connect(registry.as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        if not _schema_ready(db, create=False):
+            return state, []
+        return state, [
+            dict(row) for row in db.execute("SELECT * FROM registrations ORDER BY common_dir")
+        ]
+
+
+def registered_worktrees(state, row):
+    """Verify the registered common directory before asking Git about its own worktrees."""
+    common = Path(os.fsdecode(row["common_dir"]))
+    info = common.stat()
+    if common.resolve(strict=True) != common or (str(info.st_dev), str(info.st_ino)) != (
+        row["device"],
+        row["inode"],
+    ):
+        raise DiscoveryConflict("The registered Git directory moved or changed identity.")
+    dep = _registered_deployment(state, row["deployment_id"])
+    args = ("--git-dir", str(common))
+    if (
+        _line(_git(common, *args, "rev-parse", "--show-object-format=storage").stdout)
+        != row["object_format"]
+    ):
+        raise DiscoveryConflict("The registered Git object format changed.")
+    records = _git(common, *args, "worktree", "list", "--porcelain", "-z").stdout.split(b"\x00")
+    paths = [Path(os.fsdecode(record[9:])) for record in records if record.startswith(b"worktree ")]
+    if any(state.is_relative_to(p.resolve()) for p in (common, *paths)):
+        raise DiscoveryConflict("Private state must be outside every worktree.")
+    return dep, common, paths
 
 
 def _require_absent(previous: Path) -> None:

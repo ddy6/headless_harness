@@ -1359,6 +1359,19 @@ class ManagedTransport:
             and settings.get("developer_instructions") is None
         )
 
+    def connection_healthy(self):
+        """Inspect this supervisor's admitted terminal lifetime without sending native traffic."""
+        with self._state:
+            return bool(
+                self._thread
+                and self._front
+                and self._grants
+                and not self._closing.is_set()
+                and self._failure is None
+                and self._tui
+                and self._tui.poll() is None
+            )
+
     def writer_for(self, thread_id, turn_id):
         """Return a joined writer only during the current verified lifetime."""
         with self._state:

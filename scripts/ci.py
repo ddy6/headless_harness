@@ -217,6 +217,15 @@ def verify_config_cli(cli: Path, temp: Path, version: str) -> None:
         or not {"engineer", "integrator", "luna"} <= roles["roles"].keys()
     ):
         raise ValueError("Installed CLI could not read back the team roles")
+    overview = json.loads(subprocess.check_output([cli, "teams", "--json"], cwd=temp, env=env))[
+        "teams"
+    ]
+    if (
+        len(overview["teams"]) != 1
+        or overview["teams"][0]["deployment"] != applied["deployment"]
+        or overview["teams"][0]["counts"]["configured"] != 2
+    ):
+        raise ValueError("Installed Teams inventory failed to identify the registered pilot")
     if any(row["action"] != "unchanged" for row in command("init")["files"]):
         raise ValueError("Installed CLI rewrote an unchanged team")
     if command("peers")["peers"] or command("inbox", "list")["messages"]:

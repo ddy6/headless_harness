@@ -1,0 +1,206 @@
+"""A request-time inventory of repositories explicitly registered with this install."""
+
+import os
+import sqlite3
+import stat
+import tomllib
+from collections import Counter
+from datetime import UTC, datetime
+from pathlib import Path
+
+from . import config, discovery, presence, store
+
+# Project exactly the fields used for status. Messages, instructions, graph plans,
+# receipts and native history do not enter this view.
+_ROSTER = """SELECT l.alias,l.id AS lineage,l.epoch,l.retired,g.phase,g.native_thread,g.worktree,
+    g.endpoint,i.phase AS intent,json_type(s.spec,'$.fork')='object' AS fork
+    FROM lineages l JOIN generations g ON g.lineage=l.id AND g.epoch=l.epoch
+    LEFT JOIN launch_intents i ON i.lineage=l.id AND i.epoch=l.epoch
+    LEFT JOIN launch_specs s ON s.intent=i.id ORDER BY l.alias,l.retired"""
+_ERRORS = (OSError, ValueError, RuntimeError, sqlite3.Error)
+
+
+def _manifest(worktree):
+    directory = worktree / ".harness"
+    if directory.is_symlink():
+        raise ValueError("Invalid configuration directory")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(directory / "team.toml", flags), "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("Invalid configuration file")
+        data = stream.read(512 * 1024 + 1)
+    if len(data) > 512 * 1024:
+        raise ValueError("Configuration too large")
+    manifest = tomllib.loads(data.decode())
+    if (
+        manifest.get("schema") != 1
+        or not isinstance(manifest.get("team"), str)
+        or not isinstance(manifest.get("roots"), dict)
+    ):
+        raise ValueError("Invalid team or root roster")
+    config._text(manifest["team"], "team")
+    seats = {}
+    for alias, root in manifest["roots"].items():
+        config._name(alias, "root alias")
+        if not isinstance(root, dict) or not isinstance(root.get("worktree", "."), str):
+            raise ValueError("Invalid seat")
+        target = config._text(root.get("worktree", "."), "worktree")
+        seats[alias] = str((worktree / target).resolve())
+    return manifest["team"], seats
+
+
+def _status(row, deployment, paths):
+    if row["retired"]:
+        return "retired"
+    if row["phase"] == "parked":
+        return "parked"
+    if row["phase"] == "reserved":
+        return "failed" if row["intent"] == "failed" else "reserved"
+    if row["phase"] != "active" or not row["native_thread"]:
+        return "unknown"
+    if row["endpoint"] == "managed-mail:disconnected":
+        return "disconnected"
+    if row["worktree"] in paths:
+        expected = presence.proof(
+            deployment,
+            row["alias"],
+            row["lineage"],
+            row["epoch"],
+            row["native_thread"],
+            row["worktree"],
+        )
+        if presence.connected(row["endpoint"], expected):
+            return "connected"
+    return "bound-unconfirmed"
+
+
+def _registered(state, row):
+    deployment = row["deployment_id"]
+    team = {
+        "deployment": deployment,
+        "repository": "(unavailable)",
+        "name": None,
+        "worktree": None,
+        "coverage": "unavailable",
+        "seats": [],
+        "counts": None,
+    }
+    try:
+        if not isinstance(row["common_dir"], (bytes, str)):
+            raise ValueError("Invalid registered path")
+        registered = Path(os.fsdecode(row["common_dir"]))
+        team["repository"] = (
+            registered.parent.name if registered.name == ".git" else registered.name
+        )
+        dep, common, candidates = discovery.registered_worktrees(state, row)
+        available, manifests = [], []
+        partial = False
+        for path in candidates:
+            try:
+                if path.resolve(strict=True) != path or not path.is_dir():
+                    raise ValueError("Worktree unavailable")
+                if not (path / ".git").exists():
+                    if path == common:  # Bare main entry of a linked-worktree repo.
+                        continue
+                    raise ValueError("Worktree unavailable")
+                info = discovery._git(
+                    path, "rev-parse", "--path-format=absolute", "--git-common-dir"
+                ).stdout
+                if Path(discovery._line(info)).resolve(strict=True) != common:
+                    raise ValueError("Worktree identity changed")
+                available.append(str(path))
+                if os.path.lexists(path / ".harness" / "team.toml"):
+                    manifests.append((path, *_manifest(path)))
+            except _ERRORS:
+                partial = True
+        if not available:
+            return team, None
+        configured = {}
+        names = set()
+        for path, name, roots in manifests:
+            names.add(name)
+            for alias, location in roots.items():
+                configured.setdefault(alias, set()).add(location)
+        team.update(
+            name=" / ".join(sorted(names)) or None,
+            worktree=str(manifests[0][0]) if manifests else available[0],
+        )
+        with store.connect(dep.directory, deployment, readonly=True) as db:
+            ledger = db.execute(_ROSTER).fetchall()
+        seats = []
+        live_aliases = set()
+        for item in ledger:
+            if not item["retired"]:
+                live_aliases.add(item["alias"])
+            seats.append(
+                {
+                    "alias": item["alias"],
+                    "worktree": item["worktree"],
+                    "configured": item["alias"] in configured and not item["retired"],
+                    "fork": bool(item["fork"]),
+                    "bound": bool(item["native_thread"]) and not item["retired"],
+                    "status": _status(item, deployment, available),
+                }
+            )
+        for alias in sorted(configured.keys() - live_aliases):
+            locations = configured[alias]
+            seats.append(
+                {
+                    "alias": alias,
+                    "worktree": next(iter(locations)) if len(locations) == 1 else None,
+                    "configured": True,
+                    "fork": False,
+                    "bound": False,
+                    "status": "unlaunched"
+                    if len(locations) == 1 and locations <= set(available)
+                    else "unknown",
+                }
+            )
+        seats.sort(key=lambda item: (item["alias"], item["status"] == "retired"))
+        states = Counter(item["status"] for item in seats)
+        counts = {
+            "configured": len(configured) if manifests else None,
+            "roots": len(seats) - states["retired"],
+            "forks": sum(item["fork"] and item["status"] != "retired" for item in seats),
+            "bound": sum(item["bound"] for item in seats),
+            "pending_unknown": sum(
+                states[key] for key in ("reserved", "unknown", "bound-unconfirmed")
+            ),
+            **{
+                key: states[key]
+                for key in (
+                    "connected",
+                    "disconnected",
+                    "reserved",
+                    "parked",
+                    "retired",
+                    "failed",
+                    "unlaunched",
+                    "unknown",
+                    "bound-unconfirmed",
+                )
+            },
+        }
+        partial |= len(names) != 1 or any(len(paths) != 1 for paths in configured.values())
+        team.update(coverage="partial" if partial else "available", counts=counts, seats=seats)
+        return team, dep.directory
+    except _ERRORS:
+        return team, None
+
+
+def snapshot():
+    state, rows = discovery.registrations()
+    teams, directories = [], {}
+    for row in rows:
+        team, directory = _registered(state, row)
+        teams.append(team)
+        if directory is not None:
+            directories[team["deployment"]] = directory
+    return {
+        "refreshed_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "teams": teams,
+    }, directories
+
+
+def inventory():
+    return snapshot()[0]
