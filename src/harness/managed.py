@@ -136,6 +136,8 @@ class ManagedMailbox:
         self.thread = None
         self.active_turn = None
         self.turn_started = None
+        self.usage = None
+        self._resume_usage = None
         self.lock = threading.RLock()
 
     def connect(self):
@@ -210,6 +212,21 @@ class ManagedMailbox:
                             self.reservation["lineage"], self.reservation["epoch"], thread
                         )
                 self._record_root_settings(thread)
+                from .managed_usage import ManagedUsage
+
+                try:
+                    self.usage = ManagedUsage.open(
+                        self.deployment.directory,
+                        self.alias,
+                        self.root,
+                        fresh=self.previous is None,
+                    )
+                    if self.usage is not None and self._resume_usage is not None:
+                        self.usage.recorder.observe(thread, None, self._resume_usage)
+                except (ValueError, OSError, sqlite3.Error):
+                    self.usage = None
+                finally:
+                    self._resume_usage = None
             self.active_turn = turn
             self.turn_started = time.monotonic()
 
@@ -248,6 +265,8 @@ class ManagedMailbox:
             )
 
     def disconnected(self):
+        if self.usage is not None:
+            self.usage.close()
         if self.root is None:
             return
         with self.connect() as db, store.transaction(db):
@@ -260,6 +279,28 @@ class ManagedMailbox:
 
     def event(self, row):
         params = row.get("params") or {}
+        if (
+            self.previous is not None
+            and self.root is None
+            and row.get("method") == "thread/tokenUsage/updated"
+            and params.get("threadId") == self.previous.thread
+        ):
+            # A cold server can replay the old counter before the interactive writer is joined.
+            # Retain only numeric fields in memory until the original root is verified.
+            from .usage import TOKEN_FIELDS
+
+            snapshot = (params.get("tokenUsage") or {}).get("total")
+            if isinstance(snapshot, dict):
+                self._resume_usage = {
+                    k: snapshot[k] for k in TOKEN_FIELDS if type(snapshot.get(k)) is int
+                }
+        if self.usage is not None:
+            try:
+                self.usage.event(row.get("method"), params, self.transport)
+            except (ValueError, OSError, sqlite3.Error):
+                # An incomplete observation ends this interval. The next attach baselines anew.
+                self.usage.close()
+                self.usage = None
         if params.get("threadId") != self.thread:
             return
         if row.get("method") == "thread/settings/updated":

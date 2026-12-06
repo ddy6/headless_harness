@@ -90,6 +90,33 @@ def parser() -> argparse.ArgumentParser:
     status = commands.add_parser("status", help="read the local deployment and reservation state")
     status.add_argument("seat", nargs="?", help="inspect one seat and its startup slots")
     output_flag(status)
+    usage = commands.add_parser("usage", help="inspect opt-in native token usage coverage")
+    usage.set_defaults(usage_action="report")
+    usage.add_argument("--seat", help="show usage for one configured seat")
+    usage_actions = usage.add_subparsers(dest="usage_action")
+    usage_enable = usage_actions.add_parser("enable", help="start recording native usage events")
+    usage_enable.add_argument("--retention-days", type=int)
+    usage_enable.add_argument("--max-threads", type=int)
+    output_flag(usage_enable)
+    usage_disable = usage_actions.add_parser("disable", help="stop recording native usage events")
+    output_flag(usage_disable)
+    usage_dashboard = usage_actions.add_parser(
+        "dashboard", help="write an offline HTML report for this deployment"
+    )
+    usage_dashboard.add_argument("--to", type=Path, required=True, help="new HTML file to create")
+    usage_dashboard.add_argument("--seat", help="limit every worktree report to one seat")
+    usage_dashboard.add_argument(
+        "--compare-worktree",
+        type=Path,
+        action="append",
+        default=[],
+        help="explicit registered worktree to compare; may be repeated up to eight times",
+    )
+    usage_dashboard.add_argument(
+        "--open", action="store_true", help="open the saved local file in a browser"
+    )
+    output_flag(usage_dashboard)
+    output_flag(usage)
     doctor = commands.add_parser("doctor", help="inspect local Codex capabilities")
     doctor.add_argument(
         "--host", action="store_true", help="inspect the local host and installed binary"
@@ -237,6 +264,45 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
         return launch.resume_managed(discover(Path.cwd()), args.alias, prompt=args.prompt)
     if args.command == "resume" and getattr(args, "prompt", None) is not None:
         raise ValueError("--prompt requires --managed.")
+    if args.command == "usage":
+        from . import usage as usage_api
+
+        repo = discover(Path.cwd())
+        deployment = deployment_for(repo)
+        directory = deployment.directory if deployment else None
+        action = getattr(args, "usage_action", None) or "report"
+        if action == "enable":
+            result = usage_api.configure(
+                directory,
+                enabled=True,
+                retention_days=args.retention_days,
+                max_threads=args.max_threads,
+            )
+            message = (
+                "Native token usage recording enabled. Reconnect managed sessions to apply it."
+            )
+        elif action == "disable":
+            result = usage_api.configure(directory, enabled=False)
+            message = (
+                "Native token usage recording disabled. Reconnect managed sessions to apply it; "
+                "retained history is preserved."
+            )
+        elif action == "dashboard":
+            from . import usage_dashboard
+
+            result = usage_dashboard.write(
+                repo,
+                directory,
+                args.to,
+                seat=args.seat,
+                compare_worktrees=args.compare_worktree,
+                open_browser=args.open,
+            )
+            return {"dashboard": result}
+        else:
+            result = usage_api.report(directory, seat=args.seat)
+            message = None
+        return {"usage": result, **({"message": message} if message else {})}
     transition = args.command in {"park", "resume", "refresh", "retire", "handoff"}
     if transition and native is None:
         raise ActorUnavailable(
@@ -437,6 +503,75 @@ def render(payload: dict, machine: bool) -> None:
     if "roles" in payload:
         for name, role in sorted(payload["roles"].items()):
             print(f"{name:<18} {role['kind']}", file=stream)
+    if "usage" in payload:
+        usage_report = payload["usage"]
+        enabled = usage_report.get("enabled") is True
+        print(f"Native usage recording: {'enabled' if enabled else 'disabled'}", file=stream)
+        print(f"Coverage mode: {usage_report.get('coverage_mode', 'observed-only')}", file=stream)
+        coverage = usage_report.get("coverage") or {}
+        threads = coverage.get("threads", 0)
+        if threads:
+            print(
+                f"Observed {threads} native thread(s); "
+                f"{coverage.get('baseline_intervals', 0)} baseline interval(s), "
+                f"{coverage.get('counter_gaps', 0)} counter gap(s).",
+                file=stream,
+            )
+        else:
+            print("No usage coverage has been observed yet.", file=stream)
+            if not enabled:
+                print("Use `harness usage enable` to collect future native updates.", file=stream)
+        totals = usage_report.get("totals") or {}
+        for kind in ("root", "child"):
+            counts = totals.get(kind) or {}
+            if counts:
+                print(
+                    f"{kind.capitalize()} tokens: "
+                    f"input {counts.get('inputTokens', 0)}, "
+                    f"cached {counts.get('cachedInputTokens', 0)}, "
+                    f"cache-write {counts.get('cacheWriteInputTokens', 0)}, "
+                    f"output {counts.get('outputTokens', 0)}, "
+                    f"reasoning {counts.get('reasoningOutputTokens', 0)}, "
+                    f"total {counts.get('totalTokens', 0)}",
+                    file=stream,
+                )
+        for alias, seat_usage in sorted((usage_report.get("seats") or {}).items()):
+            print(
+                f"{alias}: {seat_usage.get('threads', 0)} tracked thread(s), "
+                f"{seat_usage.get('baseline_intervals', 0)} baseline interval(s), "
+                f"{seat_usage.get('counter_gaps', 0)} counter gap(s)",
+                file=stream,
+            )
+            for kind in ("root", "child"):
+                counts = seat_usage.get(kind) or {}
+                if counts:
+                    print(
+                        f"  {kind}: input {counts.get('inputTokens', 0)}, "
+                        f"output {counts.get('outputTokens', 0)}, "
+                        f"total {counts.get('totalTokens', 0)}",
+                        file=stream,
+                    )
+        print(
+            "Counts reflect native updates observed while recording was enabled; "
+            "they are not an account-spend total.",
+            file=stream,
+        )
+    if "dashboard" in payload:
+        dashboard = payload["dashboard"]
+        print(f"Saved offline usage dashboard: {dashboard['path']}", file=stream)
+        print(
+            f"Scope: {dashboard['scope']}   Explicit comparisons: {dashboard['comparison_count']}",
+            file=stream,
+        )
+        print(
+            "Browser: opened on request" if dashboard["opened"] else "Browser: not opened",
+            file=stream,
+        )
+        if dashboard["no_coverage_worktrees"]:
+            print(
+                "No usage coverage: " + ", ".join(dashboard["no_coverage_worktrees"]),
+                file=stream,
+            )
     if "roots" in payload:
         if payload.get("configuration_error"):
             print(

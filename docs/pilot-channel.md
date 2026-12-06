@@ -47,3 +47,13 @@ python3.11 -I scripts/pilot_channel.py --home "$channel" rollback "$version"
 ~~~
 
 Rollback selects a previously installed executable. Deployment data stays at its current revision. Confirm that the older version can read the current deployment state before rollback. Keep a matching backup for any data recovery. Public tagged releases have their own qualification and publication step. [Recovery](recovery.md) · [Release installation](operator-guide.md)
+
+## Inspect observed token usage
+
+Run `harness usage enable` in a registered deployment before starting or reconnecting its managed terminals. Use `harness usage` for the team and `harness usage --seat engine` for a root and its direct children. Add `--json` for numeric counters. Each deployment controls collection separately.
+
+The report separates the root's own usage from its verified children's usage. Cached input and reasoning output are included in the corresponding input and output counts. A reconnect starts a new observation interval. The first snapshot establishes a baseline if earlier work may have been missed. The report shows baseline intervals and counter gaps. Ordinary terminals and intervals while disconnected have no coverage. Continuous uptime and hourly rates are unavailable.
+
+The private store retains daily aggregates for 30 days and up to 256 threads by default. Set the bounds with `harness usage enable --retention-days 7 --max-threads 64`. A smaller limit can evict previously observed threads and their totals. `harness usage disable` stops further recording and keeps retained observations available for inspection. Collection uses native notifications during existing turns.
+
+Use `harness usage dashboard --to /private/path/team.html --open` to view a snapshot in your browser. Choose a fresh output filename. Add `--seat engine` to focus on a root or `--compare-worktree /path/to/another/team` to include another deployment. The HTML file works offline and contains the selected statistics.
