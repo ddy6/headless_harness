@@ -31,6 +31,7 @@ _FRONT_CONNECT_TIMEOUT = 30
 _FRONT_EXIT_GRACE = 1
 _APPROVAL = "on-request"
 _SERVER_FEATURES = {"multi_agent_v2", "multi_agent_v2_dynamic_tools"}
+_USAGE_EVENTS = {"thread/tokenUsage/updated", "turn/completed"}
 _ROLE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,95}")
 _DIRECT_TASK = re.compile(r"(?:/root/)?([A-Za-z0-9][A-Za-z0-9_-]{0,63})")
 _CHILD_LIMIT = 8
@@ -244,6 +245,7 @@ class _Turn:
     writer: str | None = None
     admitted: bool = False
     completed: bool = False
+    usage_stamp: tuple[int, int] | None = None
     calls: dict = field(default_factory=dict)
     seen_calls: set = field(default_factory=set)
 
@@ -332,6 +334,7 @@ class ManagedTransport:
         env: Mapping[str, str] | None = None,
         settings=(),
         root_permissions=None,
+        usage_enabled=None,
     ):
         if not Path(codex).is_absolute() or not Path(worktree).is_absolute():
             raise ValueError("Managed Codex executable and worktree must be absolute")
@@ -352,6 +355,9 @@ class ManagedTransport:
         self.settings = tuple(dict.fromkeys(settings))
         self.on_tool, self.on_event, self.on_admitted = on_tool, on_event, on_admitted
         self.on_child_tool = on_child_tool
+        self._usage_enabled = usage_enabled
+        self._usage_clock_closed = False
+        self._usage_end = None
         self.lifetime = object()
         self._state = threading.Condition()
         self._write_lock = threading.Lock()
@@ -981,10 +987,12 @@ class ManagedTransport:
                     self._check()
                     if not self._started:
                         raise ManagedTransportError("Managed Codex did not enroll a native thread")
+                    self._finish_usage_clock(clean=self._tui.returncode == 0)
                     return self._tui.returncode
         except OSError:
             raise ManagedTransportError("Could not run managed Codex terminal") from None
         finally:
+            self._finish_usage_clock(clean=False)
             self._revoke()
             self._close_front()
             _stop_process(self._tui)
@@ -1040,6 +1048,47 @@ class ManagedTransport:
                 self._tui.wait(timeout=_FRONT_EXIT_GRACE)
             except subprocess.TimeoutExpired:
                 self._fail("Managed Codex terminal disconnected unexpectedly")
+
+    def _usage_stamp(self):
+        if (
+            not self._usage_clock_closed
+            and self._failure is None
+            and self._usage_enabled is not None
+            and self._usage_enabled()
+        ):
+            return time.monotonic_ns(), time.time_ns()
+        return None
+
+    def _finish_usage_clock(self, *, clean):
+        with self._state:
+            if not self._usage_clock_closed:
+                self._usage_end = self._usage_stamp() if clean else None
+                self._usage_clock_closed = True
+
+    def usage_turn_stamp(self, thread, turn):
+        """Expose the local receipt time of the joined root turn to its usage observer."""
+        with self._state:
+            row = self._turns.get(turn) if thread == self._thread else None
+            return row.usage_stamp if row is not None else None
+
+    def finish_usage(self, handler):
+        """Offer the proved clean end after earlier queued observations, with bounded wait."""
+        stamp = self._usage_end
+        if stamp is None:
+            return
+        completed = threading.Event()
+
+        def finish():
+            try:
+                handler(stamp)
+            finally:
+                completed.set()
+
+        try:
+            self._actions.put_nowait((finish, ()))
+        except queue.Full:
+            return
+        completed.wait(0.5)
 
     @staticmethod
     def _refuse(front, request_id):
@@ -1376,7 +1425,17 @@ class ManagedTransport:
                 except Exception:
                     raise ManagedTransportError("Managed settings could not be recorded") from None
             elif self.on_event is not None:
-                self._schedule(self.on_event, row)
+                if method in _USAGE_EVENTS and self._usage_enabled is not None:
+                    with self._state:
+                        # False is a late event. None carries counters without a timed receipt.
+                        stamp = (
+                            False
+                            if self._usage_clock_closed or self._failure
+                            else self._usage_stamp()
+                        )
+                        self._schedule(self.on_event, row, stamp)
+                else:
+                    self._schedule(self.on_event, row)
             if self._front is not None:
                 self._front_send(self._front, row)
         else:
@@ -1429,6 +1488,7 @@ class ManagedTransport:
         self._turn_responses.pop(turn_id)
         if turn.writer is None and turn.sequence > request.sequence and self._grants:
             turn.writer = request.writer
+            turn.usage_stamp = self._usage_stamp()
             request.joined_turn = turn_id
             for child in self._children.values():
                 if child.spawn.turn == turn_id:

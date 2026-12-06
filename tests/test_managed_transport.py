@@ -862,6 +862,64 @@ def test_graph_accepts_only_its_own_reply_joined_to_fresh_start(
     assert broker.committed[-1] == (broker.thread, turn_id, "controller")
 
 
+def test_opted_in_usage_uses_receipt_order_even_when_callbacks_wait(tmp_path, monkeypatch):
+    enabled = False
+    wall = 20_000 * 86400 * 10**9
+    now = 0
+    reads = []
+    observed = []
+
+    def clock():
+        reads.append(now)
+        return now
+
+    def on_event(row, stamp=None):
+        if row["method"] in {"thread/tokenUsage/updated", "turn/completed"}:
+            observed.append((row["method"], stamp))
+
+    monkeypatch.setattr("harness.managed_transport.time.monotonic_ns", clock)
+    monkeypatch.setattr("harness.managed_transport.time.time_ns", lambda: wall + now)
+    broker = Broker(tmp_path, on_event=on_event, usage_enabled=lambda: enabled)
+    broker.enroll()
+    broker.turn_start("uncounted")
+    broker.event("turn/completed", turn={"id": "uncounted", "status": "completed"})
+    broker.drain_actions()
+    assert broker.usage_turn_stamp(broker.thread, "uncounted") is None
+    assert reads == []
+    assert observed == [("turn/completed", None)]
+    observed.clear()
+
+    enabled = True
+    now = 5
+    broker.turn_start("joined")
+    assert broker.usage_turn_stamp(broker.thread, "joined") == (5, wall + 5)
+    now = 10
+    broker.event("thread/tokenUsage/updated", turnId="joined", tokenUsage={"total": {}})
+    now = 15
+    broker.event("turn/completed", turn={"id": "joined", "status": "interrupted"})
+    now = 20
+    broker._finish_usage_clock(clean=True)
+    now = 25
+    broker.event("thread/tokenUsage/updated", turnId="joined", tokenUsage={"total": {}})
+    broker._finish_usage_clock(clean=False)
+    worker = threading.Thread(target=broker._work, daemon=True)
+    worker.start()
+    try:
+        broker.finish_usage(lambda stamp: observed.append(("clean-end", stamp)))
+    finally:
+        broker._actions.put_nowait(None)
+        worker.join(timeout=2)
+
+    assert reads == [5, 10, 15, 20]
+    assert observed == [
+        ("thread/tokenUsage/updated", (10, wall + 10)),
+        ("turn/completed", (15, wall + 15)),
+        ("thread/tokenUsage/updated", False),
+        ("clean-end", (20, wall + 20)),
+    ]
+    assert set(broker.front.messages[-1]) == {"method", "params"}
+
+
 def test_changed_policy_refuses_input_and_invalidates_existing_grant(tmp_path):
     broker = Broker(tmp_path)
     broker.enroll()

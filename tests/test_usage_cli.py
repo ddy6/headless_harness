@@ -218,10 +218,52 @@ def test_usage_dashboard_is_offline_bounded_and_explicit(tmp_path, monkeypatch, 
     assert target.stat().st_mode & 0o777 == 0o600
     document = target.read_text()
     assert "No coverage observed" in document
-    assert "account-spend total" in document
+    assert "Native counters and root time observed during managed connections" in document
     assert "http://" not in document and "https://" not in document
     assert "<script" not in document.lower()
     assert not state.exists()
+
+
+def test_usage_text_json_and_dashboard_show_matched_root_time(tmp_path, monkeypatch, capsys):
+    from harness import usage
+
+    project, _ = make_project(tmp_path, monkeypatch, register=True, capsys=capsys)
+    directory = deployment_for(discover(project)).directory
+    base = 20_000 * 86400
+    monkeypatch.setattr(usage.time, "time", lambda: base)
+    usage.configure(directory, enabled=True)
+    recorder = usage.UsageRecorder.open(directory, seat="engine", lineage="fixture", epoch=1)
+    recorder.attach("synthetic-native-root")
+    recorder.connected(stamp=(0, base * 10**9))
+    recorder.turn_started("fixture-turn", stamp=(2 * 10**9, (base + 2) * 10**9))
+    recorder.observe(
+        "synthetic-native-root",
+        None,
+        TOKEN_COUNTS,
+        fresh=True,
+        stamp=(4 * 10**9, (base + 4) * 10**9),
+    )
+    recorder.turn_completed("fixture-turn", stamp=(6 * 10**9, (base + 6) * 10**9))
+    recorder.disconnected(stamp=(10 * 10**9, (base + 10) * 10**9))
+
+    assert main(["usage", "--seat", "engine"]) == 0
+    rendered = capsys.readouterr().out
+    assert "10.00s connected, 4.00s active" in rendered
+    assert "2,520.0 tokens per connected root hour" in rendered
+    assert main(["usage", "--seat", "engine", "--json"]) == 0
+    timing = json.loads(capsys.readouterr().out)["usage"]["seats"]["engine"]["timing"]
+    assert timing["inclusive_tokens"] == 7
+    assert timing["tokens_per_hour"] == 2520
+    day = next(iter(timing["days"]))
+
+    destination = tmp_path / "timing.html"
+    assert main(["usage", "dashboard", "--seat", "engine", "--to", str(destination), "--json"]) == 0
+    dashboard = json.loads(capsys.readouterr().out)["dashboard"]
+    assert not dashboard["no_coverage_worktrees"]
+    html = destination.read_text()
+    assert f"<th>{day}</th>" in html
+    assert "<td>10.00</td><td>4.00</td><td>2,520.0</td>" in html
+    assert "synthetic-native-root" not in html and "fixture-turn" not in html
 
 
 def test_usage_dashboard_opens_only_when_requested(tmp_path, monkeypatch, capsys):

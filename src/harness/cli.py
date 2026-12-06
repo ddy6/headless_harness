@@ -532,6 +532,8 @@ def render(payload: dict, machine: bool) -> None:
         print(f"Coverage mode: {usage_report.get('coverage_mode', 'observed-only')}", file=stream)
         coverage = usage_report.get("coverage") or {}
         threads = coverage.get("threads", 0)
+        timing = usage_report.get("timing") or {}
+        has_timing = bool(timing.get("connected_seconds") or timing.get("clock_gaps"))
         if threads:
             print(
                 f"Observed {threads} native thread(s); "
@@ -539,10 +541,23 @@ def render(payload: dict, machine: bool) -> None:
                 f"{coverage.get('counter_gaps', 0)} counter gap(s).",
                 file=stream,
             )
-        else:
+        elif not has_timing:
             print("No usage coverage has been observed yet.", file=stream)
             if not enabled:
                 print("Use `harness usage enable` to collect future native updates.", file=stream)
+        if has_timing:
+            rate = timing["tokens_per_hour"]
+            rate_text = (
+                f"{rate:,.1f} tokens per connected root hour"
+                if rate is not None
+                else "rate unavailable"
+            )
+            print(
+                f"Observed root time {timing['connected_seconds']:,.2f}s connected, "
+                f"{timing['active_seconds']:,.2f}s active, {rate_text}; "
+                f"{timing['clock_gaps']} clock gap(s).",
+                file=stream,
+            )
         totals = usage_report.get("totals") or {}
         for kind in ("root", "child"):
             counts = totals.get(kind) or {}
@@ -564,6 +579,15 @@ def render(payload: dict, machine: bool) -> None:
                 f"{seat_usage.get('counter_gaps', 0)} counter gap(s)",
                 file=stream,
             )
+            seat_time = seat_usage.get("timing") or {}
+            if seat_time.get("connected_seconds") or seat_time.get("clock_gaps"):
+                rate = seat_time["tokens_per_hour"]
+                rate_text = f"{rate:,.1f} tokens/h" if rate is not None else "rate unavailable"
+                print(
+                    f"  observed {seat_time['connected_seconds']:,.2f}s connected, "
+                    f"{seat_time['active_seconds']:,.2f}s active, {rate_text}",
+                    file=stream,
+                )
             for kind in ("root", "child"):
                 counts = seat_usage.get(kind) or {}
                 if counts:

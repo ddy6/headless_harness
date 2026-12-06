@@ -32,6 +32,7 @@ def write(
                 "enabled": report["enabled"],
                 "coverage": report["coverage"],
                 "totals": report["totals"],
+                "timing": report["timing"],
             }
         )
 
@@ -83,20 +84,23 @@ def write(
         "th,td{padding:.65rem;border-bottom:1px solid #ccd1d1;text-align:left}"
         "th{background:#f4f6f7}.muted{color:#566573}code{white-space:nowrap}</style></head><body>"
         f"<h1>Harness usage snapshots</h1><p>Scope: {html.escape(scope)}. "
-        "Observed native token counters only; this is not an account-spend total.</p>"
+        "Native counters and root time observed during managed connections.</p>"
         "<table><thead><tr><th>Worktree</th><th>Recording</th><th>Coverage</th>"
-        "<th>Root input / output / total</th><th>Child input / output / total</th></tr></thead><tbody>"
+        "<th>Root input / output / total</th><th>Child input / output / total</th>"
+        "<th>Connected (s)</th><th>Active (s)</th><th>Inclusive tokens/h</th></tr></thead><tbody>"
     )
     body = []
+    days = []
     for item in datasets:
         coverage = item["coverage"]
+        timing = item["timing"]
         if coverage["threads"]:
             coverage_text = (
                 f"{coverage['threads']} thread(s); {coverage['baseline_intervals']} baseline(s); "
                 f"{coverage['counter_gaps']} gap(s)"
             )
         else:
-            coverage_text = "No coverage observed"
+            coverage_text = "Timing only" if timing["days"] else "No coverage observed"
 
         def triplet(kind):
             counts = item["totals"].get(kind) or {}
@@ -112,12 +116,28 @@ def write(
             f"<td>{html.escape(coverage_text)}</td>"
             f"<td>{html.escape(triplet('root'))}</td>"
             f"<td>{html.escape(triplet('child'))}</td>"
+            f"{_timing_cells(timing)}"
             "</tr>"
         )
+        if timing["days"]:
+            rows = "".join(
+                f"<tr><th>{html.escape(day)}</th>{_timing_cells(values)}"
+                f"<td>{values['inclusive_tokens']:,}</td><td>{values['clock_gaps']}</td></tr>"
+                for day, values in reversed(timing["days"].items())
+            )
+            days.append(
+                f"<details><summary>{html.escape(item['label'])} by UTC day</summary>"
+                "<table><thead><tr><th>UTC date</th><th>Connected (s)</th><th>Active (s)</th>"
+                "<th>Inclusive tokens/h</th><th>Matched tokens</th><th>Clock gaps</th>"
+                f"</tr></thead><tbody>{rows}</tbody></table></details>"
+            )
     document = (
         head + "".join(body) + "</tbody></table>"
-        '<p class="muted">Totals are observed cumulative snapshots. A reconnect may repeat a prior snapshot; '
-        "missing notifications cannot be recovered from this report.</p></body></html>\n"
+        '<p class="muted">Team time sums observed connected hours across managed roots. '
+        "The rate includes root and verified child tokens matched to those hours. "
+        "Time and counts can be partial across disconnects, clock gaps, or incomplete snapshots.</p>"
+        + "".join(days)
+        + "</body></html>\n"
     )
     encoded = document.encode("utf-8")
     flags = os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY
@@ -144,6 +164,19 @@ def write(
         "opened": bool(opened),
         "coverage_mode": "observed-only",
         "no_coverage_worktrees": [
-            item["label"] for item in datasets if not item["coverage"]["threads"]
+            item["label"]
+            for item in datasets
+            if not (item["coverage"]["threads"] or item["timing"]["days"])
         ],
     }
+
+
+def _timing_cells(timing):
+    if not timing.get("connected_seconds"):
+        return "<td>—</td><td>—</td><td>—</td>"
+    rate = timing["tokens_per_hour"]
+    rate_text = f"{rate:,.1f}" if rate is not None else "—"
+    return (
+        f"<td>{timing['connected_seconds']:,.2f}</td>"
+        f"<td>{timing['active_seconds']:,.2f}</td><td>{rate_text}</td>"
+    )

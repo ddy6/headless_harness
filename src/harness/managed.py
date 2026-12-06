@@ -174,7 +174,8 @@ class ManagedMailbox:
         with self.lock:
             if thread != self.thread:
                 raise ActorUnavailable("Unrecognized managed thread.")
-            if self.root is None:
+            first = self.root is None
+            if first:
                 if self.transport.writer_for(thread, turn) != "terminal":
                     raise ActorUnavailable("The original interactive turn has not been verified.")
                 policy = {
@@ -234,11 +235,18 @@ class ManagedMailbox:
                     if self.usage is not None and self._resume_usage is not None:
                         self.usage.recorder.observe(thread, None, self._resume_usage)
                 except (ValueError, OSError, sqlite3.Error):
-                    self.usage = None
+                    self._close_usage()
                 finally:
                     self._resume_usage = None
             self.active_turn = turn
             self.turn_started = time.monotonic()
+            if self.usage is not None:
+                try:
+                    stamp = None if first else self.transport.usage_turn_stamp(thread, turn)
+                    if first or stamp is not None:
+                        self.usage.turn_started(turn, stamp=stamp)
+                except (ValueError, OSError, sqlite3.Error):
+                    self._close_usage()
 
     def _record_root_settings(self, thread):
         root = self.root
@@ -274,9 +282,21 @@ class ManagedMailbox:
                 {"model": settings[0], "effort": settings[1]},
             )
 
+    def _close_usage(self, stamp=None):
+        with self.lock:
+            monitor, self.usage = self.usage, None
+        if monitor is not None:
+            try:
+                monitor.close(clean=stamp is not None, stamp=stamp)
+            except (ValueError, OSError, sqlite3.Error):
+                pass
+
+    def _usage_timing_open(self):
+        monitor = self.usage
+        return monitor is not None and monitor.recorder.timing_open
+
     def disconnected(self):
-        if self.usage is not None:
-            self.usage.close()
+        self._close_usage()
         if self.root is None:
             return
         with self.connect() as db, store.transaction(db):
@@ -287,7 +307,7 @@ class ManagedMailbox:
             if changed:
                 store.event(db, "managed-disconnected", self.root.lineage, self.root.epoch, {})
 
-    def event(self, row):
+    def event(self, row, stamp=None):
         params = row.get("params") or {}
         if (
             self.previous is not None
@@ -304,13 +324,15 @@ class ManagedMailbox:
                 self._resume_usage = {
                     k: snapshot[k] for k in TOKEN_FIELDS if type(snapshot.get(k)) is int
                 }
-        if self.usage is not None:
+        monitor = self.usage
+        if monitor is not None and stamp is not False:
             try:
-                self.usage.event(row.get("method"), params, self.transport)
+                monitor.event(
+                    row.get("method"), params, self.transport, stamp=stamp, timed=stamp is not None
+                )
             except (ValueError, OSError, sqlite3.Error):
                 # An incomplete observation ends this interval. The next attach baselines anew.
-                self.usage.close()
-                self.usage = None
+                self._close_usage()
         if params.get("threadId") != self.thread:
             return
         if row.get("method") == "thread/settings/updated":
@@ -323,6 +345,11 @@ class ManagedMailbox:
                     return
                 self.active_turn = None
                 self.turn_started = None
+                if self.usage is not None and stamp is not False:
+                    try:
+                        self.usage.turn_completed(turn["id"], stamp=stamp, timed=stamp is not None)
+                    except (ValueError, OSError, sqlite3.Error):
+                        self._close_usage()
             if self.graph is not None:
                 self.graph.finished_turn(turn)
 
@@ -630,6 +657,7 @@ def _run_session(deployment, reservation, alias, worktree, spec, argv, previous)
                 on_tool=mailbox.tool,
                 on_admitted=mailbox.admitted,
                 root_permissions=mailbox.permissions,
+                usage_enabled=mailbox._usage_timing_open,
                 **options,
             )
         )
@@ -659,6 +687,8 @@ def _run_session(deployment, reservation, alias, worktree, spec, argv, previous)
                 on_started=mailbox.started,
                 **extra,
             )
+            if code == 0 and mailbox.root is not None:
+                transport.finish_usage(mailbox._close_usage)
         finally:
             closer.sendall(b"x")
             worker.join()

@@ -11,6 +11,7 @@ import threading
 import time
 from collections.abc import Mapping
 from contextlib import closing, contextmanager
+from datetime import date, timedelta
 from pathlib import Path
 
 from . import store
@@ -28,6 +29,11 @@ TOKEN_FIELDS = (
 )
 _ZERO = (0,) * len(TOKEN_FIELDS)
 _SEAT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+_SECOND_NS = 1_000_000_000
+_DAY_NS = 86400 * _SECOND_NS
+_CLOCK_SKEW_NS = 250_000_000
+_EPOCH = date(1970, 1, 1)
+_TIMING_FIELDS = ("connected_ns", "active_ns", "inclusive_tokens", "clock_gaps", "token_samples")
 _SCHEMA = (
     """CREATE TABLE settings (
         id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL,
@@ -43,6 +49,17 @@ _SCHEMA = (
         totals TEXT NOT NULL, baselines INTEGER NOT NULL, gaps INTEGER NOT NULL,
         PRIMARY KEY(thread,day))""",
     "CREATE INDEX daily_day ON daily(day)",
+)
+# Additive tables leave the v1 token store readable by older pilot wheels.
+_TIMING_SCHEMA = (
+    """CREATE TABLE timing_owners (
+        seat TEXT PRIMARY KEY, recorder INTEGER NOT NULL, day INTEGER NOT NULL,
+        covered_until_ns INTEGER NOT NULL)""",
+    """CREATE TABLE timing_daily (
+        seat TEXT NOT NULL REFERENCES timing_owners(seat) ON DELETE CASCADE, day INTEGER NOT NULL,
+        connected_ns INTEGER NOT NULL, active_ns INTEGER NOT NULL, inclusive_tokens TEXT NOT NULL,
+        clock_gaps INTEGER NOT NULL, token_samples INTEGER NOT NULL, PRIMARY KEY(seat,day))""",
+    "CREATE INDEX timing_daily_day ON timing_daily(day)",
 )
 
 
@@ -78,6 +95,18 @@ def _today(now=None):
     return int(now // 86400)
 
 
+def _stamp(value):
+    if value is None:
+        return time.monotonic_ns(), time.time_ns()
+    if (
+        not isinstance(value, tuple)
+        or len(value) != 2
+        or any(type(part) is not int or not 0 <= part < 2**63 for part in value)
+    ):
+        raise UsageError("Usage requires monotonic and wall-clock nanosecond samples.")
+    return value
+
+
 @contextmanager
 def _connect(directory, *, write=False, create=False):
     if directory is None:
@@ -102,7 +131,12 @@ def _connect(directory, *, write=False, create=False):
                 os.close(fd)
             info = path.lstat()
         store.private_dir(path.parent)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+            or info.st_nlink != 1
+        ):
             raise UsageError("The usage store requires an owner-only regular file.")
         uri = path.absolute().as_uri() + ("?mode=rw" if write else "?mode=ro")
         with closing(sqlite3.connect(uri, uri=True, timeout=2, isolation_level=None)) as db:
@@ -126,7 +160,6 @@ def _settings(db):
 
 def _ensure_settings(db, day):
     if _settings(db) is None:
-        db.execute("PRAGMA auto_vacuum=FULL")
         for statement in _SCHEMA:
             db.execute(statement)
         db.execute("PRAGMA user_version=1")
@@ -135,6 +168,27 @@ def _ensure_settings(db, day):
             (DEFAULT_RETENTION_DAYS, DEFAULT_MAX_THREADS, day, secrets.token_bytes(32)),
         )
     return _settings(db)
+
+
+def _bound_file_growth(db):
+    if db.execute("PRAGMA auto_vacuum").fetchone()[0] == 1:
+        return
+    db.execute("PRAGMA auto_vacuum=FULL")
+    if db.execute("PRAGMA auto_vacuum").fetchone()[0] != 1:
+        # Older populated stores can only switch the page layout outside a transaction.
+        db.execute("VACUUM")
+
+
+def _has_timing(db):
+    return (
+        db.execute("SELECT 1 FROM sqlite_schema WHERE name='timing_daily'").fetchone() is not None
+    )
+
+
+def _enable_timing(db):
+    if not _has_timing(db):
+        for statement in _TIMING_SCHEMA:
+            db.execute(statement)
 
 
 def _sum(left, right):
@@ -169,6 +223,18 @@ def _prune(db, settings, day, *, keep=None):
     )
 
 
+def _prune_timing(db, settings, day, *, keep=None):
+    cutoff = _cutoff(settings, day)
+    db.execute("DELETE FROM timing_daily WHERE day < ?", (cutoff,))
+    db.execute("DELETE FROM timing_owners WHERE day < ?", (cutoff,))
+    db.execute(
+        """DELETE FROM timing_owners WHERE seat IN (
+            SELECT seat FROM timing_owners ORDER BY seat IS ? DESC, day DESC, recorder DESC, seat
+            LIMIT -1 OFFSET ?)""",
+        (keep, settings["max_threads"]),
+    )
+
+
 def _coverage():
     return {"threads": 0, "baseline_intervals": 0, "counter_gaps": 0}
 
@@ -179,6 +245,48 @@ def _bucket():
 
 def _token_map(values):
     return dict(zip(TOKEN_FIELDS, values, strict=True))
+
+
+def _timing_values(values):
+    connected, active, tokens, gaps, samples = values
+    return {
+        "connected_seconds": connected / _SECOND_NS,
+        "active_seconds": active / _SECOND_NS,
+        "inclusive_tokens": tokens,
+        "clock_gaps": gaps,
+        "token_samples": samples,
+        "tokens_per_hour": tokens * (3600 * _SECOND_NS) / connected
+        if connected and samples
+        else None,
+    }
+
+
+def _timing_report(days, *, aggregate=False):
+    totals = tuple(sum(row[index] for row in days.values()) for index in range(len(_TIMING_FIELDS)))
+    return {
+        **_timing_values(totals),
+        "denominator": "managed-root-hours" if aggregate else "managed-root-connected-hours",
+        "days": {
+            (_EPOCH + timedelta(days=day)).isoformat(): _timing_values(values)
+            for day, values in sorted(days.items())
+        },
+    }
+
+
+def _timing_days(db, settings, seat, day):
+    by_seat = {}
+    aggregate = {}
+    if settings is not None and _has_timing(db):
+        for row in db.execute(
+            "SELECT * FROM timing_daily WHERE day>=? AND (? IS NULL OR seat=?)",
+            (_cutoff(settings, day), seat, seat),
+        ):
+            bucket = by_seat.setdefault(row["seat"], {})
+            values = tuple(int(row[field]) for field in _TIMING_FIELDS)
+            bucket[row["day"]] = values
+            prior = aggregate.get(row["day"])
+            aggregate[row["day"]] = _sum(prior, values) if prior is not None else values
+    return by_seat, aggregate
 
 
 def _report(db, settings, seat, day):
@@ -204,6 +312,9 @@ def _report(db, settings, seat, day):
                     result[role] = _sum(result[role], counts)
                     result["baseline_intervals"] += baselines
                     result["counter_gaps"] += gaps
+    timing_by_seat, timing_total = _timing_days(db, settings, seat, day)
+    for alias in timing_by_seat:
+        seats.setdefault(alias, _bucket())
     return {
         "schema": 1,
         "enabled": bool(settings["enabled"]) if settings is not None else False,
@@ -214,9 +325,12 @@ def _report(db, settings, seat, day):
         "coverage_mode": "observed-only",
         "seat": seat,
         "totals": {role: _token_map(aggregate[role]) for role in ("root", "child")},
+        "timing": _timing_report(timing_total, aggregate=True),
         "seats": {
-            alias: bucket | {role: _token_map(bucket[role]) for role in ("root", "child")}
-            for alias, bucket in seats.items()
+            alias: bucket
+            | {role: _token_map(bucket[role]) for role in ("root", "child")}
+            | {"timing": _timing_report(timing_by_seat.get(alias, {}))}
+            for alias, bucket in sorted(seats.items())
         },
         "coverage": {field: aggregate[field] for field in _coverage()},
     }
@@ -245,6 +359,8 @@ def configure(directory, *, enabled, retention_days=None, max_threads=None):
         day = _today()
         if db is None:
             return _report(None, None, None, day)
+        if enabled:
+            _bound_file_growth(db)
         with store.transaction(db):
             settings = _ensure_settings(db, day)
             db.execute(
@@ -260,6 +376,10 @@ def configure(directory, *, enabled, retention_days=None, max_threads=None):
             )
             settings = _settings(db)
             _prune(db, settings, day)
+            if enabled:
+                _enable_timing(db)
+            if _has_timing(db):
+                _prune_timing(db, settings, day)
             return _report(db, settings, None, day)
 
 
@@ -278,6 +398,39 @@ def _write_daily(db, thread, day, usage, *, baseline=False, gap=False):
     )
 
 
+def _write_timing(db, seat, day, *, connected=0, active=0, tokens=None, gap=False):
+    total = None
+    if tokens is not None:
+        saved = db.execute(
+            "SELECT inclusive_tokens FROM timing_daily WHERE seat=? AND day=?", (seat, day)
+        ).fetchone()
+        total = str(tokens + (int(saved[0]) if saved is not None else 0))
+    db.execute(
+        """INSERT INTO timing_daily VALUES(?,?,?,?,?,?,?) ON CONFLICT(seat,day) DO UPDATE SET
+        connected_ns=connected_ns+excluded.connected_ns,active_ns=active_ns+excluded.active_ns,
+        inclusive_tokens=coalesce(?,inclusive_tokens),clock_gaps=clock_gaps+excluded.clock_gaps,
+        token_samples=token_samples+excluded.token_samples""",
+        (
+            seat,
+            day,
+            connected,
+            active,
+            total if total is not None else "0",
+            gap,
+            tokens is not None,
+            total,
+        ),
+    )
+
+
+def _write_span(db, seat, since, until, cutoff, *, active):
+    if since >= until:
+        return
+    for day in range(max(since // _DAY_NS, cutoff), (until - 1) // _DAY_NS + 1):
+        elapsed = min(until, (day + 1) * _DAY_NS) - max(since, day * _DAY_NS)
+        _write_timing(db, seat, day, connected=elapsed, active=elapsed if active else 0)
+
+
 class UsageRecorder:
     """Observe an enrolled root and its known child threads during one attachment."""
 
@@ -293,6 +446,12 @@ class UsageRecorder:
         self._root_thread = None
         self._closed = False
         self._lock = threading.RLock()
+        self._clock = None
+        self._rate_floor = 0
+        self._rate_origin = None
+        self._token_clocks = {}
+        self._active_turn = None
+        self._last_turn = None
 
     @classmethod
     def open(cls, directory, *, seat, lineage, epoch):
@@ -308,10 +467,15 @@ class UsageRecorder:
         with _connect(directory, write=True) as db:
             if db is None:
                 return None
+            settings = _settings(db)
+            if settings is None or not settings["enabled"]:
+                return None
+            _bound_file_growth(db)
             with store.transaction(db):
                 settings = _settings(db)
                 if settings is None or not settings["enabled"]:
                     return None
+                _enable_timing(db)
                 db.execute("UPDATE settings SET recorder=recorder+1 WHERE id=1")
                 return cls(directory, seat, lineage, epoch, _settings(db))
 
@@ -323,6 +487,136 @@ class UsageRecorder:
                 raise UsageError("A usage recorder cannot change its owning root.")
             self._root = keyed
             self._root_thread = thread_id
+
+    def connected(self, *, stamp=None):
+        """Begin timing at the first verified admission of the attached root."""
+        with self._lock:
+            if self._closed or self._clock is not None:
+                return
+            if self._root is None:
+                raise UsageError("Bind the verified root before observing its connection.")
+            with _connect(self.directory, write=True) as db:
+                if db is None:
+                    return
+                with store.transaction(db):
+                    settings = _settings(db)
+                    if not self._enabled(settings):
+                        return
+                    owner = self._timing_owner(db)
+                    if owner is not None and owner["recorder"] >= self._recorder:
+                        return
+                    sample = _stamp(stamp)
+                    day = sample[1] // _DAY_NS
+                    covered_until = owner["covered_until_ns"] if owner is not None else 0
+                    db.execute(
+                        """INSERT INTO timing_owners VALUES(?,?,?,?) ON CONFLICT(seat)
+                        DO UPDATE SET recorder=excluded.recorder,day=max(day,excluded.day)""",
+                        (self.seat, self._recorder, day, covered_until),
+                    )
+                    _prune_timing(db, settings, day, keep=self.seat)
+                    self._clock = self._rate_origin = sample
+                    self._rate_floor = covered_until
+
+    def turn_started(self, turn_id, *, stamp=None):
+        """Observe a verified joined root turn boundary without persisting its identifier."""
+        _identifier(turn_id)
+        with self._lock:
+            if turn_id in (self._active_turn, self._last_turn):
+                return
+            # A superseding start cannot establish where the prior turn ended.
+            if self._boundary(stamp, active=False, discard=self._active_turn is not None):
+                self._active_turn = turn_id
+
+    def turn_completed(self, turn_id, *, stamp=None, timed=True):
+        """Close the currently observed active turn at its matching terminal boundary."""
+        _identifier(turn_id)
+        with self._lock:
+            if turn_id == self._active_turn and (not timed or self._boundary(stamp, active=True)):
+                self._active_turn = None
+                self._last_turn = turn_id
+
+    def disconnected(self, *, stamp=None):
+        """Record a verified clean disconnect and discard any unfinished active tail."""
+        with self._lock:
+            try:
+                if self._active_turn is None:
+                    self._boundary(stamp, active=False)
+            finally:
+                self.close()
+
+    @property
+    def timing_open(self):
+        return not self._closed and self._clock is not None
+
+    def _timing_owner(self, db):
+        return db.execute("SELECT * FROM timing_owners WHERE seat=?", (self.seat,)).fetchone()
+
+    def _boundary(self, stamp, *, active, discard=False):
+        if self._closed or self._clock is None:
+            return False
+        with _connect(self.directory, write=True) as db:
+            if db is None:
+                return False
+            with store.transaction(db):
+                settings = _settings(db)
+                if not self._enabled(settings):
+                    self.close()
+                    return False
+                return self._advance_time(
+                    db, settings, _stamp(stamp), active=active, discard=discard
+                )
+
+    def _advance_time(self, db, settings, sample, *, active, discard=False):
+        owner = self._timing_owner(db)
+        if owner is None or owner["recorder"] != self._recorder:
+            self._clock = self._rate_origin = None
+            self._token_clocks.clear()
+            if owner is not None:
+                self.close()
+            return False
+        before_mono, before_wall = self._clock
+        sample_mono, sample_wall = sample
+        elapsed = sample_mono - before_mono
+        wall_elapsed = sample_wall - before_wall
+        self._clock = sample
+        clock_gap = elapsed < 0 or wall_elapsed < 0 or abs(wall_elapsed - elapsed) > _CLOCK_SKEW_NS
+        if discard or clock_gap:
+            if clock_gap:
+                _write_timing(db, self.seat, owner["day"], gap=True)
+            self._rate_floor = max(self._rate_floor, owner["covered_until_ns"])
+            self._rate_origin = None
+            self._token_clocks.clear()
+            return True
+        since = max(before_wall, owner["covered_until_ns"])
+        until = min(before_wall + elapsed, 2**63 - 1)
+        day = max(owner["day"], sample_wall // _DAY_NS, until // _DAY_NS)
+        _write_span(db, self.seat, since, until, _cutoff(settings, day), active=active)
+        db.execute(
+            "UPDATE timing_owners SET day=?,covered_until_ns=max(covered_until_ns,?) WHERE seat=?",
+            (day, until, self.seat),
+        )
+        _prune_timing(db, settings, day, keep=self.seat)
+        return True
+
+    def _observe_rate(self, db, settings, key, sample, delta, *, newborn, disposition):
+        prior = self._token_clocks.pop(key, self._rate_origin if newborn else None)
+        if disposition == "gap":
+            return
+        self._token_clocks[key] = sample
+        while len(self._token_clocks) > settings["max_threads"]:
+            self._token_clocks.pop(next(iter(self._token_clocks)))
+        if prior is None or disposition not in {"counted", "duplicate"}:
+            return
+        start_mono, start_wall = prior
+        sample_mono, sample_wall = sample
+        day = sample_wall // _DAY_NS
+        if (
+            sample_mono > start_mono
+            and start_wall >= self._rate_floor
+            and day == start_wall // _DAY_NS
+            and day >= _cutoff(settings, day)
+        ):
+            _write_timing(db, self.seat, day, tokens=delta[-1])
 
     def _enabled(self, settings):
         return (
@@ -361,11 +655,23 @@ class UsageRecorder:
                 return self._root_thread if row else None
 
     def close(self):
-        """End coverage for this attachment without contacting the host."""
+        """Discard unobserved time at disconnect or failure."""
         with self._lock:
             self._closed = True
+            self._clock = self._rate_origin = None
+            self._token_clocks.clear()
 
-    def observe(self, thread_id, parent_thread_id, cumulative, *, fresh=False, now=None):
+    def observe(
+        self,
+        thread_id,
+        parent_thread_id,
+        cumulative,
+        *,
+        fresh=False,
+        now=None,
+        stamp=None,
+        timed=True,
+    ):
         """Store one proven native cumulative snapshot for this attachment."""
         key = _opaque(self._key, "thread:", thread_id)
         parent = (
@@ -384,22 +690,23 @@ class UsageRecorder:
                 self.attach(thread_id)
             if (parent or key) != self._root or parent == key:
                 return "stale"
-            return self._record(key, parent, counts, fresh, day)
+            return self._record(key, parent, counts, fresh, day, stamp, timed)
 
-    def _record(self, key, parent, counts, fresh, day):
+    def _record(self, key, parent, counts, fresh, day, stamp, timed):
         with _connect(self.directory, write=True) as db:
             if db is None:
                 return "unavailable"
             with store.transaction(db):
                 settings = _settings(db)
                 if not self._enabled(settings):
+                    self.close()
                     return "unavailable"
                 day = max(day, settings["day"])
                 db.execute("UPDATE settings SET day=? WHERE id=1 AND day<?", (day, day))
                 _prune(db, settings, day)
-                return self._observe(db, settings, key, parent, counts, fresh, day)
+                return self._observe(db, settings, key, parent, counts, fresh, day, stamp, timed)
 
-    def _observe(self, db, settings, key, parent, counts, fresh, day):
+    def _observe(self, db, settings, key, parent, counts, fresh, day, stamp, timed):
         previous = db.execute("SELECT * FROM threads WHERE id=?", (key,)).fetchone()
         identity = parent, self.seat, self._lineage, self.epoch
         if previous is not None and (
@@ -407,6 +714,13 @@ class UsageRecorder:
             or previous["recorder"] > self._recorder
         ):
             return "stale"
+        timed_sample = None
+        if self._clock is not None and timed:
+            sample = _stamp(stamp)
+            if self._advance_time(db, settings, sample, active=self._active_turn is not None):
+                timed_sample = sample
+            elif self._closed:
+                return "stale"
         first = previous is None or previous["recorder"] != self._recorder
         blocked = bool(previous["blocked"]) if not first else False
         gap = False
@@ -431,5 +745,15 @@ class UsageRecorder:
         )
         if baseline or gap or any(delta):
             _write_daily(db, key, day, delta, baseline=baseline, gap=gap)
+        if timed_sample is not None:
+            self._observe_rate(
+                db,
+                settings,
+                key,
+                timed_sample,
+                delta,
+                newborn=fresh and previous is None,
+                disposition=disposition,
+            )
         _prune(db, settings, day, keep=key)
         return disposition

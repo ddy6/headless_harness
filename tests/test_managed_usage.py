@@ -59,3 +59,40 @@ def test_only_joined_spawn_contributes_and_reconnect_baselines(tmp_path):
     assert report["totals"]["root"]["totalTokens"] == 27
     assert report["totals"]["child"]["totalTokens"] == 13
     assert report["coverage"] == {"threads": 2, "baseline_intervals": 2, "counter_gaps": 0}
+
+
+def test_verified_boundaries_and_clean_close_control_timing_credit(tmp_path, monkeypatch):
+    tmp_path.chmod(0o700)
+    root = mail.Root("lineage", 1, str(uuid4()))
+    base = 20_000 * 86400
+    seconds = 0
+    monkeypatch.setattr(usage.time, "time", lambda: base + seconds)
+    monkeypatch.setattr(usage.time, "time_ns", lambda: (base + seconds) * 10**9)
+    monkeypatch.setattr(usage.time, "monotonic_ns", lambda: seconds * 10**9)
+    usage.configure(tmp_path, enabled=True)
+    monitor = ManagedUsage.open(tmp_path, "one", root, fresh=True)
+    seconds = 2
+    monitor.turn_started("native-turn")
+    seconds = 100
+    tokens = dict.fromkeys(usage.TOKEN_FIELDS, 0)
+    tokens.update(inputTokens=12, totalTokens=12)
+    monitor.event(
+        "thread/tokenUsage/updated",
+        {"threadId": root.thread, "tokenUsage": {"total": tokens}},
+        None,
+        stamp=(6 * 10**9, (base + 6) * 10**9),
+    )
+    monitor.turn_completed("native-turn", stamp=(8 * 10**9, (base + 8) * 10**9))
+    monitor.close(clean=True, stamp=(10 * 10**9, (base + 10) * 10**9))
+    timing = usage.report(tmp_path, seat="one")["timing"]
+    assert (timing["connected_seconds"], timing["active_seconds"]) == (10, 6)
+    assert timing["tokens_per_hour"] == 4320
+
+    seconds = 20
+    monitor = ManagedUsage.open(tmp_path, "one", root, fresh=False)
+    seconds = 22
+    monitor.turn_started("reconnected-turn")
+    seconds = 100
+    monitor.close()
+    timing = usage.report(tmp_path, seat="one")["timing"]
+    assert (timing["connected_seconds"], timing["active_seconds"]) == (12, 6)
