@@ -85,12 +85,19 @@ def manage(repo, role=None):
     seat_forms = []
     for alias in sorted(team["roots"].keys() | set(view["other_seats"])):
         spec = team["roots"].get(alias)
+        inputs = _hidden("alias", alias)
+        if alias in view["fresh_seats"]:
+            inputs += (
+                '<label>Workspace access<select name="access" required>'
+                '<option value="read-only" selected>Read-only</option>'
+                '<option value="workspace-write">Workspace write</option></select></label>'
+            )
         seat_forms.append(
             '<div class="item"><div><strong>'
             + escape(alias)
             + "</strong>"
             + f'<div class="meta">{escape(spec["role"]) if spec else "Deployment-local seat"}</div></div>'
-            + _form("terminal", base, _hidden("alias", alias), "Review terminal action")
+            + _form("terminal", base, inputs, "Review terminal action")
             + "</div>"
         )
     roles_html = "".join(

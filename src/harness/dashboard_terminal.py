@@ -18,11 +18,14 @@ def _require_terminal():
         raise launch.LaunchUnavailable("Dashboard terminal actions require macOS Terminal.")
 
 
-def describe(repo, alias):
+def describe(repo, alias, *, access=None):
     """Describe the permitted action on the server-resolved Git seat."""
+    if access not in (None, "read-only", "workspace-write"):
+        raise ValueError("Choose read-only or workspace write for this fresh launch.")
+    options = {} if access is None else {"workspace_write": access == "workspace-write"}
     try:
         _require_terminal()
-        pin = terminal_open.describe_terminal(repo, alias)
+        pin = terminal_open.describe_terminal(repo, alias, options=options)
     except (ValueError, RuntimeError, OSError, sqlite3.Error, KeyError) as error:
         if isinstance(
             error, (launch.LaunchUnavailable, store.StateConflict, store.UnresolvedEffect)
@@ -33,7 +36,8 @@ def describe(repo, alias):
         return {"action": None, "pin": None, "reason": reason, "details": {}}
     details = {"Worktree": pin["target"][0]}
     if generation := pin["generation"]:
-        details["Generation"] = f"{generation[0]} · epoch {generation[1]}"
+        epoch = generation[1] + (pin["action"] == "launch")
+        details["Generation"] = f"{generation[0]} · epoch {epoch}"
     else:
         details["Generation"] = "New"
     if settings := pin["settings"]:

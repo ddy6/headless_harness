@@ -12,10 +12,21 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 import pytest
 
-from harness import edits, library, teams, teams_dashboard
+from harness import (
+    dashboard_terminal,
+    edits,
+    graph,
+    launch,
+    library,
+    managed,
+    store,
+    teams,
+    teams_dashboard,
+)
+from harness import terminal_open as opener
 from harness.cli import main
 from harness.config import read_config
-from harness.discovery import discover
+from harness.discovery import deployment_for, discover
 
 
 class Browser:
@@ -232,6 +243,102 @@ def test_linked_worktree_selected_exactly(projects, tmp_path, monkeypatch, capsy
         t, _ = b.offer(selected, "team-name", name="Linked only")
         b.confirm(selected, t)
         assert "Linked only" in b.request(selected) and "Linked only" not in b.request(path)
+
+
+def test_terminal_workspace_selector_only_for_fresh_seats(projects, monkeypatch):
+    (project, path), _ = projects
+    repo = discover(project)
+    deployment = deployment_for(repo)
+    plan = {
+        "schema": 1,
+        "enrollment": {"mode": "auto"},
+        "slices": [
+            {
+                "id": "run",
+                "nodes": [
+                    {
+                        "id": "first",
+                        "kind": "work",
+                        "seat": "engine",
+                        "task": "Private fixture task.",
+                    }
+                ],
+            }
+        ],
+    }
+    revision = graph.apply(deployment.directory, plan, expected_revision=None)["revision"]
+    monkeypatch.setattr(dashboard_terminal, "_require_terminal", lambda: None)
+    monkeypatch.setattr(opener, "_Tmux", lambda deploy: None)
+    monkeypatch.setattr(managed, "availability", lambda report: None)
+    monkeypatch.setattr(
+        launch.host,
+        "host_report",
+        lambda: {
+            "cli_path": "/fixture/codex",
+            "cli_version": "fixture",
+            "native_launch_available": True,
+        },
+    )
+    executed = []
+    monkeypatch.setattr(
+        dashboard_terminal,
+        "perform",
+        lambda repo, alias, pin: executed.append(pin) or {"message": "Fixture open."},
+    )
+    with browser() as b:
+        page = b.request(path)
+        assert page.count('name="access"') == 2
+        assert '<option value="read-only" selected>Read-only' in page
+        default, details = b.offer(path, "terminal", alias="review", access="read-only")
+        assert "read-only" in details
+        first, details = b.offer(path, "terminal", alias="engine", access="workspace-write")
+        assert all(
+            value in details
+            for value in (
+                "workspace-write",
+                "participant",
+                revision,
+                "engineer",
+                "gpt-6.2-sol",
+                "xhigh",
+            )
+        )
+        assert "Private fixture task." not in details
+        b.request(path + "confirm", {"ticket": first, "access": "read-only"}, expected=400)
+        assert executed == []
+        b.confirm(path, first)
+        b.confirm(path, default)
+        assert [pin["options"] for pin in executed] == [
+            {"workspace_write": True},
+            {"workspace_write": False},
+        ]
+        values = {"op": "terminal", "base": b.base(path), "alias": "engine"}
+        b.request(path + "preview", {**values, "access": "full-access"}, expected=400)
+        b.request(path + "preview", {**values, "graph_mode": "off"}, expected=400)
+        with store.connect(deployment.directory, deployment.id) as db:
+            reserved = store.reserve_launch(
+                db,
+                "engine",
+                expected_epoch=0,
+                config_digest="fixture",
+                role_revision="fixture",
+                worktree=str(project),
+            )
+            store.launch_attempt(db, reserved)
+            store.commit_binding(
+                db,
+                reserved,
+                parent="fixture-thread",
+                endpoint=managed.DISCONNECTED,
+                policy={"profile": ":read-only"},
+                children=[],
+            )
+        assert b.request(path).count('name="access"') == 1
+        assert "fresh launch" in b.request(
+            path + "preview", {**values, "access": "workspace-write"}, expected=409
+        )
+        _, existing = b.offer(path, "terminal", alias="engine")
+        assert "Resume engine" in existing
 
 
 def test_dashboard_host_scoped_to_selected_private_channel(tmp_path, monkeypatch):

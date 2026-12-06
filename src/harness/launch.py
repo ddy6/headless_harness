@@ -89,6 +89,8 @@ def launch(
     on_writer=None,
     expected_config=None,
 ) -> dict:
+    if expected_config is not None and not managed:
+        raise ValueError("A confirmed dashboard launch requires managed Codex.")
     if automatic_return and not managed:
         raise ValueError("--automatic-return requires --managed.")
     if graph_mode and (not managed or graph_work):
@@ -268,6 +270,14 @@ def launch(
                 != expected_config
             ):
                 raise store.StateConflict("The confirmed launch settings or seat changed.")
+            try:
+                current_pin = graph.enrollment(deployment.directory, alias, pin["requested"])
+            except graph.GraphConflict as error:
+                raise store.StateConflict(str(error)) from error
+            if current_pin != pin:
+                raise store.StateConflict(
+                    "The confirmed graph enrollment changed. Review the seat again."
+                )
             existing = current
         _materialize(deployment.directory, assets)
         reservation = store.reserve_launch(

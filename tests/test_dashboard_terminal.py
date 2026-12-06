@@ -5,7 +5,7 @@ from threading import Event, Thread
 
 import pytest
 
-from harness import dashboard_terminal, install, launch, managed, store
+from harness import dashboard_terminal, graph, install, launch, managed, store
 from harness import terminal_open as opener
 from harness.cli import main
 from harness.discovery import deployment_for, discover
@@ -67,7 +67,7 @@ def fixture(tmp_path, monkeypatch, capsys):
     return repo, deployment, tmux, presented
 
 
-def reserve(repo, deployment, endpoint=None, *, worktree=None):
+def reserve(repo, deployment, endpoint=None, *, worktree=None, spec=None):
     with store.connect(deployment.directory, deployment.id) as db:
         reservation = store.reserve_launch(
             db,
@@ -76,6 +76,7 @@ def reserve(repo, deployment, endpoint=None, *, worktree=None):
             config_digest="fixture",
             role_revision="fixture",
             worktree=str(worktree or repo.worktree),
+            spec=spec,
         )
         store.launch_attempt(db, reservation)
         if endpoint:
@@ -119,6 +120,9 @@ def test_read_only_description_and_stale_configuration(fixture):
         "Model": "gpt-6.2-sol",
         "Effort": "xhigh",
         "Workspace access": "read-only",
+        "Role": "engineer",
+        "Graph enrollment": "off",
+        "Graph revision": "No applied plan",
     }
     assert not (deployment.directory / "terminal-open").exists()
     manifest = repo.worktree / ".harness/team.toml"
@@ -236,10 +240,45 @@ def test_attached_owner_and_stale_pane_do_not_open_another_client(fixture):
 
 def test_resume_only_exact_disconnected_generation(fixture, monkeypatch):
     repo, deployment, tmux, _ = fixture
-    reservation = reserve(repo, deployment, managed.DISCONNECTED)
+    spec = {
+        "role": "original-role",
+        "model": "gpt-6.2-sol",
+        "effort": "xhigh",
+        "managed_workspace_write": True,
+        "graph_enrollment": {"mode": "participant", "revision": "original"},
+    }
+    reservation = reserve(repo, deployment, managed.DISCONNECTED, spec=spec)
+    with store.connect(deployment.directory, deployment.id) as db, store.transaction(db):
+        db.execute(
+            "INSERT INTO observed_settings VALUES(?,?,?,?,?)",
+            (
+                reservation["lineage"],
+                1,
+                "gpt-6.2-astra",
+                "high",
+                "fixture-observation",
+            ),
+        )
     choice = dashboard_terminal.describe(repo, "engine")
     assert (
         choice["action"] == "resume" and reservation["lineage"] in choice["details"]["Generation"]
+    )
+    assert choice["details"] == {
+        "Worktree": str(repo.worktree),
+        "Generation": f"{reservation['lineage']} · epoch 1",
+        "Role": "original-role",
+        "Model": "gpt-6.2-astra",
+        "Effort": "high",
+        "Workspace access": "workspace-write",
+        "Graph enrollment": "participant",
+        "Graph revision": "original",
+    }
+    assert (
+        "fresh launch" in dashboard_terminal.describe(repo, "engine", access="read-only")["reason"]
+    )
+    assert (
+        "fresh launch"
+        in dashboard_terminal.describe(repo, "engine", access="workspace-write")["reason"]
     )
     result = dashboard_terminal.perform(repo, "engine", choice["pin"])
     assert result["terminal"]["disposition"] == "resume"
@@ -273,6 +312,111 @@ def test_worker_uses_exact_live_compile_before_reserving(fixture, monkeypatch):
     manifest.write_text(manifest.read_text().replace('effort = "xhigh"', 'effort = "high"', 1))
     with pytest.raises(store.StateConflict, match="confirmed launch settings or seat changed"):
         opener._run_worker(repo, deployment, "engine", directory, ticket["token"])
+    with store.connect(deployment.directory, deployment.id, readonly=True) as db:
+        assert store.seats(db) == []
+
+
+def plan(task="Only inspect the fixture."):
+    return {
+        "schema": 1,
+        "enrollment": {"mode": "auto"},
+        "slices": [
+            {
+                "id": "fixture",
+                "nodes": [{"id": "inspect", "kind": "work", "seat": "engine", "task": task}],
+            }
+        ],
+    }
+
+
+def test_confirmed_workspace_write_and_auto_enrollment_reach_reservation(fixture, monkeypatch):
+    repo, deployment, _, _ = fixture
+    revision = graph.apply(deployment.directory, plan(), expected_revision=None)["revision"]
+    default = dashboard_terminal.describe(repo, "engine")
+    choice = dashboard_terminal.describe(repo, "engine", access="workspace-write")
+    assert default["details"]["Workspace access"] == "read-only"
+    assert choice["details"]["Workspace access"] == "workspace-write"
+    assert choice["details"]["Graph enrollment"] == "participant"
+    assert choice["details"]["Graph revision"] == revision
+    dashboard_terminal.perform(repo, "engine", choice["pin"])
+    directory, ticket = state(deployment)
+    monkeypatch.setattr(os, "ttyname", lambda fd: PANE["tty"])
+    monkeypatch.setattr(
+        managed, "run", lambda deploy, reservation, alias, path, spec, *a, **kw: spec
+    )
+    spec = opener._run_worker(repo, deployment, "engine", directory, ticket["token"])
+    assert ticket["options"] == {"workspace_write": True}
+    assert spec["managed_workspace_write"] is True
+    assert spec["graph_enrollment"] == {
+        "requested": "auto",
+        "mode": "participant",
+        "coordinator": None,
+        "revision": revision,
+    }
+    with store.connect(deployment.directory, deployment.id, readonly=True) as db:
+        assert store.seats(db)[0]["spec"] == spec
+
+
+def test_confirm_rejects_a_changed_applied_plan_even_with_same_mode(fixture):
+    repo, deployment, tmux, windows = fixture
+    revision = graph.apply(deployment.directory, plan(), expected_revision=None)["revision"]
+    choice = dashboard_terminal.describe(repo, "engine")
+    graph.apply(deployment.directory, plan("Revised fixture scope."), expected_revision=revision)
+    with pytest.raises(store.StateConflict, match="confirmed terminal action changed"):
+        dashboard_terminal.perform(repo, "engine", choice["pin"])
+    assert not tmux.creates and not windows
+
+
+def test_worker_rejects_first_plan_applied_after_its_initial_read(fixture, monkeypatch, tmp_path):
+    repo, deployment, _, _ = fixture
+    linked = tmp_path / "linked"
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            repo.worktree,
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.org",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "fixture",
+        ],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", repo.worktree, "worktree", "add", "-q", "--detach", linked], check=True
+    )
+    linked_deployment = deployment_for(discover(linked))
+    assert linked_deployment == deployment
+    choice = dashboard_terminal.describe(repo, "engine", access="workspace-write")
+    dashboard_terminal.perform(repo, "engine", choice["pin"])
+    directory, ticket = state(deployment)
+    monkeypatch.setattr(os, "ttyname", lambda fd: PANE["tty"])
+    old_argv = launch.host.launch_argv
+    read, release = Event(), Event()
+
+    def pause_after_graph_read(*args, **kwargs):
+        read.set()
+        assert release.wait(5)
+        return old_argv(*args, **kwargs)
+
+    monkeypatch.setattr(launch.host, "launch_argv", pause_after_graph_read)
+    monkeypatch.setattr(managed, "run", lambda *a, **kw: pytest.fail("stale native turn"))
+    with ThreadPoolExecutor(1) as pool:
+        worker = pool.submit(
+            opener._run_worker, repo, deployment, "engine", directory, ticket["token"]
+        )
+        try:
+            assert read.wait(5)
+            graph.apply(linked_deployment.directory, plan(), expected_revision=None)
+        finally:
+            release.set()
+        with pytest.raises(store.StateConflict, match="confirmed graph enrollment changed"):
+            worker.result(timeout=5)
     with store.connect(deployment.directory, deployment.id, readonly=True) as db:
         assert store.seats(db) == []
 

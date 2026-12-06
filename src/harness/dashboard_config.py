@@ -38,10 +38,12 @@ def workspace(repo):
     if dep is None:
         raise store.StateConflict("This worktree is no longer registered. Refresh Teams.")
     with store.connect(dep.directory, dep.id, readonly=True) as db:
-        launch_states = dict(db.execute(
-            """SELECT l.alias,i.phase FROM lineages l LEFT JOIN launch_intents i
+        launch_states = dict(
+            db.execute(
+                """SELECT l.alias,i.phase FROM lineages l LEFT JOIN launch_intents i
             ON i.lineage=l.id AND i.epoch=l.epoch WHERE l.retired=0"""
-        ).fetchall())
+            ).fetchall()
+        )
     return {
         "files": files,
         "base": base,
@@ -49,7 +51,8 @@ def workspace(repo):
         "team": compiled,
         "other_seats": sorted(launch_states.keys() - compiled["roots"].keys()),
         "fresh_seats": {
-            alias for alias in compiled["roots"]
+            alias
+            for alias in compiled["roots"]
             if alias not in launch_states or launch_states[alias] == "failed"
         },
         "deployment_directory": dep.directory,

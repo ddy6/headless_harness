@@ -480,7 +480,12 @@ def apply(directory, plan, *, expected_revision):
         raise GraphError("Register the deployment before applying a graph plan.")
     require_private_path(directory)
     canonical = store.encoded(clean)
-    with _connection(directory, write=True, create=expected_revision is None) as db:
+    # A launch pins the applied plan while reserving its generation under the
+    # same deployment lock. Take it before opening or creating graph SQLite.
+    with (
+        store.ledger_lock(Path(directory), readonly=False),
+        _connection(directory, write=True, create=expected_revision is None) as db,
+    ):
         if db is None:
             raise GraphConflict("The graph revision changed. Read a fresh draft.")
         with store.transaction(db):

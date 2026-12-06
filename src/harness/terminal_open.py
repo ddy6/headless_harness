@@ -179,6 +179,12 @@ def _locked(path):
 def _opener_ledger(deployment, alias, *, history):
     with store.connect(deployment.directory, deployment.id, readonly=True) as db:
         row = next((r for r in store.seats(db) if r["alias"] == alias), None)
+        if row:
+            observed = db.execute(
+                "SELECT model,effort FROM observed_settings WHERE lineage=? AND epoch=?",
+                (row["lineage"], row["epoch"]),
+            ).fetchone()
+            row["observed_settings"] = dict(observed) if observed is not None else {}
         if row and row["phase"] == "reserved" and (row["spec"] or {}).get("fork"):
             from . import forks
 
@@ -473,7 +479,9 @@ def _ticket(deployment, repo, alias, directory, kind, options, row, pin):
         "options": options,
     }
     if pin is not None:
-        ticket.update(target=pin["target"], expected_config=pin["configuration"])
+        ticket.update(
+            target=pin["target"], expected_config=pin["configuration"], owner=pin["owner"]
+        )
     _write(directory / "current.json", ticket)
     return ticket
 
@@ -502,7 +510,25 @@ def _bound_target(repo, row):
     return open_target(path)
 
 
-def _decision(repo, deployment, alias, directory, current):
+def _display_settings(spec, observed=None):
+    effective = {**spec, **(observed or {})}
+    graph = spec.get("graph_enrollment") or {}
+    write = spec.get("managed_workspace_write")
+    return {
+        "Role": spec.get("role") or "Unavailable",
+        "Model": effective.get("model") or "Unavailable",
+        "Effort": effective.get("effort") or "Unavailable",
+        "Workspace access": "workspace-write"
+        if write is True
+        else "read-only"
+        if write is False
+        else "Unavailable",
+        "Graph enrollment": graph.get("mode") or "Unavailable",
+        "Graph revision": graph.get("revision") or ("No applied plan" if graph else "Unavailable"),
+    }
+
+
+def _decision(repo, deployment, alias, directory, current, options):
     from . import host, launch, managed
 
     previous, row, history, tmux, pane = current
@@ -515,10 +541,11 @@ def _decision(repo, deployment, alias, directory, current):
                 "The previous Terminal window is unconfirmed. Use the original terminal or harness open."
             )
     action = "reattach" if pane is not None else _selection(deployment, row)
+    if action != "launch" and options:
+        raise store.StateConflict("Workspace access can only be chosen for a fresh launch.")
     configuration = None
-    settings = None
     if action == "launch":
-        preview = _preview_launch(repo, alias, {})
+        preview = _preview_launch(repo, alias, options)
         if preview["deployment"] != deployment.id:
             raise store.StateConflict("The configured seat deployment changed.")
         configuration = launch.open_configuration(
@@ -529,15 +556,12 @@ def _decision(repo, deployment, alias, directory, current):
             history,
         )
         target = configuration["target"]
-        settings = {
-            "Model": preview["resolved"]["model"],
-            "Effort": preview["resolved"]["effort"],
-            "Workspace access": preview["workspace_mode"],
-        }
+        settings = _display_settings(preview["resolved"])
     else:
         if action == "resume" and (problem := managed.availability(host.host_report())):
             raise launch.LaunchUnavailable(problem)
         target = _bound_target(repo, row)
+        settings = _display_settings(row["spec"] or {}, row["observed_settings"])
     return {
         "deployment": deployment.id,
         "config_worktree": launch.open_target(repo.worktree),
@@ -552,6 +576,7 @@ def _decision(repo, deployment, alias, directory, current):
         "window": window.get("id") if window else None,
         "configuration": configuration,
         "settings": settings,
+        "options": options,
     }
 
 
@@ -568,6 +593,7 @@ def _owner(row):
                 row.get("pending_fork_thread"),
                 row["config_digest"],
                 row["role_revision"],
+                row.get("observed_settings"),
             ]
         )
     )
@@ -648,7 +674,7 @@ def _attach_window(repo, deployment, alias, directory, request):
             _write(directory / "window.json", {**current, "phase": "finished"})
 
 
-def describe_terminal(repo, alias):
+def describe_terminal(repo, alias, *, options=None):
     """Inspect a registered seat without creating an opener or launch receipt."""
     from .launch import LaunchUnavailable
 
@@ -659,7 +685,7 @@ def describe_terminal(repo, alias):
     if directory and _locked(directory / "operation.lock"):
         raise store.StateConflict("Another opener already owns this seat operation.")
     current = _current(deployment, alias, directory, _Tmux(deployment), {}, history=True)
-    return _decision(repo, deployment, alias, directory, current)
+    return _decision(repo, deployment, alias, directory, current, dict(options or {}))
 
 
 def open_terminal(
@@ -687,15 +713,20 @@ def open_terminal(
         raise store.StateConflict("The confirmed deployment or seat changed.")
     tmux = None if foreground else _Tmux(deployment)
     directory = _paths(deployment, alias)
-    options = dict(options or {})
+    options = expected["options"] if expected is not None else dict(options or {})
     ticket, window = None, None
     with _operation(directory / "operation.lock"):
         current = _current(
-            deployment, alias, directory, tmux, options, history=expected is not None
+            deployment,
+            alias,
+            directory,
+            tmux,
+            options if expected is None else {},
+            history=expected is not None,
         )
         previous, row, _, tmux, pane = current
         if expected is not None and expected != _decision(
-            repo, deployment, alias, directory, current
+            repo, deployment, alias, directory, current, options
         ):
             raise store.StateConflict(
                 "The confirmed terminal action changed. Review the seat again."
@@ -796,6 +827,10 @@ def _run_worker(repo, deployment, alias, directory, token):
         try:
             if ticket["action"] == "resume":
                 target = ticket.get("target")
+                if "owner" in ticket and _owner(row) != ticket["owner"]:
+                    raise store.StateConflict(
+                        "The confirmed managed settings changed before resume."
+                    )
                 return launch.resume_managed(
                     repo,
                     alias,
