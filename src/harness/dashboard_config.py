@@ -1,10 +1,10 @@
-"""Typed dashboard operations using the same portable edits and library as the CLI."""
+"""Typed configuration, terminal and retired-lineage operations for Teams."""
 
 import copy
 import tomllib
 from types import SimpleNamespace
 
-from . import config, discovery, edits, install, library, store, teams
+from . import archive, config, discovery, edits, install, library, store, teams
 
 _FIELDS = {
     "team-name": {"name"},
@@ -127,8 +127,41 @@ def _edit(repo, values, dry_run, check_target):
     )
 
 
+def _archive_deployment(repo):
+    dep = discovery.deployment_for(repo)
+    if dep is None:
+        raise store.StateConflict("This worktree is no longer registered. Refresh Teams.")
+    return dep
+
+
+def _preview_archive(repo, values):
+    if set(values) != {"op", "lineage", "epoch", "revision"}:
+        raise ValueError("The submitted form does not match this dashboard operation.")
+    for field in ("epoch", "revision"):
+        value = values[field]
+        if not (value.isascii() and value.isdecimal() and len(value) <= 19):
+            raise ValueError("Choose a lineage from the current retirement view.")
+
+    dep = _archive_deployment(repo)
+    with store.connect(dep.directory, dep.id, readonly=True) as db:
+        row = archive.lookup(db, values["lineage"])
+    if not row["eligible"]:
+        raise store.StateConflict(row["reason"])
+    desired = values["op"] == "archive"
+    if (
+        row["epoch"] != int(values["epoch"])
+        or row["revision"] != int(values["revision"])
+        or row["archived"] == desired
+    ):
+        raise store.StateConflict("The retirement view changed. Refresh Teams and review again.")
+    pin = {"deployment": dep.id, "row": row}
+    return {"archive": pin}, {**pin, "archived": desired}
+
+
 def preview(repo, values):
     op = values.get("op")
+    if op in ("archive", "unarchive"):
+        return _preview_archive(repo, values)
     fields = set(values) - {"access"} if op == "terminal" else set(values)
     if op not in _FIELDS or fields != _FIELDS[op] | {"op", "base"}:
         raise ValueError("The submitted form does not match this dashboard operation.")
@@ -165,7 +198,40 @@ def preview(repo, values):
     return intent, _edit(repo, values, True, lambda: None)
 
 
+def _apply_archive(repo, identifier, pin):
+    dep = _archive_deployment(repo)
+    if dep.id != identifier or dep.id != pin["deployment"]:
+        raise store.StateConflict("The registered deployment changed. Refresh Teams.")
+    observed = pin["row"]
+    with store.connect(dep.directory, dep.id) as db:
+        row = archive.set_archived(
+            db,
+            observed["lineage"],
+            archived=not observed["archived"],
+            expected_epoch=observed["epoch"],
+            expected_revision=observed["revision"],
+        )
+    verb = "Archived" if row["archived"] else "Unarchived"
+    return f"{verb} {row['alias']} (generation {row['epoch']}, lineage {row['lineage']})."
+
+
+def archive_result(identifier, key, lineage):
+    repo = teams.selected_worktree(identifier, key, require_manifest=False)
+    dep = _archive_deployment(repo)
+    if dep.id != identifier:
+        raise store.StateConflict("The registered deployment changed. Refresh Teams.")
+    with store.connect(dep.directory, dep.id, readonly=True) as db:
+        rows = archive.list_retired(db)
+    selected = next((row for row in rows if row["lineage"] == lineage), None)
+    if selected is None:
+        raise store.StateConflict("The retired lineage is unavailable. Refresh Teams.")
+    return selected, len(rows), sum(r["archived"] for r in rows)
+
+
 def apply(identifier, key, intent):
+    if "archive" in intent:
+        repo = teams.selected_worktree(identifier, key, require_manifest=False)
+        return _apply_archive(repo, identifier, intent["archive"])
     repo = teams.selected_worktree(identifier, key)
     values = intent["values"]
     op = values["op"]

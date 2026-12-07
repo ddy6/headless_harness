@@ -15,6 +15,8 @@ _TITLES = {
     "save-preset": "Save team preset",
     "import-role": "Import saved role",
     "terminal": "Open terminal",
+    "archive": "Archive retired lineage",
+    "unarchive": "Unarchive retired lineage",
 }
 
 
@@ -200,6 +202,7 @@ def saved(repo):
 def confirmation(repo, values, proposal, ticket):
     op = values["op"]
     content = f'<p class="meta path">{escape(str(repo.worktree))}</p><article>'
+    back, back_label = "./", "Back to team"
     if op == "terminal":
         label = {"launch": "Launch", "reattach": "Reattach", "resume": "Resume"}[proposal["action"]]
         title = f"{label} {values['alias']}"
@@ -207,6 +210,27 @@ def confirmation(repo, values, proposal, ticket):
         for key, value in proposal.get("details", {}).items():
             content += f"<dt>{escape(str(key))}</dt><dd>{escape(str(value))}</dd>"
         content += "</dl>"
+    elif op in ("archive", "unarchive"):
+        title = _TITLES[op]
+        row = proposal["row"]
+        current, desired = (
+            ("Visible in Teams", "Archived")
+            if proposal["archived"]
+            else ("Archived", "Visible in Teams")
+        )
+        back, back_label = (
+            ("../../../", "Back to Teams")
+            if op == "archive"
+            else ("../../../archived", "Back to archived lineages")
+        )
+        content += (
+            f"<h2>{escape(row['alias'])}</h2><dl>"
+            f"<dt>Deployment</dt><dd><code>{escape(proposal['deployment'])}</code></dd>"
+            f"<dt>Lineage</dt><dd><code>{escape(row['lineage'])}</code></dd>"
+            f"<dt>Final epoch</dt><dd>{row['epoch']}</dd>"
+            f"<dt>Current visibility</dt><dd>{current}</dd>"
+            f"<dt>After confirmation</dt><dd>{desired}</dd></dl>"
+        )
     elif "reference" in proposal:
         title = _TITLES[op]
         content += f"<h2>{escape(proposal['reference'])}</h2><p>Save to your private library.</p><p>Roles: {escape(', '.join(proposal['roles']))}</p>"
@@ -228,8 +252,20 @@ def confirmation(repo, values, proposal, ticket):
         + _hidden("ticket", ticket)
         + f'<button type="submit">Confirm {escape(title.lower())}</button></form>'
     )
-    return page(title, content, back="./")
+    return page(title, content, back=back, label=back_label)
 
 
-def result(message):
-    return page("Action result", f"<article><p>{escape(message)}</p></article>", back="./")
+def result(message, *, visibility=None):
+    body = f"<article><p>{escape(message)}</p></article>"
+    if visibility is not None:
+        row, retired, archived = visibility
+        state = "Archived" if row["archived"] else "Visible in Teams"
+        body += (
+            f"<p>Current visibility: <strong>{state}</strong></p>"
+            f'<p class="meta">{retired} retired total · {archived} archived</p>'
+        )
+        if row["reason"]:
+            body += f"<p>{escape(row['reason'])}</p>"
+        body += '<p><a href="../../../archived">View archived lineages</a></p>'
+        return page("Action result", body, back="../../../", label="Back to Teams")
+    return page("Action result", body, back="./")

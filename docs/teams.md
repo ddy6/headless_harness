@@ -12,6 +12,10 @@ Teams lists repositories explicitly registered under the current Harness state h
 
 **Known roots** counts current configured seats and other current ledger seats, including deployment-local forks. **Configured** counts unique aliases found in the available worktree manifests. Retired generations appear in the details and are excluded from live-root totals. Missing counts display as unavailable.
 
+Under **Root details**, choose **Review archive** on a retired row. Check the deployment, alias, full lineage ID, final epoch and current visibility before confirming. The **Archived** view lists hidden lineages and offers **Review unarchive** to return one to Root details. Both views show the total number of retired roots and how many are archived. If a confirmation response is lost, refresh the inventory to see the recorded visibility.
+
+From a registered worktree, use `harness root list --retired` or `harness root list --archived` to find the full ID. Use `harness root show LINEAGE` to inspect it and `harness root archive LINEAGE` or `harness root unarchive LINEAGE` to change visibility. An incomplete retirement record stays visible with the reason its visibility is held.
+
 **Connected** means the original managed supervisor answered during this refresh with the identity of the bound generation. Detaching tmux preserves that connection. **Disconnected** means the managed supervisor recorded its disconnect. A previously bound root on an older pilot can show **connection unconfirmed** until it resumes on a version that supports this check. **Launch unresolved** includes attempted operator-only launches. Those seats may be open in their original terminals. **Awaiting verification** counts unresolved launches, unconfirmed connections and unknown seats.
 
 Opening the page leaves usage recording at its existing setting. Status checks run on page requests and do not submit Codex turns. Each team card links to its worktree controls. The CLI also supports terminal operations through `harness open`.

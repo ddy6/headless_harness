@@ -87,7 +87,33 @@ def graph_progress(directory):
     return f'<div class="progress"><strong>Graph</strong> · {label}{fields}</div>'
 
 
-def render(report, *, controls=True, directories=None):
+def _seat_row(seat, preview):
+    from .dashboard_forms import _hidden
+
+    alias = escape(seat["alias"]) + (" (fork)" if seat["fork"] else "")
+    status = _LABELS[seat["status"]]
+    if "lineage" in seat:
+        alias += f"<small><code>{escape(seat['lineage'])}</code> · epoch {escape(str(seat['epoch']))}</small>"
+        if seat["archived"]:
+            status = "Retired · Archived"
+        if not seat["eligible"]:
+            status += f"<small>{escape(seat['reason'])}</small>"
+        elif preview:
+            op = "unarchive" if seat["archived"] else "archive"
+            fields = _hidden("op", op) + "".join(
+                _hidden(key, str(seat[key])) for key in ("lineage", "epoch", "revision")
+            )
+            status += (
+                f'<form method="post" action="{preview}">{fields}'
+                f'<button type="submit">Review {op}</button></form>'
+            )
+    return (
+        f'<tr><th scope="row">{alias}</th><td>{status}</td>'
+        f'<td class="path">{escape(seat["worktree"] or "Unconfirmed")}</td></tr>'
+    )
+
+
+def render(report, *, controls=True, directories=None, archived=False):
     records = report["teams"]
     measured = [team["counts"] for team in records if team["counts"] is not None]
     totals = [
@@ -107,6 +133,9 @@ def render(report, *, controls=True, directories=None):
             else f"{repo} · {escape(team['name'])}"
         )
         ident = escape(team["deployment"])
+        configs = team.get("configurations", [])
+        key = team.get("archive_worktree_key")
+        preview = f"team/{ident}/{escape(key)}/preview" if controls and key else None
         parts = [
             f'<article><div class="row"><h2>{title}</h2><span class="pill">{escape(team["coverage"].capitalize())}</span></div>',
             f'<p class="meta path">{escape(team["worktree"] or "Registered worktree unavailable")}</p>',
@@ -118,24 +147,22 @@ def render(report, *, controls=True, directories=None):
             parts.append(
                 f'<p class="summary">{configured} configured · {counters["forks"]} local forks · '
                 f"{counters['connected']} connected / {counters['roots']} known roots · "
-                f"{counters['pending_unknown']} awaiting verification</p>"
+                f"{counters['pending_unknown']} awaiting verification · "
+                f"{counters['retired']} retired total · {counters['archived']} archived</p>"
             )
-            rows = []
-            for seat in team["seats"]:
-                alias = escape(seat["alias"]) + (" (fork)" if seat["fork"] else "")
-                rows.append(
-                    f'<tr><th scope="row">{alias}</th><td>{_LABELS[seat["status"]]}</td>'
-                    f'<td class="path">{escape(seat["worktree"] or "Unconfirmed")}</td></tr>'
+            rows = "".join(_seat_row(seat, preview) for seat in team["seats"])
+            if archived and not rows:
+                parts.append("<p>No archived roots.</p>")
+            else:
+                parts.append(
+                    f"<details{' open' if archived else ''}><summary>Root details</summary>"
+                    "<table><thead><tr><th>Seat</th><th>Status</th><th>Worktree</th></tr>"
+                    f"</thead><tbody>{rows}</tbody></table></details>"
                 )
-            parts.append(
-                "<details><summary>Root details</summary><table><thead><tr><th>Seat</th><th>Status</th><th>Worktree</th></tr>"
-                "</thead><tbody>" + "".join(rows) + "</tbody></table></details>"
-            )
             parts.append(f'<p class="meta"><a href="usage/{ident}">View usage</a></p>')
-        if directories is not None:
+        if directories is not None and not archived:
             parts.append(graph_progress(directories.get(team["deployment"])))
-        if controls and counters is not None:
-            configs = team.get("configurations", [])
+        if controls and counters is not None and not archived:
             for cfg in configs:
                 label = "Manage team" if len(configs) == 1 else f"Manage {cfg['path']}"
                 parts.append(
@@ -148,11 +175,13 @@ def render(report, *, controls=True, directories=None):
             "<p>No teams registered. Run <code>harness init</code> in a Git worktree to add one.</p>"
         )
     stamp = escape(report["refreshed_at"])
+    heading = "Archived roots" if archived else "Teams"
+    navigation = '<a href="./">Back to Teams</a>' if archived else '<a href="archived">Archived</a>'
     return (
         f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
-        f"<title>Teams · Harness</title><style>{_CSS}</style></head><body><header><div><b>Harness</b><span>Local dashboard</span></div></header>"
-        f'<main><div class="heading"><div><h1>Teams</h1><p class="when">Refreshed <time>{stamp}</time></p></div>'
-        f'<a class="button" href="./">Refresh</a></div><section class="stats" aria-label="Install totals">{stats}</section>'
+        f"<title>{heading} · Harness</title><style>{_CSS}</style></head><body><header><div><b>Harness</b><span>Local dashboard</span></div></header>"
+        f'<main><nav>{navigation}</nav><div class="heading"><div><h1>{heading}</h1><p class="when">Refreshed <time>{stamp}</time></p></div>'
+        f'<a class="button" href="{"archived" if archived else "./"}">Refresh</a></div><section class="stats" aria-label="Install totals">{stats}</section>'
         + "".join(cards)
         + "</main></body></html>"
     )

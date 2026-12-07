@@ -61,11 +61,26 @@ def parser() -> argparse.ArgumentParser:
     roles = role.add_subparsers(dest="action", required=True)
     listing = roles.add_parser("list", help="list the roles declared by this worktree")
     output_flag(listing)
-    roots = commands.add_parser("root", help="inspect team seats")
+    roots = commands.add_parser("root", help="inspect team seats and their retired lineages")
     output_flag(roots)
     root_commands = roots.add_subparsers(dest="action", required=True)
     root_list = root_commands.add_parser("list", help="list the configured seats")
+    root_visibility = root_list.add_mutually_exclusive_group()
+    root_visibility.add_argument(
+        "--retired", action="store_true", help="list visible retired lineages"
+    )
+    root_visibility.add_argument(
+        "--archived", action="store_true", help="list archived retired lineages"
+    )
     output_flag(root_list)
+    for action, help_text in (
+        ("show", "inspect a retired lineage by ID"),
+        ("archive", "hide a retired lineage from the visible list"),
+        ("unarchive", "return a retired lineage to the visible list"),
+    ):
+        history = root_commands.add_parser(action, help=help_text)
+        history.add_argument("lineage", metavar="LINEAGE", help="exact retired lineage ID")
+        output_flag(history)
     start = commands.add_parser("launch", help="start a seat in this interactive terminal")
     start.add_argument("alias")
     start.add_argument("--dry-run", action="store_true", help="preview resolved settings and argv")
@@ -373,6 +388,29 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
         actor = require_actor() if native is None else native.actor()
     repo = discover(Path.cwd())
     project = repo.worktree
+    if args.command == "root" and (
+        args.action in {"show", "archive", "unarchive"}
+        or (args.action == "list" and (args.retired or args.archived))
+    ):
+        from . import archive
+
+        deploy = deployment_for(repo) if project in repo.worktrees else None
+        if deploy is None:
+            raise store.StateConflict("Use a Git worktree from a registered deployment.")
+        with store.connect(
+            deploy.directory, deploy.id, readonly=args.action in {"list", "show"}
+        ) as db:
+            if args.action == "list":
+                field = "archived" if args.archived else "retired"
+                return {
+                    "deployment": deploy.id,
+                    field: archive.list_retired(db, archived=args.archived),
+                }
+            if args.action == "show":
+                row = archive.lookup(db, args.lineage)
+            else:
+                row = archive.set_archived(db, args.lineage, archived=args.action == "archive")
+            return {"deployment": deploy.id, "lineage": row}
     if args.command in {"backup", "recovery", "compact", "retention"}:
         deploy = deployment_for(repo)
         if deploy is None:
@@ -542,6 +580,19 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
     }
 
 
+def _render_retired_lineage(row: dict, stream) -> None:
+    visibility = "archived" if row["archived"] else "visible"
+    if "changed" in row:
+        visibility = f"{'now' if row['changed'] else 'already'} {visibility}"
+    print(
+        f"{row['alias']}  {row['lineage']}  generation {row['epoch']}  "
+        f"{visibility}  revision {row['revision']}",
+        file=stream,
+    )
+    if not row["eligible"]:
+        print(f"  Archive visibility is held. {row['reason']}", file=stream)
+
+
 def render(payload: dict, machine: bool) -> None:
     if machine:
         print(json.dumps(payload, sort_keys=True, ensure_ascii=False))
@@ -705,6 +756,19 @@ def render(payload: dict, machine: bool) -> None:
         print(f"Private graph draft: {draft['path']}", file=stream)
         print(f"Base revision: {draft['expected_revision'] or 'none (initial plan)'}", file=stream)
         print(draft["message"], file=stream)
+    if payload["command"] == "root list":
+        for field, visibility in (("retired", "visible"), ("archived", "archived")):
+            if field in payload:
+                if not payload[field]:
+                    print(f"No {visibility} retired lineages.", file=stream)
+                for row in payload[field]:
+                    _render_retired_lineage(row, stream)
+    if "lineage" in payload and payload["command"] in {
+        "root show",
+        "root archive",
+        "root unarchive",
+    }:
+        _render_retired_lineage(payload["lineage"], stream)
     if "roots" in payload:
         if payload.get("configuration_error"):
             print(

@@ -8,13 +8,13 @@ from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import config, discovery, presence, store
+from . import archive, config, discovery, presence, store
 
 # Project exactly the fields used for status. Messages, instructions, graph plans,
 # receipts and native history do not enter this view.
 _ROSTER = """SELECT l.alias,l.id AS lineage,l.epoch,l.retired,g.phase,g.native_thread,g.worktree,
     g.endpoint,i.phase AS intent,json_type(s.spec,'$.fork')='object' AS fork
-    FROM lineages l JOIN generations g ON g.lineage=l.id AND g.epoch=l.epoch
+    FROM lineages l LEFT JOIN generations g ON g.lineage=l.id AND g.epoch=l.epoch
     LEFT JOIN launch_intents i ON i.lineage=l.id AND i.epoch=l.epoch
     LEFT JOIN launch_specs s ON s.intent=i.id ORDER BY l.alias,l.retired"""
 _ERRORS = (OSError, ValueError, RuntimeError, sqlite3.Error)
@@ -79,7 +79,7 @@ def worktree_key(path):
     return store.fingerprint(store.encoded([str(path), identity.st_dev, identity.st_ino]))
 
 
-def selected_worktree(identifier, key):
+def selected_worktree(identifier, key, *, require_manifest=True):
     """Resolve a browser selection exclusively from current registered Git identities."""
     state, rows = discovery.registrations()
     row = next((r for r in rows if r["deployment_id"] == identifier), None)
@@ -96,13 +96,13 @@ def selected_worktree(identifier, key):
                 repo.worktree == path
                 and repo.common_dir == common
                 and discovery.deployment_for(repo) == dep
-                and (path / ".harness/team.toml").is_file()
+                and (not require_manifest or (path / ".harness/team.toml").is_file())
             ):
                 return repo
     raise ValueError("This registered worktree is unavailable. Refresh Teams.")
 
 
-def _registered(state, row):
+def _registered(state, row, *, archived):
     deployment = row["deployment_id"]
     team = {
         "deployment": deployment,
@@ -150,6 +150,7 @@ def _registered(state, row):
             for alias, location in roots.items():
                 configured.setdefault(alias, set()).add(location)
         team.update(
+            archive_worktree_key=worktree_key(Path(available[0])),
             configurations=[
                 {"key": worktree_key(path), "path": str(path)} for path, _, _ in manifests
             ],
@@ -158,6 +159,7 @@ def _registered(state, row):
         )
         with store.connect(dep.directory, deployment, readonly=True) as db:
             ledger = db.execute(_ROSTER).fetchall()
+            history = {r["lineage"]: r for r in archive.list_retired(db)}
         seats = []
         live_aliases = set()
         for item in ledger:
@@ -165,6 +167,7 @@ def _registered(state, row):
                 live_aliases.add(item["alias"])
             seats.append(
                 {
+                    **history.get(item["lineage"], {}),
                     "alias": item["alias"],
                     "worktree": item["worktree"],
                     "configured": item["alias"] in configured and not item["retired"],
@@ -190,6 +193,8 @@ def _registered(state, row):
         seats.sort(key=lambda item: (item["alias"], item["status"] == "retired"))
         states = Counter(item["status"] for item in seats)
         counts = {
+            "archived": sum(r["archived"] for r in history.values()),
+            "retired": len(history),
             "configured": len(configured) if manifests else None,
             "roots": len(seats) - states["retired"],
             "forks": sum(item["fork"] and item["status"] != "retired" for item in seats),
@@ -204,7 +209,6 @@ def _registered(state, row):
                     "disconnected",
                     "reserved",
                     "parked",
-                    "retired",
                     "failed",
                     "unlaunched",
                     "unknown",
@@ -220,17 +224,21 @@ def _registered(state, row):
             or any(item["worktree"] not in available for item in ledger if not item["retired"])
             or bool(states["unknown"] or states["bound-unconfirmed"])
         )
-        team.update(coverage="partial" if partial else "available", counts=counts, seats=seats)
+        team.update(
+            coverage="partial" if partial else "available",
+            counts=counts,
+            seats=[seat for seat in seats if seat.get("archived", False) == archived],
+        )
         return team, dep.directory
     except _ERRORS:
         return team, None
 
 
-def snapshot():
+def snapshot(*, archived=False):
     state, rows = discovery.registrations()
     teams, directories = [], {}
     for row in rows:
-        team, directory = _registered(state, row)
+        team, directory = _registered(state, row, archived=archived)
         teams.append(team)
         if directory is not None:
             directories[team["deployment"]] = directory

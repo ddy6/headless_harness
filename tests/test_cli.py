@@ -5,7 +5,11 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from test_discovery import add_commit, git
+from test_maintenance import prepare_team, retire
+
 import harness
+from harness import store
 from harness.cli import main
 
 
@@ -108,3 +112,89 @@ def test_linked_worktrees_init_through_independent_cli_processes(tmp_path):
     assert (project / ".harness/lock.json").read_bytes() == (
         linked / ".harness/lock.json"
     ).read_bytes()
+
+
+def test_root_archive_cli_preserves_roster_and_inspects_exact_lineage(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    project, deploy, _, review = prepare_team(tmp_path)
+    with store.connect(deploy.directory, deploy.id) as db:
+        retire(db, review)
+        successor = store.reserve_launch(
+            db,
+            review.thread,
+            expected_epoch=0,
+            config_digest="fixture-config",
+            role_revision="fixture-role",
+            worktree=str(project),
+        )
+    monkeypatch.chdir(project)
+
+    def root_json(*args, exit_code=0):
+        assert main(["root", *args, "--json"]) == exit_code
+        return json.loads(capsys.readouterr().out)
+
+    roster = root_json("list")
+    assert roster["roots"]["review"]["lineage"] == successor["lineage"]
+    listed = root_json("list", "--retired")
+    assert listed["schema"] == 1 and listed["deployment"] == deploy.id
+    [row] = listed["retired"]
+    assert row["lineage"] == review.lineage and row["alias"] == "review"
+    assert row["epoch"] == review.epoch and row["eligible"] and not row["archived"]
+    assert root_json("list", "--archived")["archived"] == []
+    assert root_json("show", review.lineage)["lineage"] == row
+    for wrong_id in ("review", review.lineage[:8], successor["lineage"]):
+        assert root_json("archive", wrong_id, exit_code=3)["category"] == "conflict"
+    assert root_json("list", "--archived", "--retired", exit_code=2)["category"] == "validation"
+
+    archived = root_json("archive", review.lineage)["lineage"]
+    assert archived["archived"] is True and archived["changed"] is True
+    assert root_json("archive", review.lineage)["lineage"] == {**archived, "changed": False}
+    assert root_json("list", "--retired")["retired"] == []
+    assert root_json("list", "--archived")["archived"] == [
+        root_json("show", review.lineage)["lineage"]
+    ]
+    assert main(["root", "show", review.lineage]) == 0
+    summary = capsys.readouterr().out
+    assert all(part in summary for part in (review.lineage, "review", "generation 1", "archived"))
+    assert root_json("list") == roster
+
+    restored = root_json("unarchive", review.lineage)["lineage"]
+    assert restored["archived"] is False and restored["changed"] is True
+    assert restored["revision"] != archived["revision"]
+    assert root_json("list", "--archived")["archived"] == []
+    assert root_json("list", "--retired")["retired"] == [
+        root_json("show", review.lineage)["lineage"]
+    ]
+    assert root_json("list") == roster
+
+
+def test_root_history_cli_resolves_only_the_current_registered_deployment(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    project, deploy, _, review = prepare_team(tmp_path)
+    with store.connect(deploy.directory, deploy.id) as db:
+        retire(db, review)
+    git(project, "symbolic-ref", "HEAD", "refs/heads/main")
+    add_commit(project)
+    linked = tmp_path / "linked"
+    git(project, "worktree", "add", "--quiet", "--detach", linked)
+
+    def cli(cwd, *argv, exit_code=0):
+        result = subprocess.run(
+            [sys.executable, "-m", "harness.cli", *argv, "--json"],
+            cwd=cwd,
+            env={**os.environ, "PYTHONPATH": str(Path(harness.__file__).resolve().parents[1])},
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == exit_code, result.stdout + result.stderr
+        return json.loads(result.stdout)
+
+    assert cli(linked, "root", "show", review.lineage)["deployment"] == deploy.id
+    unrelated = tmp_path / "unrelated"
+    subprocess.run(["git", "init", "-q", unrelated], check=True)
+    assert cli(unrelated, "root", "list", "--retired", exit_code=3)["category"] == "conflict"
+    assert cli(unrelated, "init")["deployment"] != deploy.id
+    assert cli(unrelated, "root", "archive", review.lineage, exit_code=3)["category"] == "conflict"
+    assert cli(project, "root", "show", review.lineage)["lineage"]["archived"] is False

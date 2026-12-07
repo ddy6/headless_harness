@@ -45,11 +45,16 @@ class Confirmations:
                 return item["receipt"]
             item["state"] = "running"
             intent = item.pop("intent")
-        receipt = (500, "The action could not be confirmed. Inspect the team before continuing.")
+        lineage = intent["archive"]["row"]["lineage"] if "archive" in intent else None
+        receipt = (
+            500,
+            "The action could not be confirmed. Inspect the team before continuing.",
+            lineage,
+        )
         try:
-            receipt = (200, dashboard_config.apply(*target, intent))
+            receipt = (200, dashboard_config.apply(*target, intent), lineage)
         except teams._ERRORS as error:
-            receipt = (_status(error), str(error))
+            receipt = (_status(error), str(error), lineage)
         finally:
             with self.lock:
                 item.update(state="finished", receipt=receipt)
@@ -112,9 +117,12 @@ def server(*, controls=True):
                 return
             parts = route.split("/")
             try:
-                if not route:
-                    report, directories = teams.snapshot()
-                    document = render(report, controls=controls, directories=directories)
+                if route in ("", "archived"):
+                    archived = route == "archived"
+                    report, directories = teams.snapshot(archived=archived)
+                    document = render(
+                        report, controls=controls, directories=directories, archived=archived
+                    )
                 elif len(parts) == 2 and parts[0] == "usage":
                     report, directories = teams.snapshot()
                     identifier = parts[1]
@@ -201,6 +209,7 @@ def server(*, controls=True):
                 self.send_error(413)
                 return
             target = (parts[1], parts[2])
+            back, back_label = "./", "Back to team"
             try:
                 self.connection.settimeout(5)
                 data = self.rfile.read(int(lengths[0]))
@@ -219,10 +228,24 @@ def server(*, controls=True):
                 if parts[3] == "confirm":
                     if set(values) != {"ticket"}:
                         raise ValueError("Choose one reviewed confirmation.")
-                    status, message = tickets.perform(target, values["ticket"])
-                    document = dashboard_forms.result(message)
+                    status, message, lineage = tickets.perform(target, values["ticket"])
+                    visibility = None
+                    if lineage is not None:
+                        # A replay acknowledges the original write and displays a fresh read.
+                        back, back_label = "../../../", "Back to Teams"
+                        visibility = dashboard_config.archive_result(*target, lineage)
+                    document = dashboard_forms.result(message, visibility=visibility)
                 else:
-                    repo = teams.selected_worktree(*target)
+                    op = values.get("op")
+                    if op in ("archive", "unarchive"):
+                        back, back_label = (
+                            ("../../../", "Back to Teams")
+                            if op == "archive"
+                            else ("../../../archived", "Back to archived lineages")
+                        )
+                        repo = teams.selected_worktree(*target, require_manifest=False)
+                    else:
+                        repo = teams.selected_worktree(*target)
                     intent, proposal = dashboard_config.preview(repo, values)
                     ticket = tickets.offer(target, intent)
                     status, document = (
@@ -232,7 +255,10 @@ def server(*, controls=True):
             except teams._ERRORS as error:
                 status = _status(error)
                 document = dashboard_forms.page(
-                    "Review required", f"<article><p>{escape(str(error))}</p></article>", back="./"
+                    "Review required",
+                    f"<article><p>{escape(str(error))}</p></article>",
+                    back=back,
+                    label=back_label,
                 )
             self._html(status, document)
 
