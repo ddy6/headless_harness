@@ -4,6 +4,7 @@ import socket
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -1225,6 +1226,19 @@ def test_writable_root_protects_nested_runtime_and_separate_git_metadata(tmp_pat
         runtime_controls(tree, tree / "codex", nested[1])
 
 
+def test_writable_binding_matches_previous_pilot():
+    tree = Path("/workspace")
+    policy = RootPermissions.for_generation(
+        tree,
+        {"lineage": "editor", "epoch": 7},
+        {"managed_workspace_write": True},
+        control_dirs=(tree / ".venv",),
+    )
+    assert policy.binding()["workspace_scope_sha256"] == (
+        "471020f28eb5146d8c5d3a9ff243354aaeebbb38c4d42c1bb468fe951a0b4737"
+    )
+
+
 def test_workspace_policy_is_fixed_for_start_resume_and_later_turns(tmp_path):
     for resume in (False, True):
         broker, reply = workspace_start(tmp_path)
@@ -1243,6 +1257,7 @@ def test_workspace_policy_is_fixed_for_start_resume_and_later_turns(tmp_path):
         assert fixed["runtimeWorkspaceRoots"] == [str(tmp_path)]
         name = broker.root_permissions.name
         assert fixed["permissions"] == name
+        assert fixed["config"]["default_permissions"] == name
         profile = fixed["config"]["permissions"][name]
         assert profile["extends"] == ":read-only"
         assert profile["filesystem"][str(tmp_path)] == "write"

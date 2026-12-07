@@ -47,6 +47,13 @@ class RootPermissions:
     def start_params(self, config):
         if self.name == READ_ONLY:
             return {"permissions": self.name, "config": config}
+        scope = self._workspace_scope()
+        # Codex reloads the retained config when routing a signed-in model request.
+        # That reload sees the named profiles but not the typed thread selection.
+        scope["config"] = {**config, **scope["config"], "default_permissions": self.name}
+        return scope
+
+    def _workspace_scope(self):
         path = self.worktree
         files = {str(path): "write"}
         files.update(
@@ -58,7 +65,7 @@ class RootPermissions:
         return {
             "permissions": self.name,
             "runtimeWorkspaceRoots": [str(path)],
-            "config": {**config, "permissions": {self.name: profile}},
+            "config": {"permissions": {self.name: profile}},
         }
 
     def matches_profile(self, profile):
@@ -69,7 +76,8 @@ class RootPermissions:
     def binding(self):
         binding = {"profile": self.name}
         if self.name != READ_ONLY:
-            policy = json.dumps(self.start_params({}), sort_keys=True, separators=(",", ":"))
+            # Scope fingerprints are persisted across upgrades and cold resumes.
+            policy = json.dumps(self._workspace_scope(), sort_keys=True, separators=(",", ":"))
             binding["workspace_scope_sha256"] = hashlib.sha256(policy.encode()).hexdigest()
         return binding
 
