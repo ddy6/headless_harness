@@ -21,6 +21,7 @@ _ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 _TOKEN = re.compile(r"[0-9a-f]{32}")
 _PANE_FORMAT = "#{pid}|#{session_id}|#{pane_id}|#{pane_pid}|#{pane_tty}|#{pane_dead}"
 _TIMEOUT = 5
+_TERMINAL_ENV = ("LC_ALL", "LC_CTYPE", "LANG", "NO_COLOR")
 
 
 def register(commands, output_flag):
@@ -251,16 +252,16 @@ class _Tmux:
             "-L",
             "harness-" + store.fingerprint(deployment.id)[:24],
         ]
-        self.env = {**os.environ, "LC_ALL": "C"}
+        self.env = dict(os.environ)
 
-    def _query(self, *args):
+    def _query(self, *args, english=False):
         try:
             return subprocess.run(
                 [*self.prefix, *args],
                 capture_output=True,
                 text=True,
                 timeout=_TIMEOUT,
-                env=self.env,
+                env={**self.env, "LC_ALL": "C"} if english else self.env,
             )
         except (OSError, subprocess.TimeoutExpired, UnicodeError) as error:
             raise store.UnresolvedEffect(
@@ -279,6 +280,13 @@ class _Tmux:
             }.items()
             for arg in ("-e", f"{name}={value}")
         ]
+        # The dedicated server can outlive the caller and retain older values.
+        # Give the pane worker the current terminal locale and color preference.
+        worker_env = ["/usr/bin/env"]
+        for name in _TERMINAL_ENV:
+            if name not in self.env:
+                worker_env.extend(("-u", name))
+        worker_env.extend(f"{name}={self.env[name]}" for name in _TERMINAL_ENV if name in self.env)
         result = self._query(
             "new-session",
             "-d",
@@ -290,6 +298,7 @@ class _Tmux:
             "-c",
             str(repo.worktree),
             *env,
+            *worker_env,
             sys.executable,
             "-I",
             "-m",
@@ -309,7 +318,9 @@ class _Tmux:
         return _pane(result.stdout)
 
     def find(self, session):
-        result = self._query("list-panes", "-s", "-t", "=" + session, "-F", _PANE_FORMAT)
+        result = self._query(
+            "list-panes", "-s", "-t", "=" + session, "-F", _PANE_FORMAT, english=True
+        )
         if result.returncode:
             if result.stderr.startswith(
                 ("can't find session:", "no server running on ", "no sessions")

@@ -1,7 +1,9 @@
 import json
 import os
 import subprocess
+import sys
 from threading import Event, Thread
+from types import SimpleNamespace
 
 import pytest
 
@@ -104,6 +106,62 @@ def test_missing_tmux_explains_explicit_current_terminal_without_recording(tmp_p
     with pytest.raises(launch.LaunchUnavailable, match="--foreground"):
         opener._Tmux(tmp_path)
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(("lc_all", "no_color"), [(None, None), (None, ""), ("ja_JP.UTF-8", "1")])
+def test_tmux_interactive_locale_and_color_follow_the_caller(
+    tmp_path, monkeypatch, lc_all, no_color
+):
+    monkeypatch.setenv("LANG", "de_DE.UTF-8")
+    monkeypatch.setenv("LC_CTYPE", "en_US.UTF-8")
+    for name, value in (("LC_ALL", lc_all), ("NO_COLOR", no_color)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    monkeypatch.setattr(opener.shutil, "which", lambda binary: "/test/tmux")
+    start, attached = [], []
+
+    def run(argv, *, env, **kwargs):
+        if "list-panes" in argv:
+            assert env["LC_ALL"] == "C"
+            return subprocess.CompletedProcess(argv, 1, "", "can't find session: =session\n")
+        start.append((argv, env))
+        pane = "84|$0|%0|123|/dev/ttys010|0\n"
+        return subprocess.CompletedProcess(argv, 0, pane, "")
+
+    def call(argv, *, env):
+        attached.append((argv, env))
+        return 0
+
+    monkeypatch.setattr(opener.subprocess, "run", run)
+    monkeypatch.setattr(opener.subprocess, "call", call)
+    tmux = opener._Tmux(SimpleNamespace(id="deployment"))
+    assert tmux.find("session") is None
+    repo = SimpleNamespace(worktree=tmp_path)
+    assert tmux.create(repo, "engine", {"session": "session", "token": "token"}) == PANE
+    tmux.attach(PANE, "session")
+
+    ((create_args, create_env),) = start
+    ((attach_args, attach_env),) = attached
+    for env in (create_env, attach_env):
+        assert env.get("LC_ALL") == lc_all
+        assert env["LANG"] == "de_DE.UTF-8"
+        assert env["LC_CTYPE"] == "en_US.UTF-8"
+        assert env.get("NO_COLOR") == no_color
+    assert "attach-session -t =session" in attach_args
+    worker_env = ["/usr/bin/env"]
+    if lc_all is None:
+        worker_env.extend(("-u", "LC_ALL"))
+    if no_color is None:
+        worker_env.extend(("-u", "NO_COLOR"))
+    if lc_all is not None:
+        worker_env.append(f"LC_ALL={lc_all}")
+    worker_env.extend(("LC_CTYPE=en_US.UTF-8", "LANG=de_DE.UTF-8"))
+    if no_color is not None:
+        worker_env.append(f"NO_COLOR={no_color}")
+    first = create_args.index("/usr/bin/env")
+    assert create_args[first : create_args.index(sys.executable, first)] == worker_env
 
 
 def test_two_openers_do_not_create_competing_panes(installed, monkeypatch):
