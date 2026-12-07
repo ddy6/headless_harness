@@ -87,7 +87,6 @@ _DEFAULT_TURN_FIELDS = {
     "runtimeWorkspaceRoots",
     "serviceTier",
     "serviceTierForTurn",
-    "summary",
 }
 _POLICY_METHODS = {
     "thread/resume",
@@ -1279,6 +1278,15 @@ class ManagedTransport:
 
     def _turn_params(self, method, params):
         allowed = set(_TURN_INPUT)
+        # Both supported CLIs can send an explicit reasoning summary preference.
+        # Thread startup does not echo this per-turn setting for comparison.
+        if method == "turn/start" and params.get("summary") in (
+            "auto",
+            "concise",
+            "detailed",
+            "none",
+        ):
+            allowed.add("summary")
         # The OpenAI TUI can explicitly select standard treatment on ordinary
         # turns. Preserve that choice on the native request, including when
         # omission could select a different account default.
@@ -1333,7 +1341,7 @@ class ManagedTransport:
                 known = (
                     comparable.keys()
                     | _DEFAULT_TURN_FIELDS
-                    | {"collaborationMode", "turnTrigger", "cyberAccessProgram"}
+                    | {"collaborationMode", "turnTrigger", "cyberAccessProgram", "summary"}
                 )
                 reason = (
                     f"terminal setting mismatch ({key})"

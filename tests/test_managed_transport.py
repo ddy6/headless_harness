@@ -988,6 +988,77 @@ def test_managed_openai_turn_preserves_only_explicit_standard_selection(
         assert "error" in broker.front.messages[-1]
 
 
+@pytest.mark.parametrize("entry", ["thread/start", "thread/resume"])
+@pytest.mark.parametrize("summary", ["absent", None, "auto", "concise", "detailed", "none"])
+def test_terminal_turn_preserves_native_reasoning_summary(tmp_path, entry, summary):
+    broker = Broker(tmp_path)
+    if entry == "thread/resume":
+        broker._resume_id = broker.thread
+    broker.terminal_request(entry, {"threadId": broker.thread} if entry == "thread/resume" else {})
+    # The 0.173/0.174 native start and resume replies both omit the summary.
+    broker.native_reply(broker.start_result() | {"modelProvider": "openai"})
+    broker.drain_actions()
+    payload = {"threadId": broker.thread, "input": [{"type": "text", "text": "fixture"}]}
+    params = payload | {"approvalPolicy": "on-request", "turnTrigger": "user"}
+    if summary != "absent":
+        params["summary"] = summary
+    broker.terminal_request("turn/start", params)
+    assert [row["method"] for row in broker.native] == [entry, "turn/start"]
+    expected = payload | ({"summary": summary} if summary not in (None, "absent") else {})
+    assert broker.native[-1]["params"] == expected
+    turn = "summary-turn"
+    broker.native_reply({"turn": {"id": turn}})
+    broker.event("turn/started", turn={"id": turn})
+    broker.drain_actions()
+    assert broker.writer_for(broker.thread, turn) == "terminal"
+    assert broker.admitted_turn(broker.thread, turn)
+    assert broker.root_settings(broker.thread) == ("fixture-model", "medium")
+
+
+@pytest.mark.parametrize("summary", ["", "unrecognized", "AUTO", {}, [], ["auto"], True, 1])
+def test_terminal_turn_refuses_invalid_reasoning_summary_without_native_submission(
+    tmp_path, summary
+):
+    issues = []
+    broker = Broker(tmp_path, on_startup_issue=issues.append)
+    broker.enroll()
+    broker.terminal_request(
+        "turn/start", {"threadId": broker.thread, "input": [], "summary": summary}
+    )
+    broker.drain_actions()
+    assert [row["method"] for row in broker.native] == ["thread/start"]
+    assert "error" in broker.front.messages[-1]
+    assert issues == ["terminal setting mismatch (summary)"]
+    assert broker.root_settings(broker.thread) is None
+
+
+@pytest.mark.parametrize(
+    ("method", "override"),
+    [
+        ("turn/start", {"threadId": "different-thread"}),
+        ("turn/start", {"approvalPolicy": "never"}),
+        ("turn/start", {"sandboxPolicy": {"type": "dangerFullAccess"}}),
+        ("turn/start", {"cyberAccessProgram": "daybreakBlue"}),
+        ("turn/steer", {"expectedTurnId": "owned"}),
+        ("turn/interrupt", {"turnId": "owned"}),
+    ],
+)
+def test_reasoning_summary_cannot_extend_native_turn_admission(tmp_path, method, override):
+    broker = Broker(tmp_path)
+    broker.terminal_request("thread/start", {})
+    broker.native_reply(broker.start_result() | {"modelProvider": "openai"})
+    broker.drain_actions()
+    broker.turn_start("owned")
+    payload = {"threadId": broker.thread, "summary": "auto"}
+    if method != "turn/interrupt":
+        payload["input"] = []
+    before = list(broker.native)
+    broker.terminal_request(method, payload | override)
+    assert broker.native == before
+    assert "error" in broker.front.messages[-1]
+    assert not broker.admitted_turn(broker.thread, "owned")
+
+
 def test_changed_policy_refuses_input_and_invalidates_existing_grant(tmp_path):
     broker = Broker(tmp_path)
     broker.enroll()
