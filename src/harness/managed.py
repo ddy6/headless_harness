@@ -619,18 +619,37 @@ def _listen(mailbox, listener, stop, presence=None):
                 continue
 
 
-def run(deployment, reservation, alias, worktree, spec, argv, *, previous=None, on_writer=None):
+def run(
+    deployment,
+    reservation,
+    alias,
+    worktree,
+    spec,
+    argv,
+    *,
+    previous=None,
+    on_writer=None,
+    permission_pin=None,
+):
     from .managed_transport import ManagedTransportError
 
     try:
         return _run_session(
-            deployment, reservation, alias, worktree, spec, argv, previous, on_writer
+            deployment,
+            reservation,
+            alias,
+            worktree,
+            spec,
+            argv,
+            previous,
+            on_writer,
+            permission_pin,
         )
     except ManagedTransportError as error:
         raise store.UnresolvedEffect(f"Managed terminal connection stopped: {error}") from error
 
 
-def _resume_settings(deployment, previous, defaults, *, binding):
+def _resume_settings(deployment, previous, defaults, *, binding, permission_grant=None):
     """Resolve the original generation after taking its managed seat lock."""
     with store.connect(deployment.directory, deployment.id, readonly=True) as db:
         row = db.execute(
@@ -643,7 +662,16 @@ def _resume_settings(deployment, previous, defaults, *, binding):
     if row is None or not (row["endpoint"] or "").startswith(ENDPOINT_PREFIX):
         raise store.StateConflict("This seat has no current managed generation to resume.")
     policy = json.loads(row["policy"] or "{}")
-    if not isinstance(policy, dict) or any(policy.get(k) != v for k, v in binding.items()):
+    authorized_change = (
+        permission_grant is not None
+        and row["endpoint"] == DISCONNECTED
+        and permission_grant["thread"] == previous.thread
+        and permission_grant["from"] == policy
+        and permission_grant["to"] == binding
+    )
+    if not authorized_change and (
+        not isinstance(policy, dict) or any(policy.get(k) != v for k, v in binding.items())
+    ):
         raise store.StateConflict(
             "The managed permission profile differs from the original binding."
         )
@@ -668,7 +696,10 @@ def seat_lock(directory, lineage):
         os.close(fd)
 
 
-def _run_session(deployment, reservation, alias, worktree, spec, argv, previous, on_writer):
+def _run_session(
+    deployment, reservation, alias, worktree, spec, argv, previous, on_writer, permission_pin=None
+):
+    from . import development
     from .managed_transport import ManagedTransport
 
     control_dirs = ()
@@ -677,12 +708,41 @@ def _run_session(deployment, reservation, alias, worktree, spec, argv, previous,
             raise store.StateConflict(WRITABLE_HANDLER_LIMIT)
         from .discovery import discover
 
-        control_dirs = runtime_controls(worktree, argv[0], discover(worktree).common_dir)
-    permissions = RootPermissions.for_generation(
-        worktree, reservation, spec, control_dirs=control_dirs
-    )
+        repo = discover(worktree)
+        control_dirs = runtime_controls(worktree, argv[0], repo.common_dir)
     with ExitStack() as stack:
         stack.enter_context(seat_lock(deployment.directory, reservation["lineage"]))
+        grant = None
+        dev_mode = spec.get("managed_development") is True
+        if previous and spec.get("managed_workspace_write") is True:
+            with store.connect(deployment.directory, deployment.id, readonly=True) as db:
+                grant = development.latest(db, previous.lineage, previous.epoch)
+            if permission_pin is not None and permission_pin != store.fingerprint(
+                store.encoded(grant)
+            ):
+                raise store.StateConflict(
+                    "The confirmed permission request changed before reconnect."
+                )
+            if grant:
+                if (
+                    grant["worktree"] != development.target_identity(repo)
+                    or grant["thread"] != previous.thread
+                ):
+                    raise store.StateConflict("The development permission target changed.")
+                dev_mode = grant["mode"] == "development"
+        if dev_mode:
+            from .host import host_report
+
+            development.require_host(host_report())
+            if deployment.directory.resolve().is_relative_to(worktree):
+                raise store.StateConflict(
+                    "Keep private deployment state outside the development checkout."
+                )
+        permissions = RootPermissions.for_generation(
+            worktree, reservation, spec, control_dirs=control_dirs, development=dev_mode
+        )
+        if grant and grant["to"] != permissions.binding():
+            raise store.StateConflict("The authorized permission scope changed before reconnect.")
         resume_id = previous.thread if previous else None
         if spec.get("fork") and previous is None:
             from .forks import claim_adoption
@@ -693,7 +753,11 @@ def _run_session(deployment, reservation, alias, worktree, spec, argv, previous,
         settings = spec["model"], spec["effort"]
         if previous:
             settings = _resume_settings(
-                deployment, previous, settings, binding=permissions.binding()
+                deployment,
+                previous,
+                settings,
+                binding=permissions.binding(),
+                permission_grant=grant,
             )
             argv = [
                 *argv[:2],

@@ -394,6 +394,8 @@ class ManagedTransport:
         if self._server is not None or self._closing.is_set() or not wire.supported():
             raise ManagedTransportError("Managed Codex is unavailable for this transport")
         args = [self.codex, "app-server", "--strict-config", "--listen", "stdio://"]
+        if self.root_permissions.development:
+            args.extend(("--enable", "network_proxy"))
         for setting in self.settings:
             args.extend(("--enable", setting))
         for role, snapshot in self._role_files.items():
@@ -429,8 +431,18 @@ class ManagedTransport:
                 },
             )
             self._send({"method": "initialized"})
+            if self.root_permissions.development:
+                config = self._request("config/read", {"cwd": str(self.worktree)})
+                requirements = self._request("configRequirements/read", {})
+                if not self.root_permissions.development_config_matches(config, requirements):
+                    raise ManagedTransportError(
+                        "The native configuration cannot attest the development network profile"
+                    )
             return self
-        except (OSError, ManagedTransportError):
+        except ManagedTransportError:
+            self.close()
+            raise
+        except OSError:
             self.close()
             raise ManagedTransportError("Could not start managed Codex") from None
 
@@ -1158,6 +1170,7 @@ class ManagedTransport:
                         key: self._start_params[key]
                         for key in (
                             "approvalPolicy",
+                            "approvalsReviewer",
                             "cwd",
                             "permissions",
                             "model",

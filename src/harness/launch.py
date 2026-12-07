@@ -82,6 +82,7 @@ def launch(
     effort: str | None = None,
     managed: bool = False,
     workspace_write: bool = False,
+    development: bool = False,
     delegate_mail: bool = False,
     graph_work: bool = False,
     graph_mode: str | None = None,
@@ -97,6 +98,10 @@ def launch(
         raise ValueError("Choose a single graph mode on a managed launch.")
     if graph_work and not managed:
         raise ValueError("--graph requires --managed.")
+    if development:
+        if not managed:
+            raise ValueError("--development requires --managed.")
+        workspace_write = True
     if workspace_write and not managed:
         raise ValueError("--workspace-write requires --managed.")
     if delegate_mail and not managed:
@@ -156,6 +161,23 @@ def launch(
         # This request is immutable per launch. The managed transport separately
         # verifies the effective native policy before admitting mailbox calls.
         spec["managed_workspace_write"] = workspace_write
+        if development:
+            from . import development as dev_profile
+
+            spec["managed_development"] = True
+            if not managed_problem:
+                try:
+                    dev_profile.require_host(report)
+                    if selected.common_dir != path / ".git" or selected.worktrees != (path,):
+                        raise store.StateConflict(
+                            "Development permissions require a dedicated clone."
+                        )
+                    if directory.resolve().is_relative_to(path):
+                        raise store.StateConflict(
+                            "Keep private deployment state outside the development checkout."
+                        )
+                except store.StateConflict as error:
+                    managed_problem = str(error)
         from . import graph
 
         try:
@@ -212,14 +234,18 @@ def launch(
             "wake_mode": "guarded-dispatch"
             if automatic_return and not managed_problem
             else "manual",
-            "policy_source": (
+            "policy_source": "Local Git transactions, localhost sockets and Codex Auto-review"
+            if development
+            else (
                 "Worktree-scoped Codex profile, on-request approvals (explicit opt-in)"
                 if managed and workspace_write
                 else "Codex :read-only, on-request approvals"
                 if managed
                 else "inherited from Codex"
             ),
-            "workspace_mode": (
+            "workspace_mode": "development"
+            if development
+            else (
                 "workspace-write"
                 if managed and workspace_write
                 else "read-only"
@@ -248,6 +274,17 @@ def launch(
         )
     if not os.isatty(0) or not os.isatty(1):
         raise LaunchUnavailable("Launch this seat at its own interactive terminal.")
+    if development:
+        from .managed_policy import RootPermissions
+
+        dev_profile.prepare_scratch(path)
+        RootPermissions.for_generation(
+            path,
+            {"lineage": "preflight", "epoch": 1},
+            spec,
+            control_dirs=runtime_controls(path, argv[0], selected.common_dir),
+            development=True,
+        )
     assets = {
         path: files[resolved["roles"][role]["instructions"]] for role, path in role_paths.items()
     }
@@ -456,6 +493,8 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
         ):
             workspace_write = requested.get("managed_workspace_write") is True
             roots[alias]["workspace_access"] = "workspace-write" if workspace_write else "read-only"
+            if json.loads(current.get("policy") or "{}").get("development"):
+                roots[alias]["workspace_access"] = "development"
             roots[alias]["workspace_policy"] = (
                 "verified-at-enrollment"
                 if current.get("native_thread")
@@ -512,7 +551,14 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
 
 
 def resume_managed(
-    repo, alias, *, prompt=None, on_writer=None, expected_generation=None, expected_target=None
+    repo,
+    alias,
+    *,
+    prompt=None,
+    on_writer=None,
+    expected_generation=None,
+    expected_target=None,
+    permission_pin=None,
 ):
     from . import mail, managed
 
@@ -575,10 +621,13 @@ def resume_managed(
         if not prompt.strip():
             raise ValueError("Enter a prompt for the resumed terminal.")
         argv += ["--", prompt]
-    if on_writer is None:
-        return managed.run(deployment, row, alias, path, row["spec"], argv, previous=previous)
+    options = {}
+    if on_writer is not None:
+        options["on_writer"] = on_writer
+    if permission_pin is not None:
+        options["permission_pin"] = permission_pin
     return managed.run(
-        deployment, row, alias, path, row["spec"], argv, previous=previous, on_writer=on_writer
+        deployment, row, alias, path, row["spec"], argv, previous=previous, **options
     )
 
 

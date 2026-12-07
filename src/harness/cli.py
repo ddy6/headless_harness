@@ -46,6 +46,14 @@ def parser() -> argparse.ArgumentParser:
     cli.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     output_flag(cli)
     commands = cli.add_subparsers(dest="command", required=True)
+    permission = commands.add_parser(
+        "permissions", help="inspect or select a managed seat's permission profile"
+    )
+    profiles = permission.add_subparsers(dest="action", required=True)
+    for mode in ("status", "development", "workspace-write"):
+        profile = profiles.add_parser(mode)
+        profile.add_argument("alias")
+        output_flag(profile)
     init = commands.add_parser("init", help="preview or install portable team configuration")
     init.add_argument("--template", help="bundled or saved team template")
     init.add_argument(
@@ -86,6 +94,11 @@ def parser() -> argparse.ArgumentParser:
     start.add_argument("--dry-run", action="store_true", help="preview resolved settings and argv")
     start.add_argument("--model")
     start.add_argument("--effort")
+    start.add_argument(
+        "--development",
+        action="store_true",
+        help="opt in to local development permissions on a dedicated clone",
+    )
     start.add_argument(
         "--managed",
         action="store_true",
@@ -534,12 +547,17 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
             model=args.model,
             effort=args.effort,
             managed=args.managed,
+            development=args.development,
             workspace_write=args.workspace_write,
             delegate_mail=args.delegate_mail,
             graph_work=args.graph,
             graph_mode=args.graph_mode,
             automatic_return=args.automatic_return,
         )
+    if args.command == "permissions":
+        from .development import configure
+
+        return {"result": configure(repo, args.alias, args.action)}
     if args.command == "rebind":
         deploy = rebind_deployment(
             repo, previous_common_dir=args.previous_common_dir, expected_id=args.deployment

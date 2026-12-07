@@ -3,11 +3,16 @@
 import hashlib
 import json
 import os
+import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 READ_ONLY = ":read-only"
+AUTO_REVIEW = "auto_review"
+_DEV_GIT_DIRECTORIES = ("objects", "refs/heads", "logs/refs/heads")
+_DEV_GIT_FILES = ("index", "index.lock", "COMMIT_EDITMSG", "HEAD.lock", "logs/HEAD")
+_UNSAFE_DEVELOPMENT_PATH = "Managed development needs a private standalone Git checkout and scratch"
 
 
 def runtime_controls(worktree, codex, common_dir):
@@ -27,22 +32,108 @@ def runtime_controls(worktree, codex, common_dir):
     return tuple(sorted(path for path in controls if path.is_relative_to(worktree)))
 
 
+def _physical_node(path, *, directory, required=True, private=False):
+    try:
+        node = path.lstat()
+    except FileNotFoundError:
+        if not required:
+            return False
+        raise ValueError(_UNSAFE_DEVELOPMENT_PATH) from None
+    kind = stat.S_ISDIR if directory else stat.S_ISREG
+    if (
+        not kind(node.st_mode)
+        or node.st_uid != os.getuid()
+        or (not directory and node.st_nlink != 1)
+        or (private and stat.S_IMODE(node.st_mode) != 0o700)
+    ):
+        raise ValueError(_UNSAFE_DEVELOPMENT_PATH)
+    return True
+
+
+def _validate_development(worktree, scratch, control_dirs):
+    from .discovery import _git, discover
+
+    git = worktree / ".git"
+    try:
+        if not worktree.is_absolute() or worktree.resolve(strict=True) != worktree:
+            raise ValueError(_UNSAFE_DEVELOPMENT_PATH)
+        for directory in (worktree, git, scratch.parent, scratch):
+            _physical_node(
+                directory, directory=True, private=directory in (scratch, scratch.parent)
+            )
+        repo = discover(worktree)
+        if repo.worktree != worktree or repo.common_dir != git or repo.worktrees != (worktree,):
+            raise ValueError(_UNSAFE_DEVELOPMENT_PATH)
+        _physical_node(git / "config", directory=False)
+        _physical_node(git / "hooks", directory=True, required=False)
+        if _git(worktree, "config", "--get", "core.hooksPath", allowed=(0, 1)).returncode == 0:
+            raise ValueError("Managed development requires Git's checkout-local hooks directory")
+
+        git_writes = tuple(git / path for path in (*_DEV_GIT_DIRECTORIES, *_DEV_GIT_FILES))
+        for control in control_dirs:
+            # The repository's expected common directory is protected as a whole with the
+            # explicit transaction paths below. No other runtime control can overlap them.
+            if control != git and any(
+                control.is_relative_to(path) or path.is_relative_to(control)
+                for path in (scratch, *git_writes)
+            ):
+                raise ValueError(_UNSAFE_DEVELOPMENT_PATH)
+
+        for path in git_writes:
+            for parent in path.parents:
+                if parent == git:
+                    break
+                _physical_node(parent, directory=True, required=False)
+        for name in ("commondir", "objects/info/alternates", "objects/info/http-alternates"):
+            if os.path.lexists(git / name):
+                raise ValueError(_UNSAFE_DEVELOPMENT_PATH)
+        for name in _DEV_GIT_FILES:
+            _physical_node(git / name, directory=False, required=False)
+        for name in _DEV_GIT_DIRECTORIES:
+            tree = git / name
+            if not _physical_node(tree, directory=True, required=False):
+                continue
+            for parent, directories, files in os.walk(tree, onerror=_raise_walk_error):
+                for directory in directories:
+                    _physical_node(Path(parent) / directory, directory=True)
+                for file in files:
+                    _physical_node(Path(parent) / file, directory=False)
+    except (OSError, RuntimeError) as error:
+        raise ValueError(_UNSAFE_DEVELOPMENT_PATH) from error
+
+
+def _raise_walk_error(error):
+    raise error
+
+
 @dataclass(frozen=True)
 class RootPermissions:
     worktree: Path
     name: str = READ_ONLY
     control_dirs: tuple[Path, ...] = ()
+    development: bool = False
+
+    @property
+    def scratch(self):
+        return self.worktree / ".harness-scratch" / "tmp" if self.development else None
 
     @classmethod
-    def for_generation(cls, worktree, reservation, spec, *, control_dirs=()):
+    def for_generation(cls, worktree, reservation, spec, *, control_dirs=(), development=False):
+        if development and spec.get("managed_workspace_write") is not True:
+            raise ValueError("Managed development requires the workspace-write launch")
         if spec.get("managed_workspace_write") is not True:
             return cls(worktree)
         identity = f"{reservation['lineage']}:{reservation['epoch']}".encode()
-        return cls(
+        prefix = "harness_development_" if development else "harness_worktree_"
+        policy = cls(
             worktree,
-            "harness_worktree_" + hashlib.sha256(identity).hexdigest()[:32],
+            prefix + hashlib.sha256(identity).hexdigest()[:32],
             control_dirs,
+            development,
         )
+        if development:
+            _validate_development(worktree, policy.scratch, control_dirs)
+        return policy
 
     def start_params(self, config):
         if self.name == READ_ONLY:
@@ -62,11 +153,66 @@ class RootPermissions:
         files.update({str(directory): "read" for directory in self.control_dirs})
         files.update({str(path / name): "deny" for name in (".aws", ".env")})
         profile = {"extends": READ_ONLY, "filesystem": files, "network": {"enabled": False}}
-        return {
+        scope = {
             "permissions": self.name,
             "runtimeWorkspaceRoots": [str(path)],
             "config": {"permissions": {self.name: profile}},
         }
+        if self.development:
+            self._development_scope(scope, profile, files)
+        return scope
+
+    def _development_scope(self, scope, profile, files):
+        scratch = self.scratch
+        assert scratch is not None
+        git = self.worktree / ".git"
+        files.update(
+            {str(git / name): "write" for name in (*_DEV_GIT_DIRECTORIES, *_DEV_GIT_FILES)}
+        )
+        files[str(git / "objects" / "info")] = "read"
+        files.update({str(scratch.parent): "read", str(scratch): "write"})
+        profile["network"] = {
+            "enabled": True,
+            "allow_local_binding": True,
+            "allow_upstream_proxy": False,
+            "enable_socks5": False,
+            "enable_socks5_udp": False,
+            "dangerously_allow_non_loopback_proxy": False,
+            "dangerously_allow_all_unix_sockets": False,
+            "domains": {"127.0.0.1": "allow", "localhost": "allow"},
+            "unix_sockets": {str(scratch): "allow"},
+        }
+        scope["approvalsReviewer"] = AUTO_REVIEW
+        scope["config"].update(
+            features={"network_proxy": True},
+            approvals_reviewer=AUTO_REVIEW,
+            shell_environment_policy={"set": {"TMPDIR": str(scratch)}},
+        )
+
+    def development_config_matches(self, config_reply, requirements_reply):
+        if not self.development:
+            return True
+        # A pre-existing generated profile could be deep-merged with request
+        # values. An administrator network envelope can override proxy values.
+        if not isinstance(config_reply, dict) or not isinstance(requirements_reply, dict):
+            return False
+        config = config_reply.get("config")
+        if not isinstance(config, dict) or "requirements" not in requirements_reply:
+            return False
+        features = config.get("features")
+        if not isinstance(features, dict) or features.get("network_proxy") is not True:
+            return False
+        permissions = config.get("permissions")
+        if permissions is not None and (
+            not isinstance(permissions, dict) or self.name in permissions
+        ):
+            return False
+        requirements = requirements_reply["requirements"]
+        return requirements is None or (
+            isinstance(requirements, dict)
+            and "network" in requirements
+            and requirements["network"] is None
+        )
 
     def matches_profile(self, profile):
         if not isinstance(profile, dict) or profile.get("id") != self.name:
@@ -79,6 +225,8 @@ class RootPermissions:
             # Scope fingerprints are persisted across upgrades and cold resumes.
             policy = json.dumps(self._workspace_scope(), sort_keys=True, separators=(",", ":"))
             binding["workspace_scope_sha256"] = hashlib.sha256(policy.encode()).hexdigest()
+        if self.development:
+            binding.update(development=True, approvals_reviewer=AUTO_REVIEW)
         return binding
 
     def matches_start(self, result):
@@ -91,6 +239,8 @@ class RootPermissions:
             return sandbox.get("type") == "readOnly"
         roots = sandbox.get("writableRoots")
         path = str(self.worktree)
+        if self.development:
+            return self._matches_development_start(result, sandbox, roots)
         return (
             result.get("runtimeWorkspaceRoots") == [path]
             and sandbox.get("type") == "workspaceWrite"
@@ -98,4 +248,22 @@ class RootPermissions:
             and sandbox.get("networkAccess") is False
             and sandbox.get("excludeSlashTmp") is True
             and sandbox.get("excludeTmpdirEnvVar") is True
+        )
+
+    def _matches_development_start(self, result, sandbox, roots):
+        git = self.worktree / ".git"
+        writable = {str(git / name) for name in (*_DEV_GIT_DIRECTORIES, *_DEV_GIT_FILES)}
+        writable.add(str(self.scratch))
+        return (
+            result.get("runtimeWorkspaceRoots") == [str(self.worktree)]
+            and isinstance(roots, list)
+            and len(roots) == len(writable)
+            and all(isinstance(root, str) for root in roots)
+            and set(roots) == writable
+            and sandbox.get("type") == "workspaceWrite"
+            and sandbox.get("networkAccess") is True
+            and sandbox.get("excludeSlashTmp") is True
+            and sandbox.get("excludeTmpdirEnvVar") is True
+            and result.get("approvalPolicy") == "on-request"
+            and result.get("approvalsReviewer") == AUTO_REVIEW
         )

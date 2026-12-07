@@ -33,6 +33,11 @@ def register(commands, output_flag):
     parser.add_argument("--model")
     parser.add_argument("--effort")
     parser.add_argument("--workspace-write", action="store_true")
+    parser.add_argument(
+        "--development",
+        action="store_true",
+        help="select local development permissions for a fresh seat",
+    )
     parser.add_argument("--delegate-mail", action="store_true")
     parser.add_argument("--automatic-return", action="store_true")
     graph = parser.add_mutually_exclusive_group()
@@ -46,6 +51,7 @@ def _options(args):
         "model": args.model,
         "effort": args.effort,
         "workspace_write": args.workspace_write,
+        "development": args.development,
         "delegate_mail": args.delegate_mail,
         "automatic_return": args.automatic_return,
         "graph_work": args.graph,
@@ -185,6 +191,10 @@ def _opener_ledger(deployment, alias, *, history):
                 (row["lineage"], row["epoch"]),
             ).fetchone()
             row["observed_settings"] = dict(observed) if observed is not None else {}
+            if (row.get("spec") or {}).get("managed_workspace_write"):
+                from .development import latest
+
+                row["permission_request"] = latest(db, row["lineage"], row["epoch"])
         if row and row["phase"] == "reserved" and (row["spec"] or {}).get("fork"):
             from . import forks
 
@@ -482,6 +492,10 @@ def _ticket(deployment, repo, alias, directory, kind, options, row, pin):
         ticket.update(
             target=pin["target"], expected_config=pin["configuration"], owner=pin["owner"]
         )
+        if action == "resume" and (row.get("spec") or {}).get("managed_workspace_write"):
+            ticket["permission_pin"] = store.fingerprint(
+                store.encoded(row.get("permission_request"))
+            )
     _write(directory / "current.json", ticket)
     return ticket
 
@@ -557,11 +571,18 @@ def _decision(repo, deployment, alias, directory, current, options):
         )
         target = configuration["target"]
         settings = _display_settings(preview["resolved"])
+        if preview["resolved"].get("managed_development"):
+            settings["Workspace access"] = "development"
     else:
         if action == "resume" and (problem := managed.availability(host.host_report())):
             raise launch.LaunchUnavailable(problem)
         target = _bound_target(repo, row)
         settings = _display_settings(row["spec"] or {}, row["observed_settings"])
+        request = row.get("permission_request")
+        if action == "resume" and request:
+            settings["Workspace access"] = request["mode"]
+        elif json.loads(row.get("policy") or "{}").get("development"):
+            settings["Workspace access"] = "development"
     return {
         "deployment": deployment.id,
         "config_worktree": launch.open_target(repo.worktree),
@@ -595,6 +616,7 @@ def _owner(row):
                 row["role_revision"],
                 row.get("observed_settings"),
             ]
+            + ([row["permission_request"]] if row.get("permission_request") else [])
         )
     )
 
@@ -836,6 +858,11 @@ def _run_worker(repo, deployment, alias, directory, token):
                     alias,
                     expected_generation=ticket["generation"],
                     on_writer=on_writer,
+                    **(
+                        {"permission_pin": ticket["permission_pin"]}
+                        if "permission_pin" in ticket
+                        else {}
+                    ),
                     **({"expected_target": target} if target is not None else {}),
                 )
             options = ticket["options"]

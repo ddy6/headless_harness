@@ -130,6 +130,24 @@ def test_workspace_write_requires_managed_and_is_visible_in_preview(project, mon
     } == before
 
 
+def test_development_preview_requires_managed_and_creates_no_scratch(project, monkeypatch, capsys):
+    from harness import managed
+
+    report = {**launch.host.host_report(), "cli_version": "0.174.0"}
+    monkeypatch.setattr(launch.host, "host_report", lambda: report)
+    monkeypatch.setattr(managed, "availability", lambda report: None)
+    args = ["launch", "engine", "--development", "--dry-run", "--json"]
+    assert main(args) == 2
+    assert "--managed" in json.loads(capsys.readouterr().out)["message"]
+    assert main([*args, "--managed"]) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["cli_available"] and preview["workspace_mode"] == "development"
+    assert preview["resolved"]["managed_development"] is True
+    assert not (project / ".harness-scratch").exists()
+    assert main(["status", "engine", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["seat"]["phase"] == "unlaunched"
+
+
 def test_workspace_write_unavailable_host_dry_runs_but_does_not_reserve(
     project, monkeypatch, capsys
 ):
