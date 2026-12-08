@@ -20,6 +20,10 @@ _ROSTER = """SELECT l.alias,l.id AS lineage,l.epoch,l.retired,g.phase,g.native_t
 _ERRORS = (OSError, ValueError, RuntimeError, sqlite3.Error)
 
 
+class UsageUnavailable(RuntimeError):
+    """The registered deployment's aggregate Usage report cannot be read."""
+
+
 def _manifest(worktree):
     directory = worktree / ".harness"
     if directory.is_symlink():
@@ -234,10 +238,12 @@ def _registered(state, row, *, archived):
         return team, None
 
 
-def snapshot(*, archived=False):
+def snapshot(*, archived=False, deployment=None):
     state, rows = discovery.registrations()
     teams, directories = [], {}
     for row in rows:
+        if deployment is not None and row["deployment_id"] != deployment:
+            continue
         team, directory = _registered(state, row, archived=archived)
         teams.append(team)
         if directory is not None:
@@ -250,3 +256,29 @@ def snapshot(*, archived=False):
 
 def inventory():
     return snapshot()[0]
+
+
+def usage_report(deployment, *, seat=None):
+    from . import usage
+
+    if not deployment:
+        raise ValueError("Provide the deployment ID from Teams.")
+    if seat is not None:
+        usage.validate_seat(seat)
+    try:
+        report, directories = snapshot(deployment=deployment)
+    except _ERRORS:
+        raise UsageUnavailable("The Teams registry is unavailable.") from None
+    if not report["teams"]:
+        raise store.StateConflict("The deployment ID is not registered with this install.")
+    if deployment not in directories:
+        raise UsageUnavailable("The registered deployment is unavailable. Refresh Teams.")
+    try:
+        data = usage.report(directories[deployment], seat=seat)
+    except (*_ERRORS, LookupError, TypeError, ArithmeticError):
+        raise UsageUnavailable("The deployment's Usage report is unavailable.") from None
+    return {
+        "deployment": deployment,
+        "refreshed_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "usage": data,
+    }

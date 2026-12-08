@@ -16,6 +16,7 @@ from . import (
     maintenance,
     retention,
     store,
+    teams,
 )
 from .actor import ACTOR_MODE, ActorUnavailable, JobUnavailable, require_actor
 from .config import compile_portable, read_config
@@ -161,11 +162,15 @@ def parser() -> argparse.ArgumentParser:
 
     graph_cli.register(commands, output_flag)
     terminal_open.register(commands, output_flag)
-    teams = commands.add_parser("teams", help="inspect all locally registered teams")
-    output_flag(teams)
-    dashboard = teams.add_subparsers(dest="teams_action").add_parser(
-        "dashboard", help="serve the local Teams and Usage pages"
-    )
+    team = commands.add_parser("teams", help="inspect all locally registered teams")
+    output_flag(team)
+    team_actions = team.add_subparsers(dest="teams_action")
+    team_usage = team_actions.add_parser("usage", help="read Usage for a registered deployment")
+    team_usage.add_argument("--deployment", required=True, help="exact deployment ID from Teams")
+    team_usage.add_argument("--seat", help="show retained Usage for one seat alias")
+    team_usage.set_defaults(action="usage")
+    output_flag(team_usage)
+    dashboard = team_actions.add_parser("dashboard", help="serve the local Teams and Usage pages")
     dashboard.add_argument(
         "--open", action="store_true", help="open the local dashboard in your browser"
     )
@@ -292,8 +297,8 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
 
         return terminal_open.dispatch(args)
     if args.command == "teams":
-        from . import teams
-
+        if args.teams_action == "usage":
+            return teams.usage_report(args.deployment, seat=args.seat)
         if args.teams_action == "dashboard":
             from . import teams_dashboard
 
@@ -939,7 +944,12 @@ def main(argv: list[str] | None = None) -> int:
         category, data = "conflict", {"message": str(error), "files": error.files}
     except (DiscoveryConflict, store.StateConflict, library.LibraryConflict) as error:
         category, data = "conflict", {"message": str(error)}
-    except (ActorUnavailable, launch.LaunchUnavailable, JobUnavailable) as error:
+    except (
+        ActorUnavailable,
+        launch.LaunchUnavailable,
+        JobUnavailable,
+        teams.UsageUnavailable,
+    ) as error:
         category, data = "unavailable", {"message": str(error)}
     except (ValueError, FileNotFoundError) as error:
         category, data = "validation", {"message": str(error)}

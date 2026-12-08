@@ -35,3 +35,22 @@ For a fresh builder, choose **workspace-write** when it needs to edit its worktr
 Start `harness teams dashboard --open --read-only` for status and usage alone. Dashboard controls use the running loopback session. Refresh the team and review again if the worktree, saved revision or seat has changed.
 
 A versioned pilot installation can select a previously qualified Codex bundle for dashboard terminals with a `dashboard-codex` symlink in its private channel directory. The target must be the executable named `codex` inside that channel's `hosts` directory. The selected bundle applies to this dashboard process and the terminals it opens. Other installations use the Codex on their shell path.
+
+### Read Usage by deployment
+
+From any directory, copy the deployment ID from `harness teams --json` and run the team or seat query.
+
+```sh
+harness teams usage --deployment "$deployment" --json
+harness teams usage --deployment "$deployment" --seat engine --json
+```
+
+The response includes the deployment, UTC refresh time and the same aggregate report as worktree-scoped `harness usage --json`. An unknown ID returns conflict (exit 3). An inaccessible registration or store returns unavailable (exit 4). A verified deployment without observations returns an empty report. Disabling collection preserves retained observations.
+
+### macOS reader
+
+From the repository root, run `sh macos/HarnessReader/build.sh` with Xcode and Swift 6 on macOS 14 or later. Open `build/HarnessReader/Harness Teams.app`, choose **Connection**, and select the absolute path to an installed Harness CLI. Deployment-keyed Usage requires 0.0.4.dev26 or a compatible successor. Set the absolute state directory if your terminal uses a custom `XDG_STATE_HOME`. A blank field selects the platform default.
+
+Select a team by deployment ID. The **Team** tab shows coverage, worktrees, seats and retirement counts. **Usage** shows observed counters and daily timing for all seats or one alias. Choose a second team to compare its aggregate and retention window. Use **Refresh** (⌘R) for a fresh snapshot. The app stores connection settings locally and keeps report data in memory.
+
+Each CLI read has a 12-second deadline and a 4 MiB output limit. Cancelling a read or reaching its deadline stops that CLI and its Git helpers. Quitting the app stops all active reads. Run `sh macos/HarnessReader/test.sh` for the reader checks. Swift builds separately from the Python wheel.

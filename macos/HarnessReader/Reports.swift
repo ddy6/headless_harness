@@ -1,0 +1,76 @@
+import Foundation
+
+struct Header: Decodable {
+    let schema: Int
+    let ok: Bool
+    let category: String
+    let command, message: String?
+}
+
+struct TeamsResponse: Decodable { let teams: Inventory }
+
+struct Inventory: Decodable {
+    let refreshed_at: String
+    let teams: [Team]
+}
+
+struct Configuration: Decodable { let key, path: String }
+
+struct Seat: Decodable {
+    let alias, status: String
+    let lineage, worktree: String?
+    let bound, fork, configured: Bool
+}
+
+struct Team: Decodable, Identifiable {
+    let deployment, repository, coverage: String
+    let name, worktree: String?
+    let counts: [String: Int?]?
+    let configurations: [Configuration]?
+    let seats: [Seat]
+    var id: String { deployment }
+    var title: String { name ?? repository }
+}
+
+struct UsageResponse: Decodable {
+    let deployment, refreshed_at: String
+    let usage: Usage
+}
+
+struct TokenCounts: Decodable {
+    let totalTokens, inputTokens, cachedInputTokens, cacheWriteInputTokens: Int64
+    let outputTokens, reasoningOutputTokens: Int64
+}
+
+struct Totals: Decodable { let root, child: TokenCounts }
+struct Coverage: Decodable { let threads, baseline_intervals, counter_gaps: Int }
+
+struct Day: Decodable {
+    let connected_seconds, active_seconds: Double
+    let tokens_per_hour: Double?
+    let token_samples, clock_gaps, inclusive_tokens: Int64
+}
+
+struct Timing: Decodable {
+    let days: [String: Day]
+    let denominator: String
+    let summary: Day
+    enum CodingKeys: String, CodingKey { case days, denominator }
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        days = try fields.decode([String: Day].self, forKey: .days)
+        denominator = try fields.decode(String.self, forKey: .denominator)
+        summary = try Day(from: decoder)
+    }
+}
+
+struct Usage: Decodable {
+    let schema, retention_days: Int
+    let enabled: Bool
+    let coverage_mode: String
+    let seat: String?
+    let coverage: Coverage
+    let totals: Totals
+    let timing: Timing
+    let seats: [String: Totals]
+}

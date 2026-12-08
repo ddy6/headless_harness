@@ -124,8 +124,8 @@ def server(*, controls=True):
                         report, controls=controls, directories=directories, archived=archived
                     )
                 elif len(parts) == 2 and parts[0] == "usage":
-                    report, directories = teams.snapshot()
                     identifier = parts[1]
+                    report, directories = teams.snapshot(deployment=identifier)
                     if identifier not in directories:
                         self.send_error(404)
                         return

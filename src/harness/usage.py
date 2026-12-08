@@ -72,7 +72,7 @@ def _bounded(value, name, limit):
         raise UsageError(f"{name} must be an integer from 1 through {limit}.")
 
 
-def _seat(value):
+def validate_seat(value):
     if not isinstance(value, str) or _SEAT.fullmatch(value) is None:
         raise UsageError("Usage requires a valid seat alias.")
     return value
@@ -339,7 +339,7 @@ def _report(db, settings, seat, day):
 def report(directory, *, seat=None):
     """Read existing aggregates without creating files or extending retention."""
     if seat is not None:
-        _seat(seat)
+        validate_seat(seat)
     with _connect(directory) as db:
         if db is None:
             return _report(None, None, seat, _today())
@@ -456,7 +456,7 @@ class UsageRecorder:
     @classmethod
     def open(cls, directory, *, seat, lineage, epoch):
         """Open only an already-enabled store. A new recorder has no prior interval."""
-        _seat(seat)
+        validate_seat(seat)
         _identifier(lineage)
         if type(epoch) is not int or not 1 <= epoch < 2**63:
             raise UsageError("Usage requires a valid generation epoch.")
