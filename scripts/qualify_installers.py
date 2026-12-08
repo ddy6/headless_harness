@@ -22,12 +22,14 @@ RELEASES = {
     "0.0.2": "0ab88a16d45cc1dba31e670ba2f5608d2c50a84b1f3ed4d00b8177a3f31ad1f8",
 }
 OLD, NEW = RELEASES
+CANDIDATE = "0.0.4"
 PIP_SEED = "pip-26.0.1-py3-none-any.whl"
 PIP_SEED_SHA256 = "bdb1b08f4274833d62c1aa29e20907365a2ceb950410df15fc9521bad440122b"
 
 # Seed the same legacy reservation and snapshots as launch, without asking the
 # host to launch anything or creating a native identity, child or receipt.
 SEED_LEGACY = """
+import json, sys
 from pathlib import Path
 from harness import config, launch, store
 from harness.discovery import deployment_for, discover
@@ -35,7 +37,7 @@ from harness.discovery import deployment_for, discover
 project = Path.cwd()
 files = config.read_config(project / '.harness')
 compiled = config.compile_config(files)
-spec = compiled['roots']['engine']
+spec = json.load(sys.stdin)
 deployment = deployment_for(discover(project))
 names = {spec['role'], *(slot['role'] for slot in spec['slots'].values())}
 assets = {
@@ -79,8 +81,11 @@ revisions.update((slot['role'], slot['role_revision']) for slot in spec['slots']
 paths = {role: base / revision / (role + '.md') for role, revision in revisions.items()}
 argv = host.launch_argv('/codex', project, spec, paths, alias='engine')
 packet = json.loads(argv[-1].split('Startup packet follows.\\n', 1)[1])
-print(json.dumps(next(row['parent_read_argv'] for row in packet['startup_slots']
-                      if row['slot'] == 'reviewer')))
+print(json.dumps({
+    'argv': next(row['parent_read_argv'] for row in packet['startup_slots']
+                 if row['slot'] == 'reviewer'),
+    'entry': str(Path(host.__file__).with_name('__main__.py')),
+}))
 """
 
 
@@ -97,9 +102,16 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def read_wheel(path, version):
+def release_pins(candidate_sha256):
+    if candidate_sha256 is None:
+        return RELEASES.copy()
+    require(re.fullmatch(r"[0-9a-fA-F]{64}", candidate_sha256), "candidate-wheel-sha256-format")
+    return {NEW: RELEASES[NEW], CANDIDATE: candidate_sha256.lower()}
+
+
+def read_wheel(path, version, expected):
     require(path.name == f"headless_harness-{version}-py3-none-any.whl", "release-wheel-filename")
-    require(path.is_file() and digest(path) == RELEASES[version], "release-wheel-sha256")
+    require(path.is_file() and digest(path) == expected, "release-wheel-sha256")
     with zipfile.ZipFile(path) as archive:
         return {
             name: hashlib.sha256(archive.read(name)).hexdigest()
@@ -193,8 +205,8 @@ def setup_env(root, git):
     }
 
 
-def installer_args(name, executable, action, wheelhouse):
-    package = PACKAGE if action != "downgrade" else f"{PACKAGE}=={OLD}"
+def installer_args(name, executable, action, wheelhouse, *, old_version=OLD):
+    package = PACKAGE if action != "downgrade" else f"{PACKAGE}=={old_version}"
     operation = "upgrade" if action == "upgrade" else "install"
     force = ["--force"] if action == "downgrade" else []
     if name == "pipx":
@@ -227,71 +239,159 @@ def installer_args(name, executable, action, wheelhouse):
     ]
 
 
-def qualify(name, executable, wheels, payloads, seed, git, root, report):
-    project = root / "project"
-    wheelhouse = root / "wheelhouse"
-    project.mkdir()
-    wheelhouse.mkdir()
-    env = setup_env(root, git)
-    env["PIP_FIND_LINKS"] = wheelhouse.as_uri()
-    bin_dir = env["PIPX_BIN_DIR" if name == "pipx" else "UV_TOOL_BIN_DIR"]
-    entry = Path(bin_dir) / "harness"
-    venvs = Path(env["PIPX_HOME" if name == "pipx" else "UV_TOOL_DIR"])
-    if name == "pipx":
-        venvs /= "venvs"
-    python = venvs / PACKAGE / "bin" / "python"
+class Installation:
+    """One installer environment, worktree and state home."""
 
-    def exec_here(*argv, expect=0, stdin=None):
-        return run(argv, cwd=project, env=env, expect=expect, stdin=stdin)
+    def __init__(self, name, executable, git, root, seed):
+        self.name, self.executable = name, executable
+        self.project = root / "project"
+        self.wheelhouse = root / "wheelhouse"
+        self.project.mkdir()
+        self.wheelhouse.mkdir()
+        self.env = setup_env(root, git)
+        self.env["PIP_FIND_LINKS"] = self.wheelhouse.as_uri()
+        bin_dir = self.env["PIPX_BIN_DIR" if name == "pipx" else "UV_TOOL_BIN_DIR"]
+        self.entry = Path(bin_dir) / "harness"
+        venvs = Path(self.env["PIPX_HOME" if name == "pipx" else "UV_TOOL_DIR"])
+        if name == "pipx":
+            venvs /= "venvs"
+            stage_wheel(seed, self.wheelhouse, PIP_SEED_SHA256)
+        self.python = venvs / PACKAGE / "bin" / "python"
+        self.state = Path(self.env["XDG_STATE_HOME"])
+        self.execute(git, "init", "--quiet", "--object-format=sha256", "--initial-branch=main")
 
-    def cli(*argv, expect=0):
-        result = document(exec_here(entry, *argv, "--json", expect=expect))
+    def execute(self, *argv, expect=0, stdin=None):
+        return run(argv, cwd=self.project, env=self.env, expect=expect, stdin=stdin)
+
+    def cli(self, *argv, expect=0):
+        result = document(self.execute(self.entry, *argv, "--json", expect=expect))
         require(result.get("ok") is (expect == 0), "unexpected-cli-disposition")
         return result
 
-    def verify_version(version):
-        require(exec_here(entry, "--version").strip() == f"harness {version}", "console-version")
-        files = payloads[version]
+    def verify_version(self, version, files):
+        require(
+            self.execute(self.entry, "--version").strip() == f"harness {version}", "console-version"
+        )
         installed = document(
-            exec_here(python, "-I", "-B", "-c", INSTALLED_FILES, stdin=json.dumps(list(files)))
+            self.execute(
+                self.python, "-I", "-B", "-c", INSTALLED_FILES, stdin=json.dumps(list(files))
+            )
         )
         require(installed == {"version": version, "files": files}, "installed-wheel-payload")
+        fingerprint = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+        return {"version": version, "payload_files": len(files), "payload_sha256": fingerprint}
 
-    def install(action):
-        exec_here(*installer_args(name, executable, action, wheelhouse))
+    def install(self, action, *, old_version=OLD):
+        self.execute(
+            *installer_args(
+                self.name, self.executable, action, self.wheelhouse, old_version=old_version
+            )
+        )
 
+    def initialize(self):
+        initialized = self.cli("init")
+        require(initialized["revision"]["algorithm"] == "sha256", "fixture-git-object-format")
+        return self.state / PACKAGE / "deployments" / initialized["deployment"]
+
+
+def verify_reader(installation, version, spec, pinned_files):
+    slot = spec["slots"]["reviewer"]
+    packet = document(
+        installation.execute(
+            installation.python, "-I", "-B", "-c", READER_ARGV, stdin=json.dumps(spec)
+        )
+    )
+    prefix = [packet["entry"]] if version == CANDIDATE else ["-m", "harness.cli"]
+    reader = packet["argv"]
+    require(
+        reader
+        == [
+            str(installation.python),
+            "-I",
+            *prefix,
+            "child",
+            "instructions",
+            "--seat",
+            "engine",
+            "--slot",
+            "reviewer",
+            "--json",
+        ],
+        "reader-argv-uses-installed-interpreter",
+    )
+    require(
+        shutil.which("harness", path=installation.env["PATH"]) is None,
+        "wrapper-exposed-in-reader-path",
+    )
+    assignment = document(installation.execute(*reader))
+    expected_pin = pinned_files[f"{slot['role_revision']}/{slot['role']}.md"]
+    require(
+        assignment["ok"]
+        and assignment["sha256"] == expected_pin
+        and hashlib.sha256(assignment["instructions"].encode()).hexdigest() == expected_pin,
+        "pinned-legacy-role-instructions",
+    )
+    require(
+        all(assignment[key] == slot[key] for key in ("role", "role_revision", "model", "effort")),
+        "pinned-legacy-role-settings",
+    )
+
+
+def qualify(name, executable, wheels, pins, payloads, seed, git, root, report):
     def phase(name):
         if report["phase"] != "resolve-installer":
             report["completed_phases"].append(report["phase"])
         report["phase"] = name
 
+    old, new = pins
     phase("tool-bootstrap")
-    version = exec_here(executable, "--version").strip()
+    installation = Installation(name, executable, git, root, seed)
+    cli = installation.cli
+    version = installation.execute(executable, "--version").strip()
     match = re.fullmatch(r"(?:uv )?(\d+\.\d+\.\d+)(?: \([0-9a-f]+ [0-9-]+\))?", version)
     require(match is not None, "installer-version")
     report["installer_version"] = match.group(1)
-    exec_here(git, "init", "--quiet", "--object-format=sha256", "--initial-branch=main")
 
-    phase("install-v0.0.1")
-    if name == "pipx":
-        stage_wheel(seed, wheelhouse, PIP_SEED_SHA256)
-    stage_wheel(wheels[OLD], wheelhouse, RELEASES[OLD])
-    install("install")
-    verify_version(OLD)
-    initialized = cli("init")
-    require(initialized["revision"]["algorithm"] == "sha256", "fixture-git-object-format")
-    deployment_id = initialized["deployment"]
-    deployment = Path(env["XDG_STATE_HOME"]) / PACKAGE / "deployments" / deployment_id
+    candidate_schema = None
+    if new == CANDIDATE:
+        phase(f"fresh-install-v{new}")
+        fresh_root = root / "fresh"
+        fresh_root.mkdir()
+        fresh = Installation(name, executable, git, fresh_root, seed)
+        stage_wheel(wheels[new], fresh.wheelhouse, pins[new])
+        fresh.install("install")
+        evidence = fresh.verify_version(new, payloads[new])
+        require(not fresh.state.exists(), "fresh-install-created-runtime-state")
+        fresh_db = ledger(fresh.initialize() / "state.sqlite3")
+        require(not fresh_db["reservations"], "fresh-install-has-reservations")
+        fresh_status = fresh.cli("status")
+        require(
+            fresh_status["deployment"] == fresh_db["deployment"]
+            and fresh_status["roots"]["engine"]["phase"] == "unlaunched",
+            "fresh-operator-status",
+        )
+        candidate_schema = fresh_db["schema"]
+        report["fresh"] = {**evidence, "schema": candidate_schema}
+
+    phase(f"install-v{old}")
+    stage_wheel(wheels[old], installation.wheelhouse, pins[old])
+    installation.install("install")
+    report["old_install"] = installation.verify_version(old, payloads[old])
+    deployment = installation.initialize()
+    deployment_id = deployment.name
     db_path = deployment / "state.sqlite3"
-    config = project / ".harness"
+    config = installation.project / ".harness"
     original_config = file_inventory(config)
     old_status = cli("status")
     require(old_status["roots"]["engine"]["phase"] == "unlaunched", "initial-seat-state")
     preview = cli("launch", "engine", "--dry-run")
     require(preview["dry_run"] and not preview["cli_available"], "legacy-launch-preview")
+    legacy_spec = preview["resolved"]
 
     phase("seed-held-legacy-intent")
-    exec_here(python, "-I", "-B", "-c", SEED_LEGACY)
+    installation.execute(
+        installation.python, "-I", "-B", "-c", SEED_LEGACY, stdin=json.dumps(legacy_spec)
+    )
     old_status = cli("status")
     baseline = ledger(db_path)
     require(len(baseline["reservations"]) == 1, "legacy-held-intent-count")
@@ -299,28 +399,49 @@ def qualify(name, executable, wheels, payloads, seed, git, root, report):
     require(identity[3] == "attempted", "legacy-held-intent-phase")
     pinned_files = file_inventory(deployment / "role-snapshots")
     require(bool(pinned_files), "legacy-pinned-instructions")
+    if new == CANDIDATE:
+        verify_reader(installation, old, legacy_spec, pinned_files)
+        report["old_pinned_reader"] = True
     prior_db_digest = digest(db_path)
+    state_before_upgrade = file_inventory(installation.state)
     report["old_schema"] = baseline["schema"]
 
-    phase("upgrade-v0.0.2")
-    stage_wheel(wheels[NEW], wheelhouse, RELEASES[NEW])
-    install("upgrade")
-    verify_version(NEW)
-    refused = cli("status", expect=3)
-    require("doctor --migrate" in refused["message"], "missing-explicit-migration")
+    phase(f"upgrade-v{new}")
+    stage_wheel(wheels[new], installation.wheelhouse, pins[new])
+    installation.install("upgrade")
+    report["upgraded_install"] = installation.verify_version(new, payloads[new])
+    require(
+        file_inventory(installation.state) == state_before_upgrade, "installer-mutated-legacy-state"
+    )
+    if candidate_schema is not None:
+        require(candidate_schema >= baseline["schema"], "candidate-schema-went-backward")
+    migration_required = candidate_schema is None or candidate_schema != baseline["schema"]
+    if migration_required:
+        refused = cli("status", expect=3)
+        require("doctor --migrate" in refused["message"], "missing-explicit-migration")
+    else:
+        require(cli("status")["deployment"] == deployment_id, "upgrade-retained-deployment")
     require(digest(db_path) == prior_db_digest, "upgrade-mutated-legacy-ledger")
 
     phase("migrate-and-inspect")
-    require(cli("doctor", "--migrate")["deployment"] == deployment_id, "migration-deployment")
+    if migration_required:
+        require(cli("doctor", "--migrate")["deployment"] == deployment_id, "migration-deployment")
     migrated = ledger(db_path)
-    require(migrated["schema"] > baseline["schema"], "migration-schema-advanced")
+    if migration_required:
+        require(migrated["schema"] > baseline["schema"], "migration-schema-advanced")
+    if candidate_schema is not None:
+        require(migrated["schema"] == candidate_schema, "upgraded-schema-matches-fresh")
     require(
         migrated["deployment"] == deployment_id
         and migrated["reservations"] == baseline["reservations"],
         "migration-held-intent-preserved",
     )
     copies = list((deployment / "backups").glob("*.sqlite3"))
-    require(len(copies) == 1 and ledger(copies[0]) == baseline, "migration-legacy-backup")
+    if migration_required:
+        require(len(copies) == 1 and ledger(copies[0]) == baseline, "migration-legacy-backup")
+    else:
+        require(not copies, "unexpected-migration-backup")
+    report["migration_required"] = migration_required
     require(file_inventory(config) == original_config, "managed-configuration-preserved")
     require(
         file_inventory(deployment / "role-snapshots") == pinned_files, "role-snapshots-preserved"
@@ -360,47 +481,19 @@ def qualify(name, executable, wheels, payloads, seed, git, root, report):
         "upgraded-launch-preview",
     )
     require("parent_read_argv" not in json.dumps(preview["argv"]), "preview-reveals-command")
-    spec = preview["resolved"]
-    slot = spec["slots"]["reviewer"]
-    reader = document(exec_here(python, "-I", "-B", "-c", READER_ARGV, stdin=json.dumps(spec)))
-    require(
-        reader
-        == [
-            str(python),
-            "-I",
-            "-m",
-            "harness.cli",
-            "child",
-            "instructions",
-            "--seat",
-            "engine",
-            "--slot",
-            "reviewer",
-            "--json",
-        ],
-        "reader-argv-uses-installed-interpreter",
-    )
-    require(shutil.which("harness", path=env["PATH"]) is None, "wrapper-exposed-in-reader-path")
-    assignment = document(exec_here(*reader))
-    expected_pin = pinned_files[f"{slot['role_revision']}/{slot['role']}.md"]
-    require(
-        assignment["ok"]
-        and assignment["sha256"] == expected_pin
-        and hashlib.sha256(assignment["instructions"].encode()).hexdigest() == expected_pin,
-        "pinned-legacy-role-instructions",
-    )
-    require(
-        all(assignment[key] == slot[key] for key in ("role", "role_revision", "model", "effort")),
-        "pinned-legacy-role-settings",
-    )
+    verify_reader(installation, new, legacy_spec, pinned_files)
+    report["upgraded_pinned_reader"] = True
 
     phase("backup-and-isolated-restore")
     backup, restore = root / "backup", root / "restore"
     backed_up = cli("backup", "--to", backup)["result"]
     require(backed_up["schema_version"] == migrated["schema"], "backup-current-schema")
+    require(
+        backed_up["manifest_sha256"] == digest(backup / "snapshot.json"), "backup-manifest-digest"
+    )
     snapshot = cli("recovery", "inspect", backup)["result"]
     require(
-        snapshot["harness_version"] == NEW and snapshot["deployment"] == deployment_id,
+        snapshot["harness_version"] == new and snapshot["deployment"] == deployment_id,
         "backup-release-and-deployment",
     )
     restored = cli("restore", backup, "--to", restore)["result"]
@@ -427,16 +520,27 @@ def qualify(name, executable, wheels, payloads, seed, git, root, report):
     )
     report["backup_file_count"] = backed_up["files"]
 
-    phase("reinstall-v0.0.1-and-check-rollback-limit")
-    state_before = file_inventory(Path(env["XDG_STATE_HOME"]))
+    phase(f"reinstall-v{old}-and-check-rollback-limit")
+    state_before = file_inventory(installation.state)
     restored_before = file_inventory(restore)
-    (wheelhouse / wheels[NEW].name).unlink()
-    install("downgrade")
-    verify_version(OLD)
-    refused = cli("status", expect=3)
-    require("schema" in refused["message"], "old-runtime-new-schema-refusal")
+    (installation.wheelhouse / wheels[new].name).unlink()
+    installation.install("downgrade", old_version=old)
+    report["reinstalled_old"] = installation.verify_version(old, payloads[old])
+    if migration_required:
+        refused = cli("status", expect=3)
+        require("schema" in refused["message"], "old-runtime-new-schema-refusal")
+        report["old_runtime_readback"] = "new-schema-refused"
+    else:
+        readback = cli("status")
+        seat = readback["roots"]["engine"]
+        require(
+            readback["deployment"] == deployment_id
+            and (seat["lineage"], seat["epoch"], seat["launch_state"]) == identity[1:],
+            "old-runtime-same-schema-readback",
+        )
+        report["old_runtime_readback"] = "same-schema-held-state-readable"
     require(
-        file_inventory(Path(env["XDG_STATE_HOME"])) == state_before
+        file_inventory(installation.state) == state_before
         and file_inventory(restore) == restored_before,
         "downgrade-mutated-migrated-state",
     )
@@ -448,6 +552,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--old-wheel", type=Path, required=True)
     parser.add_argument("--new-wheel", type=Path, required=True)
+    parser.add_argument("--candidate-sha256", help="external SHA-256 pin for the 0.0.4 candidate")
     parser.add_argument("--installer", choices=["pipx", "uv", "both"], default="both")
     parser.add_argument("--pip-seed-wheel", type=Path, help=f"offline pipx seed ({PIP_SEED})")
     parser.add_argument("--pipx", default="pipx", help="pipx executable or absolute path")
@@ -471,9 +576,13 @@ def main(argv=None):
         "installers": {},
     }
     try:
-        wheels = {OLD: args.old_wheel, NEW: args.new_wheel}
-        payloads = {version: read_wheel(path, version) for version, path in wheels.items()}
-        report["wheel_sha256"] = RELEASES.copy()
+        pins = release_pins(args.candidate_sha256)
+        old, new = pins
+        wheels = {old: args.old_wheel, new: args.new_wheel}
+        payloads = {
+            version: read_wheel(path, version, pins[version]) for version, path in wheels.items()
+        }
+        report["wheel_sha256"] = pins
         git = shutil.which("git")
         require(git is not None, "git-unavailable")
         installers = ("pipx", "uv") if args.installer == "both" else (args.installer,)
@@ -498,6 +607,7 @@ def main(argv=None):
                         name,
                         Path(executable).absolute(),
                         wheels,
+                        pins,
                         payloads,
                         seed,
                         git,

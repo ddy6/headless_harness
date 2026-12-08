@@ -13,6 +13,11 @@ on:
       - scripts/qualify_installers.py
       - tests/test_qualify_installers.py
   workflow_dispatch:
+    inputs:
+      candidate_sha256:
+        description: "SHA-256 of the independently qualified 0.0.4 wheel for this exact commit"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -71,3 +76,27 @@ jobs:
           name: installer-qualification-${{ matrix.os }}
           path: ${{ runner.temp }}/installer-qualification.json
           if-no-files-found: ignore
+      - name: Rebuild and qualify the pinned stable candidate
+        if: github.event_name == 'workflow_dispatch' && inputs.candidate_sha256 != ''
+        shell: bash
+        env:
+          CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          python -I -m pip install -r requirements-dev.txt
+          python -I scripts/ci.py --stage wheel --release-tag v0.0.4
+          tools="$RUNNER_TEMP/harness-installers/bin"
+          "$tools/python" -I scripts/qualify_installers.py \
+            --pipx "$tools/pipx" --uv "$tools/uv" \
+            --old-wheel "$RUNNER_TEMP/headless_harness-0.0.2-py3-none-any.whl" \
+            --new-wheel dist/v0.0.4/headless_harness-0.0.4-py3-none-any.whl \
+            --candidate-sha256 "$CANDIDATE_SHA256" \
+            --pip-seed-wheel "$RUNNER_TEMP/pip-26.0.1-py3-none-any.whl" \
+            --output "$RUNNER_TEMP/candidate-installers.json"
+      - uses: actions/upload-artifact@v4
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.candidate_sha256 != ''
+        with:
+          name: candidate-installers-${{ matrix.os }}
+          path: ${{ runner.temp }}/candidate-installers.json
+          if-no-files-found: warn

@@ -4,17 +4,19 @@ Harness is a Python 3.11+ CLI for configuring a small team of interactive Codex 
 
 Development began with a disposable two-terminal experiment. Two interactive roots exchanged a decision within their original active turns on the first tested host. The compatibility report records the precise fixture, supported observations and remaining gates. [Codex 0.173.0 on macOS](docs/compatibility/codex-0.173.0-macos.md)
 
-Harness v0.0.2 supports operator-owned terminals, manual return and session-local jobs. Its Python wheel passed configuration, role reuse, launch previews and recovery checks on four host configurations. Download the wheel and its checksum from GitHub Releases. [v0.0.2 downloads](https://github.com/ddy6/headless_harness/releases/tag/v0.0.2) · [Installation and operator guide](docs/operator-guide.md)
+For the v0.0.4 CLI, see the [release notes, installation instructions and support matrix](docs/releases/v0.0.4.md). Operators upgrading from v0.0.2 can also consult the [v0.0.2 operator guide](docs/operator-guide.md).
 
-The 0.0.3 CLI prototype adds an unattended two-terminal check. Run `harness doctor --self-test` from any directory after installing its wheel. The command uses disposable Git worktrees and a fixture host. The live deployment uses your installed Codex CLI. [Prototype installation and live start](docs/prototype.md)
+After installing v0.0.4, run `harness doctor --self-test` from any directory to check two disposable terminals on a fixture host. A live launch uses your installed Codex CLI.
 
-In the development checkout, `harness status engine` inspects the engine seat. It shows the recorded generation and binding, the source of its model and effort settings, each startup slot's recorded readiness, and the return mode. Use `harness status engine --json` for scripts. A new launch packet includes the exact command for its seat so a root can use the same installation from its worktree. The 0.0.3 wheel provides the whole-deployment view with `harness status --json`.
+From an initialized worktree, run `harness status --json` to inspect the deployment or `harness status engine` to inspect the engine seat. The seat view shows its generation and binding, model and effort settings and their sources, startup slot readiness and return mode. Use `harness status engine --json` for scripts.
+
+The earlier installation and live-start procedure is archived in the [historical v0.0.3 prototype guide](docs/prototype.md).
 
 For a local rolling pilot, use a dedicated installation shared by your repositories. Each qualified update selects a new version for future CLI invocations. Running terminals retain their original installation. [Local pilot installation and updates](docs/pilot-channel.md)
 
 ## Inspect a deployment with MCP
 
-Version 0.0.3 includes an optional local stdio server. From the wheel directory, install it with `python -m pip install './headless_harness-0.0.3-py3-none-any.whl[mcp]'`. From the source checkout, use `python -m pip install '.[mcp]'`. Configure your MCP client to launch the installed `harness-mcp` executable with arguments `["--worktree", "/absolute/path/to/worktree"]`. Supply the same `XDG_STATE_HOME` as the CLI if you use a custom state directory. Initialize the deployment with the CLI before connecting.
+To install the optional local stdio server, activate your CLI virtual environment. From the directory containing the verified v0.0.4 wheel, run `python -m pip install './headless_harness-0.0.4-py3-none-any.whl[mcp]'`. From a source checkout, use `python -m pip install '.[mcp]'`. Configure your MCP client to launch that environment’s `harness-mcp` executable with arguments `["--worktree", "/absolute/path/to/worktree"]`. Supply the same `XDG_STATE_HOME` as the CLI if you use a custom state directory. Initialize the deployment with the CLI before connecting.
 
 Both tools take an empty argument object. `harness_status` reports the number of non-retired seats recorded in the deployment ledger and the actor, return and job modes. A configured seat first enters this count when it has a ledger record. `harness_held_counts` counts the records reported by `harness doctor --ledger`, grouped by recovery category. Counts cover the deployment shared by linked worktrees. Responses use schema version 1. The server rechecks its binding on each call. A pending ledger checkpoint returns `checkpoint_required`. Use the CLI to inspect and reconcile it.
 
