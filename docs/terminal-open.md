@@ -12,6 +12,8 @@ harness open engine --foreground
 
 The dedicated server enables mouse scrolling. It starts with a controlled tmux configuration so global hooks and shell commands do not start unrelated work alongside the seat.
 
+Harness uses the selected role as the terminal title. When the managed writer binds, it sets the name of that exact Codex thread and reads it back without submitting a turn. The CLI, Teams dashboard and macOS app share the opener. Reattaching or resuming an existing generation uses its saved role, even after its seat configuration changes. The generation’s `managed-role-title` history event distinguishes native name readback, tmux title configuration and a foreground title request.
+
 A fresh managed seat accepts the usual `--workspace-write`, `--model`, `--effort`, `--delegate-mail`, `--automatic-return`, and graph enrollment options. Reopening a known live terminal uses the original writer and its existing settings. Cold reconnect uses the saved settings and original thread. Run `harness open SEAT` without launch overrides for a reconnect. The opener uses the normal launch or resume command path. An ordinary first launch retains its startup packet, and returning to an existing seat leaves the next task to the operator.
 
 ## Inspect an unresolved open

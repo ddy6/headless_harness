@@ -283,7 +283,10 @@ def test_terminal_workspace_selector_only_for_fresh_seats(projects, monkeypatch)
     monkeypatch.setattr(
         dashboard_terminal,
         "perform",
-        lambda repo, alias, pin: executed.append(pin) or {"message": "Fixture open."},
+        lambda repo, alias, pin: (
+            executed.append(pin)
+            or {"alias": alias, "terminal": {"disposition": pin["action"], "window": "requested"}}
+        ),
     )
     with browser() as b:
         page = b.request(path)
@@ -306,7 +309,9 @@ def test_terminal_workspace_selector_only_for_fresh_seats(projects, monkeypatch)
         assert "Private fixture task." not in details
         b.request(path + "confirm", {"ticket": first, "access": "read-only"}, expected=400)
         assert executed == []
-        b.confirm(path, first)
+        receipt = b.confirm(path, first)
+        assert 'data-terminal-state="window_requested"' in receipt
+        assert b.confirm(path, first) == receipt
         b.confirm(path, default)
         assert [pin["options"] for pin in executed] == [
             {"workspace_write": True},

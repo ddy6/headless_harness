@@ -1,0 +1,24 @@
+name: Local macOS app
+on:
+  pull_request:
+    paths: ['macos/HarnessReader/**', '.github/workflows/macos-app.yml']
+  push:
+    branches: [main]
+    paths: ['macos/HarnessReader/**', '.github/workflows/macos-app.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  app:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check Swift reader and control protocol
+        run: sh macos/HarnessReader/test.sh
+      - name: Package local-development app
+        run: sh macos/HarnessReader/package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: harness-teams-macos
+          path: build/HarnessReader/Harness-Teams-*.zip
+          if-no-files-found: error

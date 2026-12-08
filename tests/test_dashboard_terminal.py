@@ -19,6 +19,7 @@ class Tmux:
         self.creates = []
         self.clients = 0
         self.attaches = []
+        self.titles = []
 
     def create(self, repo, alias, ticket):
         self.creates.append(ticket)
@@ -31,6 +32,9 @@ class Tmux:
     def attached(self, pane):
         assert pane == PANE
         return self.clients > 0
+
+    def title(self, pane, role):
+        self.titles.append((pane, role))
 
     def attach(self, pane, session, *, unattached=False):
         assert pane == PANE and unattached and not self.clients

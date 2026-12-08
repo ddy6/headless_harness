@@ -47,13 +47,19 @@ harness teams usage --deployment "$deployment" --seat engine --json
 
 The response includes the deployment, UTC refresh time and the same aggregate report as worktree-scoped `harness usage --json`. An unknown ID returns conflict (exit 3). An inaccessible registration or store returns unavailable (exit 4). A verified deployment without observations returns an empty report. Disabling collection preserves retained observations.
 
-### macOS reader
+### macOS app
 
 From the repository root, run `sh macos/HarnessReader/build.sh` with Xcode and Swift 6 on macOS 14 or later. Open `build/HarnessReader/Harness Teams.app`, choose **Connection**, and select the absolute path to an installed Harness CLI. Deployment-keyed Usage requires 0.0.4.dev26 or a compatible successor. Set the absolute state directory if your terminal uses a custom `XDG_STATE_HOME`. A blank field selects the platform default.
 
 Select a team by deployment ID. The **Team** tab shows coverage, worktrees, seats and retirement counts. **Usage** shows observed counters and daily timing for all seats or one alias. Choose a second team to compare its aggregate and retention window. Use **Refresh** (⌘R) for a fresh snapshot. The app stores connection settings locally and keeps report data in memory.
 
 Each CLI read has a 12-second deadline and a 4 MiB output limit. Cancelling a read or reaching its deadline stops that CLI and its Git helpers. Quitting the app stops all active reads. Run `sh macos/HarnessReader/test.sh` for the reader checks. Swift builds separately from the Python wheel.
+
+Select a configured worktree and choose **Review terminal** for its seat. The selected CLI must support `teams control --stdio` protocol 1 for terminal actions. Earlier reader-compatible CLIs still provide Team and Usage views. Check the proposed deployment, target worktree, generation, role and access before confirming. Fresh launches default to read-only access. Selecting **Request workspace write** creates a new preview. Reattach and exact resume use the saved settings.
+
+Each review opens a private helper process. Its confirmation expires after two minutes and belongs to that connection. **Window requested** means Terminal acknowledged the open request. Refresh Team to see whether the writer connected. If a confirmation is interrupted or its outcome is unresolved, inspect the original seat with `harness status SEAT --json` and the original terminal before trying another action. The terminal and its managed writer run independently of the app window.
+
+For a local-development ZIP, run `sh macos/HarnessReader/package.sh` on the target Mac. It builds the shared **Harness Teams** Xcode scheme, verifies the local signature and prints the archive path and SHA-256. Select an installed CLI separately. The macOS app build and the Python wheel have independent CI jobs.
 
 To check the native accessibility tree, open the app in a graphical macOS session and select a disposable deployment. From a terminal with Accessibility access, run the commands below for the selected tab. Use the same CLI and state directory as the app. For Usage, choose the same seat in both places, expand the root and child totals and each UTC day, and leave the comparison team unset.
 

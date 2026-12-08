@@ -5,10 +5,12 @@ import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
+from harness import managed, store
 from harness import managed_wire as wire
 from harness.managed_policy import RootPermissions, runtime_controls
 from harness.managed_transport import (
@@ -1492,3 +1494,114 @@ def test_frontend_eof_allows_normal_exit_and_bounds_orphan_cleanup(tmp_path, cle
     assert broker._tui.terminations == (0 if clean else 1)
     assert broker._server.terminations == (0 if clean else 1)
     assert (broker._failure is None) == clean
+
+
+def test_bound_name_targets_only_verified_thread_without_model_input(tmp_path, monkeypatch):
+    broker = Broker(tmp_path)
+    broker.enroll()
+    sent = []
+    saved_name = None
+
+    def native(row):
+        nonlocal saved_name
+        sent.append((row["method"], row["params"]))
+        if row["method"] == "thread/name/set":
+            saved_name = row["params"]["name"]
+            result = {}
+        else:
+            result = {"thread": {"id": broker.thread, "name": saved_name}}
+        broker._reply_server(row["id"], {"result": result})
+
+    monkeypatch.setattr(broker, "_send", native)
+    assert not broker.name_bound_thread("foreign-thread", "engineer")
+    assert sent == []
+    assert broker.name_bound_thread(broker.thread, "engineer")
+    assert sent == [
+        ("thread/name/set", {"threadId": broker.thread, "name": "engineer"}),
+        ("thread/read", {"threadId": broker.thread, "includeTurns": False}),
+    ]
+    broker._revoke()
+    assert not broker.name_bound_thread(broker.thread, "replacement")
+    assert saved_name == "engineer"
+
+
+@pytest.mark.parametrize("before_reply", ["thread/name/set", "thread/read", None])
+def test_first_writer_name_readback_allows_ordered_settings(tmp_path, monkeypatch, before_reply):
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    dep = SimpleNamespace(id=str(uuid4()), directory=state)
+    store.initialize(state, dep.id)
+    spec = {"role": "engineer", "model": "fixture-model", "effort": "medium"}
+    with store.connect(state, dep.id) as db:
+        reservation = store.reserve_launch(
+            db,
+            "engine",
+            expected_epoch=0,
+            config_digest="config",
+            role_revision="role",
+            worktree=str(tmp_path),
+            spec=spec,
+        )
+        store.launch_attempt(db, reservation)
+    mailbox = managed.ManagedMailbox(
+        dep, reservation, "engine", tmp_path, spec, "managed-mail:test"
+    )
+    broker = Broker(tmp_path, on_event=mailbox.event)
+    broker.on_admitted = mailbox.admitted
+    broker._on_started = mailbox.started
+    mailbox.transport = broker
+    names = []
+    mailbox.on_writer = lambda binding: names.append(
+        broker.name_bound_thread(binding["thread"], spec["role"])
+    )
+    broker.enroll()
+    initial = broker.start_result()
+    settings = {
+        "cwd": initial["cwd"],
+        "model": spec["model"],
+        "effort": "high",
+        "approvalPolicy": initial["approvalPolicy"],
+        "activePermissionProfile": initial["activePermissionProfile"],
+        "sandboxPolicy": initial["sandbox"],
+    }
+    replies = []
+    saved = None
+
+    def deliver(row):
+        nonlocal saved
+        method = row["method"]
+        if method == before_reply:
+            broker.event("thread/settings/updated", threadSettings=settings)
+        if method == "thread/name/set":
+            saved = row["params"]["name"]
+            result = {}
+        else:
+            result = {"thread": {"id": broker.thread, "name": saved}}
+        broker._handle_server({"id": row["id"], "result": result})
+        if method == "thread/read" and before_reply is None:
+            broker.event("thread/settings/updated", threadSettings=settings)
+
+    with ThreadPoolExecutor(max_workers=1) as reader:
+
+        def send(row):
+            broker.native.append(row)
+            if row["method"] in {"thread/name/set", "thread/read"}:
+                replies.append(reader.submit(deliver, row))
+
+        monkeypatch.setattr(broker, "_send", send)
+        broker.turn_start("original")
+        for reply in replies:
+            reply.result()
+    assert names == [True] and saved == spec["role"]
+    assert broker.admitted_turn(broker.thread, "original")
+    assert [r["method"] for r in broker.native] == [
+        "thread/start",
+        "turn/start",
+        "thread/name/set",
+        "thread/read",
+    ]
+    with store.connect(state, dep.id, readonly=True) as db:
+        observed = db.execute("SELECT lineage,epoch,effort FROM observed_settings").fetchall()
+        assert [tuple(row) for row in observed] == [
+            (reservation["lineage"], reservation["epoch"], "high")
+        ]

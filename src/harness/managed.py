@@ -244,15 +244,12 @@ class ManagedMailbox:
                         self.root = mail.Root(
                             self.reservation["lineage"], self.reservation["epoch"], thread
                         )
-                if self.on_writer is not None:
-                    self.on_writer(
-                        {
-                            "lineage": self.root.lineage,
-                            "epoch": self.root.epoch,
-                            "thread": self.root.thread,
-                            "endpoint": self.endpoint,
-                        }
-                    )
+                binding = {
+                    "lineage": self.root.lineage,
+                    "epoch": self.root.epoch,
+                    "thread": self.root.thread,
+                    "endpoint": self.endpoint,
+                }
                 self._record_root_settings(thread)
                 from .managed_usage import ManagedUsage
 
@@ -280,6 +277,11 @@ class ManagedMailbox:
                         self.usage.turn_started(turn, stamp=stamp)
                 except (ValueError, OSError, sqlite3.Error):
                     self._close_usage()
+
+        # The native reader processes settings notifications under this mailbox's
+        # lock. It must be free to deliver them before the name/readback replies.
+        if first and self.on_writer is not None:
+            self.on_writer(binding)
 
     def _record_root_settings(self, thread):
         root = self.root
@@ -773,6 +775,35 @@ def _run_session(
         path = Path(directory) / "inbox"
         listener = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
         listener.bind(str(path))
+
+        def bound_writer(binding):
+            # Called after the writer is bound, with the lineage lock still held.
+            from .host import title_current_tty
+
+            display = on_writer(binding) if on_writer is not None else None
+            if display is None:
+                try:
+                    display = "requested" if title_current_tty(spec["role"]) else "unverified"
+                except OSError:
+                    display = "unverified"
+            try:
+                renamed = transport.name_bound_thread(binding["thread"], spec["role"])
+            except (OSError, RuntimeError, ValueError):
+                renamed = False
+            with store.connect(deployment.directory, deployment.id) as db, store.transaction(db):
+                store.event(
+                    db,
+                    "managed-role-title",
+                    binding["lineage"],
+                    binding["epoch"],
+                    {
+                        "thread": binding["thread"],
+                        "role": spec["role"],
+                        "terminal": display or "unverified",
+                        "native_name": "verified" if renamed else "unverified",
+                    },
+                )
+
         mailbox = ManagedMailbox(
             deployment,
             reservation,
@@ -783,7 +814,7 @@ def _run_session(
             previous,
             start_settings=settings,
             permissions=permissions,
-            on_writer=on_writer,
+            on_writer=bound_writer,
         )
         stack.callback(mailbox.disconnected)
         options = {}

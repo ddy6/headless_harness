@@ -332,6 +332,11 @@ def launch(
         if on_writer is None:
             return supervisor.run(deployment, reservation, alias, path, spec, argv)
         return supervisor.run(deployment, reservation, alias, path, spec, argv, on_writer=on_writer)
+    # Operator-only exec has no attested native thread. Label its actual TTY.
+    try:
+        host.title_current_tty(spec["role"])
+    except OSError:
+        pass
     try:
         os.chdir(path)
         os.execv(argv[0], argv)

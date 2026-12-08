@@ -4,7 +4,7 @@ import copy
 import tomllib
 from types import SimpleNamespace
 
-from . import archive, config, discovery, edits, install, library, store, teams
+from . import archive, config, dashboard_terminal, discovery, edits, install, library, store, teams
 
 _FIELDS = {
     "team-name": {"name"},
@@ -158,7 +158,44 @@ def _preview_archive(repo, values):
     return {"archive": pin}, {**pin, "archived": desired}
 
 
-def preview(repo, values):
+def _selected_terminal(target):
+    try:
+        return teams.selected_worktree(*target)
+    except discovery.DiscoveryConflict:
+        raise
+    except ValueError:
+        raise store.StateConflict(
+            "The registered terminal target changed. Refresh Teams."
+        ) from None
+
+
+def _terminal_review(repo, target, alias, files, base, access):
+    team = config._text(tomllib.loads(files["team.toml"]).get("team"), "team")
+    return dashboard_terminal.review(repo, target, alias, base=base, team=team, access=access)
+
+
+def preview_terminal(target, alias, *, access=None):
+    repo = _selected_terminal(target)
+    files, base = _current(repo)
+    return _terminal_review(repo, target, alias, files, base, access)
+
+
+def confirm_terminal(review):
+    try:
+        repo = _selected_terminal(review.target)
+        _check_base(repo, {"base": review.base})
+    except teams._ERRORS as error:
+        return dashboard_terminal.receipt(review, problem=dashboard_terminal.failure(error))
+    try:
+        result = dashboard_terminal.perform(repo, review.proposal["seat"], review.pin)
+    except Exception as error:
+        return dashboard_terminal.receipt(
+            review, problem=dashboard_terminal.failure(error, after_claim=True)
+        )
+    return dashboard_terminal.receipt(review, result=result)
+
+
+def preview(repo, values, *, target):
     op = values.get("op")
     if op in ("archive", "unarchive"):
         return _preview_archive(repo, values)
@@ -168,19 +205,10 @@ def preview(repo, values):
     files = _check_base(repo, values)
     intent = {"values": values}
     if op == "terminal":
-        from . import dashboard_terminal
-
-        choice = dashboard_terminal.describe(repo, values["alias"], access=values.get("access"))
-        if not choice["action"]:
-            raise store.StateConflict(
-                choice["reason"] or "Inspect the original seat before opening."
-            )
-        intent["terminal"] = choice["pin"]
-        return intent, {
-            "action": choice["action"],
-            "alias": values["alias"],
-            "details": choice.get("details", {}),
-        }
+        review = _terminal_review(
+            repo, target, values["alias"], files, values["base"], values.get("access")
+        )
+        return review, dashboard_terminal.browser_preview(review)
     if op in ("save-role", "save-preset"):
         if op == "save-role":
             kind = "roles"
@@ -246,12 +274,6 @@ def apply(identifier, key, intent):
         ):
             raise store.StateConflict("The registered worktree changed. Refresh Teams.")
 
-    if op == "terminal":
-        from . import dashboard_terminal
-
-        _check_base(repo, values)
-        result = dashboard_terminal.perform(repo, values["alias"], intent["terminal"])
-        return result["message"]
     if op in ("save-role", "save-preset"):
         with install.locked_directory(repo.worktree / ".harness", create=False):
             check_target()

@@ -1,70 +1,66 @@
 """Loopback-only dashboard transport and process-local one-use confirmations."""
 
 import secrets
-import threading
-from collections import OrderedDict
 from html import escape
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl
 
-from . import dashboard_config, dashboard_forms, teams, usage, usage_dashboard
+from . import dashboard_config, dashboard_forms, dashboard_terminal, teams, usage, usage_dashboard
+from .confirmations import Confirmations
 from .install import InstallConflict
 from .library import LibraryConflict
 from .store import StateConflict, UnresolvedEffect
 
-
-class Confirmations:
-    def __init__(self):
-        self.items = OrderedDict()
-        self.lock = threading.Lock()
-
-    def offer(self, target, intent):
-        with self.lock:
-            if len(self.items) >= 64:
-                removable = next(
-                    (key for key, item in self.items.items() if item["state"] != "running"), None
-                )
-                if removable is None:
-                    raise StateConflict("Other dashboard requests are in progress.")
-                del self.items[removable]
-            token = secrets.token_urlsafe(24)
-            self.items[token] = {"target": target, "intent": intent, "state": "new"}
-            return token
-
-    def perform(self, target, token):
-        with self.lock:
-            item = self.items.get(token)
-            if not item or item["target"] != target:
-                raise StateConflict(
-                    "This confirmation is unavailable. Review the current team before requesting another action."
-                )
-            if item["state"] == "running":
-                raise StateConflict("This action is already in progress.")
-            if item["state"] == "finished":
-                return item["receipt"]
-            item["state"] = "running"
-            intent = item.pop("intent")
-        lineage = intent["archive"]["row"]["lineage"] if "archive" in intent else None
-        receipt = (
-            500,
-            "The action could not be confirmed. Inspect the team before continuing.",
-            lineage,
-        )
-        try:
-            receipt = (200, dashboard_config.apply(*target, intent), lineage)
-        except teams._ERRORS as error:
-            receipt = (_status(error), str(error), lineage)
-        finally:
-            with self.lock:
-                item.update(state="finished", receipt=receipt)
-        return receipt
+_TERMINAL_STATUS = {"validation": 400, "conflict": 409, "unavailable": 503, "unresolved": 409}
 
 
 def _status(error):
+    if isinstance(error, dashboard_terminal.TerminalControlError):
+        return _TERMINAL_STATUS[error.category]
     if isinstance(error, (StateConflict, InstallConflict, LibraryConflict, UnresolvedEffect)):
         return 409
     return 400 if isinstance(error, ValueError) else 503
+
+
+def _offer_config(tickets, target, intent):
+    lineage = intent["archive"]["row"]["lineage"] if "archive" in intent else None
+
+    def apply():
+        try:
+            return 200, dashboard_config.apply(*target, intent), lineage
+        except teams._ERRORS as error:
+            return _status(error), str(error), lineage
+
+    return tickets.offer(
+        target,
+        apply,
+        unresolved=(
+            500,
+            "The action could not be confirmed. Inspect the team before continuing.",
+            lineage,
+        ),
+    )
+
+
+def _terminal_result(receipt):
+    status = (
+        200 if receipt.state == "window_requested" else _TERMINAL_STATUS.get(receipt.category, 409)
+    )
+    proposal = receipt.proposal
+    content = (
+        f'<article data-terminal-state="{escape(receipt.state)}"><p>{escape(receipt.message)}</p>'
+        f"<dl><dt>Action</dt><dd>{escape(proposal['action'])}</dd>"
+        f"<dt>Deployment</dt><dd>{escape(proposal['deployment'])}</dd>"
+        f"<dt>Seat</dt><dd>{escape(proposal['seat'])}</dd>"
+        f"<dt>Worktree</dt><dd>{escape(proposal['target_worktree'])}</dd></dl>"
+    )
+    if receipt.receipt_reference is not None:
+        content += f"<p>Window receipt <code>{escape(receipt.receipt_reference)}</code></p>"
+    if receipt.state == "window_requested":
+        content += "<p>Refresh Teams or inspect status to verify the writer connection.</p>"
+    content += "</article>"
+    return status, dashboard_forms.page("Terminal action", content, back="./")
 
 
 def server(*, controls=True):
@@ -228,13 +224,17 @@ def server(*, controls=True):
                 if parts[3] == "confirm":
                     if set(values) != {"ticket"}:
                         raise ValueError("Choose one reviewed confirmation.")
-                    status, message, lineage = tickets.perform(target, values["ticket"])
-                    visibility = None
-                    if lineage is not None:
-                        # A replay acknowledges the original write and displays a fresh read.
-                        back, back_label = "../../../", "Back to Teams"
-                        visibility = dashboard_config.archive_result(*target, lineage)
-                    document = dashboard_forms.result(message, visibility=visibility)
+                    receipt = tickets.perform(values["ticket"], target=target)
+                    if isinstance(receipt, dashboard_terminal.TerminalReceipt):
+                        status, document = _terminal_result(receipt)
+                    else:
+                        status, message, lineage = receipt
+                        visibility = None
+                        if lineage is not None:
+                            # A replay acknowledges the original write and displays a fresh read.
+                            back, back_label = "../../../", "Back to Teams"
+                            visibility = dashboard_config.archive_result(*target, lineage)
+                        document = dashboard_forms.result(message, visibility=visibility)
                 else:
                     op = values.get("op")
                     if op in ("archive", "unarchive"):
@@ -246,8 +246,11 @@ def server(*, controls=True):
                         repo = teams.selected_worktree(*target, require_manifest=False)
                     else:
                         repo = teams.selected_worktree(*target)
-                    intent, proposal = dashboard_config.preview(repo, values)
-                    ticket = tickets.offer(target, intent)
+                    intent, proposal = dashboard_config.preview(repo, values, target=target)
+                    if isinstance(intent, dashboard_terminal.TerminalReview):
+                        ticket = dashboard_terminal.offer(tickets, intent)
+                    else:
+                        ticket = _offer_config(tickets, target, intent)
                     status, document = (
                         200,
                         dashboard_forms.confirmation(repo, values, proposal, ticket),

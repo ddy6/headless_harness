@@ -170,6 +170,12 @@ def parser() -> argparse.ArgumentParser:
     team_usage.add_argument("--seat", help="show retained Usage for one seat alias")
     team_usage.set_defaults(action="usage")
     output_flag(team_usage)
+    control = team_actions.add_parser(
+        "control", help="serve private terminal confirmations over stdio"
+    )
+    control.add_argument(
+        "--stdio", action="store_true", required=True, help="use this process's input and output"
+    )
     dashboard = team_actions.add_parser("dashboard", help="serve the local Teams and Usage pages")
     dashboard.add_argument(
         "--open", action="store_true", help="open the local dashboard in your browser"
@@ -928,6 +934,10 @@ def main(argv: list[str] | None = None) -> int:
     command = None
     try:
         args = parser().parse_args(argv)
+        if args.command == "teams" and args.teams_action == "control":
+            from . import control_stdio
+
+            return control_stdio.serve(sys.stdin.buffer, sys.stdout.buffer)
         command = " ".join(
             part
             for part in (

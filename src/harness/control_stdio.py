@@ -1,0 +1,158 @@
+"""Private JSON-lines terminal controls for one explicitly selected CLI process."""
+
+import json
+import re
+import sys
+from contextlib import ExitStack
+
+from . import __version__, dashboard_config, dashboard_terminal, store
+from .confirmations import Confirmations
+
+MAX_LINE = 64 * 1024
+_COMMON = {"schema", "id", "op"}
+_FIELDS = {
+    "hello": (set(), set()),
+    "preview-terminal": ({"deployment", "worktree_key", "seat"}, {"access"}),
+    "confirm": ({"ticket"}, set()),
+}
+_SEAT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+
+
+def _short(value, limit):
+    return (
+        isinstance(value, str)
+        and bool(value.strip())
+        and len(value) <= limit
+        and value.isprintable()
+    )
+
+
+def _object(pairs):
+    values = dict(pairs)
+    if len(values) != len(pairs):
+        raise ValueError("Duplicate JSON field.")
+    return values
+
+
+def _nonfinite(_):
+    raise ValueError("Non-finite JSON value.")
+
+
+class Session:
+    def __init__(self, *, tickets=None, host_problem=None):
+        self.tickets = Confirmations() if tickets is None else tickets
+        self.host_problem = host_problem
+        self.negotiated = False
+        self.seen = set()
+
+    def _dispatch(self, request, operation):
+        if type(request.get("schema")) is not int or request["schema"] != 1:
+            raise ValueError("Use schema 1 for terminal controls.")
+        if operation not in _FIELDS:
+            raise ValueError("Unknown terminal control operation.")
+        required, optional = _FIELDS[operation]
+        fields = request.keys() - _COMMON
+        if required - fields or fields - (required | optional):
+            raise ValueError("The request fields do not match this operation.")
+        if self.negotiated == (operation == "hello"):
+            raise ValueError("Send hello once, before any other operation.")
+        if operation == "hello":
+            actions, reason = (
+                ([], self.host_problem) if self.host_problem else dashboard_terminal.capabilities()
+            )
+            self.negotiated = True
+            return {
+                "protocol": 1,
+                "cli_version": __version__,
+                "terminal_actions": actions,
+                "reason": reason,
+            }
+        if operation == "confirm":
+            if not _short(request["ticket"], 128):
+                raise ValueError("Use the ticket from this session's terminal preview.")
+            return self.tickets.perform(request["ticket"]).result()
+        if not _short(request["deployment"], 128) or not _short(request["worktree_key"], 128):
+            raise ValueError("Choose an exact deployment and configuration worktree from Teams.")
+        if not isinstance(request["seat"], str) or not _SEAT.fullmatch(request["seat"]):
+            raise ValueError("Choose a valid seat alias.")
+        if "access" in request and request["access"] not in ("read-only", "workspace-write"):
+            raise ValueError("Choose read-only or workspace write for this fresh launch.")
+        if self.host_problem:
+            raise dashboard_terminal.TerminalControlError("unavailable", self.host_problem)
+        try:
+            review = dashboard_config.preview_terminal(
+                (request["deployment"], request["worktree_key"]),
+                request["seat"],
+                access=request.get("access"),
+            )
+        except Exception as error:
+            raise dashboard_terminal.failure(error) from None
+        ticket = dashboard_terminal.offer(self.tickets, review)
+        return {
+            "ticket": ticket,
+            "expires_in_seconds": dashboard_terminal.TICKET_SECONDS,
+            "proposal": review.proposal,
+        }
+
+    def handle(self, request):
+        if not isinstance(request, dict) or not _short(identifier := request.get("id"), 64):
+            return None
+        operation = request.get("op")
+        operation = operation if _short(operation, 32) else None
+        reply = {"schema": 1, "id": identifier, "op": operation}
+        try:
+            if identifier in self.seen:
+                raise ValueError("The request ID was already used on this session.")
+            self.seen.add(identifier)
+            result = self._dispatch(request, operation)
+        except dashboard_terminal.TerminalControlError as error:
+            category, message = error.category, str(error)
+        except store.StateConflict as error:
+            category, message = "conflict", str(error)
+        except ValueError as error:
+            category, message = "validation", str(error)
+        except Exception:
+            category, message = (
+                "unavailable",
+                "The terminal control service could not complete the request.",
+            )
+        else:
+            return {**reply, "ok": True, "result": result}
+        return {**reply, "ok": False, "error": {"category": category, "message": message}}
+
+
+def _stream(reader, writer, session):
+    while frame := reader.readline(MAX_LINE + 1):
+        if len(frame) > MAX_LINE or not frame.endswith(b"\n"):
+            return
+        try:
+            request = json.loads(
+                frame.decode("utf-8"), object_pairs_hook=_object, parse_constant=_nonfinite
+            )
+        except (ValueError, RecursionError):
+            return
+        reply = session.handle(request)
+        if reply is None:
+            return
+        encoded = (store.encoded(reply) + "\n").encode("ascii")
+        if len(encoded) > MAX_LINE:
+            # A failed write cannot attest to any terminal outcome.
+            return
+        try:
+            writer.write(encoded)
+            writer.flush()
+        except BrokenPipeError:
+            return
+
+
+def serve(reader, writer):
+    from .teams_dashboard import _pilot_host
+
+    with ExitStack() as stack:
+        problem = None
+        try:
+            stack.enter_context(_pilot_host(sys.prefix, True))
+        except (ValueError, RuntimeError, OSError):
+            problem = "The selected pilot Codex executable could not be verified."
+        _stream(reader, writer, Session(host_problem=problem))
+    return 0

@@ -2,20 +2,119 @@
 
 import os
 import shlex
+import shutil
 import sqlite3
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
-from . import launch, store, terminal_open
+from . import host, launch, managed, store, terminal_open
+from .discovery import DiscoveryConflict
+from .install import InstallConflict
 
 _OPEN = Path("/usr/bin/open")
 _TERMINAL = Path("/System/Applications/Utilities/Terminal.app")
+TICKET_SECONDS = 120
+_UNRESOLVED = (
+    "The terminal outcome is unresolved. Inspect the original terminal and durable opener evidence."
+)
+_DISPLAY_SETTINGS = (
+    ("role", "Role"),
+    ("model", "Model"),
+    ("effort", "Effort"),
+    ("access", "Workspace access"),
+    ("graph_enrollment", "Graph enrollment"),
+    ("graph_revision", "Graph revision"),
+)
+
+
+class TerminalControlError(ValueError):
+    def __init__(self, category, message, *, reference=None):
+        super().__init__(message)
+        self.category = category
+        self.reference = reference
+
+
+class _WindowUnresolved(store.UnresolvedEffect):
+    def __init__(self, message, reference):
+        super().__init__(message)
+        self.reference = reference
+
+
+@dataclass(frozen=True)
+class TerminalReview:
+    target: tuple[str, str]
+    base: str
+    pin: dict
+    proposal: dict
+
+
+@dataclass(frozen=True)
+class TerminalReceipt:
+    state: str
+    category: str | None
+    message: str
+    proposal: dict
+    receipt_reference: str | None = None
+
+    def result(self):
+        return {
+            "state": self.state,
+            "category": self.category,
+            "message": self.message,
+            "proposal": self.proposal,
+            "receipt_reference": self.receipt_reference,
+        }
 
 
 def _require_terminal():
     if sys.platform != "darwin" or not _OPEN.is_file() or not _TERMINAL.is_dir():
         raise launch.LaunchUnavailable("Dashboard terminal actions require macOS Terminal.")
+
+
+def capabilities():
+    try:
+        _require_terminal()
+    except launch.LaunchUnavailable as error:
+        return [], str(error)
+    if not shutil.which("tmux"):
+        return [], "Terminal actions require an installed tmux executable."
+    if managed.availability(host.host_report()):
+        return ["reattach"], "Fresh launch and resume require a supported managed Codex executable."
+    return ["launch", "reattach", "resume"], None
+
+
+def failure(error, *, after_claim=False):
+    if isinstance(error, TerminalControlError):
+        return error
+    if isinstance(error, DiscoveryConflict):
+        return TerminalControlError(
+            "unavailable", "The registered terminal target cannot be verified."
+        )
+    if isinstance(error, (store.StateConflict, InstallConflict)):
+        category = "conflict"
+    elif isinstance(error, launch.LaunchUnavailable):
+        category = "unavailable"
+    elif isinstance(error, store.UnresolvedEffect):
+        category = "unresolved"
+    elif after_claim:
+        return TerminalControlError("unresolved", _UNRESOLVED)
+    elif isinstance(error, ValueError):
+        return TerminalControlError(
+            "validation", "The requested seat or launch settings are invalid."
+        )
+    else:
+        return TerminalControlError(
+            "unavailable", "The registered seat or its launcher could not be verified."
+        )
+    message = " ".join(str(error).split())
+    if len(message) > 320 or not message.isprintable():
+        message = (
+            _UNRESOLVED if category == "unresolved" else "The terminal action requires inspection."
+        )
+    reference = error.reference if isinstance(error, _WindowUnresolved) else None
+    return TerminalControlError(category, message, reference=reference)
 
 
 def describe(repo, alias, *, access=None):
@@ -27,13 +126,14 @@ def describe(repo, alias, *, access=None):
         _require_terminal()
         pin = terminal_open.describe_terminal(repo, alias, options=options)
     except (ValueError, RuntimeError, OSError, sqlite3.Error, KeyError) as error:
-        if isinstance(
-            error, (launch.LaunchUnavailable, store.StateConflict, store.UnresolvedEffect)
-        ):
-            reason = str(error)
-        else:
-            reason = "The registered seat or its launcher could not be verified."
-        return {"action": None, "pin": None, "reason": reason, "details": {}}
+        problem = failure(error)
+        return {
+            "action": None,
+            "pin": None,
+            "reason": str(problem),
+            "category": problem.category,
+            "details": {},
+        }
     details = {"Worktree": pin["target"][0]}
     if generation := pin["generation"]:
         epoch = generation[1] + (pin["action"] == "launch")
@@ -45,12 +145,132 @@ def describe(repo, alias, *, access=None):
     return {"action": pin["action"], "pin": pin, "reason": None, "details": details}
 
 
+def _generation(state, identity=None):
+    lineage, epoch, thread = identity if identity is not None else (None, None, None)
+    return {"state": state, "lineage": lineage, "epoch": epoch, "thread": thread}
+
+
+def review(repo, target, alias, *, base, team, access=None):
+    choice = describe(repo, alias, access=access)
+    if not choice["action"]:
+        raise TerminalControlError(choice["category"], choice["reason"])
+    pin = choice["pin"]
+    if pin["deployment"] != target[0]:
+        raise store.StateConflict("The confirmed deployment changed. Refresh Teams.")
+    existing = pin["generation"]
+    previous = None
+    if choice["action"] != "launch":
+        generation = _generation("current", existing)
+    elif existing:
+        previous = _generation("current", existing)
+        generation = _generation("new_epoch", (existing[0], existing[1] + 1, None))
+    else:
+        generation = _generation("new")
+    settings = pin["settings"]
+    projection = {
+        "deployment": target[0],
+        "team": team,
+        "seat": alias,
+        "worktree_key": target[1],
+        "configuration_worktree": pin["config_worktree"][0],
+        "target_worktree": pin["target"][0],
+        "action": choice["action"],
+        "generation": generation,
+        "previous_generation": previous,
+    }
+    for key, label in _DISPLAY_SETTINGS:
+        value = settings.get(label)
+        projection[key] = None if value in ("Unavailable", "No applied plan") else value
+    return TerminalReview(target, base, pin, projection)
+
+
+def browser_preview(review):
+    proposal = review.proposal
+
+    def generation(value):
+        return (
+            "New"
+            if value["state"] == "new"
+            else (
+                f"{value['lineage']} · epoch {value['epoch']}"
+                + (f" · {value['thread']}" if value["thread"] else "")
+            )
+        )
+
+    details = {
+        "Deployment": proposal["deployment"],
+        "Team": proposal["team"],
+        "Configuration worktree": proposal["configuration_worktree"],
+        "Worktree": proposal["target_worktree"],
+        "Generation": generation(proposal["generation"]),
+    }
+    if proposal["previous_generation"]:
+        details["Previous generation"] = generation(proposal["previous_generation"])
+    for key, label in _DISPLAY_SETTINGS:
+        details[label] = proposal[key] or (
+            "No applied plan"
+            if key == "graph_revision" and proposal["graph_enrollment"]
+            else "Unavailable"
+        )
+    return {"action": proposal["action"], "alias": proposal["seat"], "details": details}
+
+
+def offer(tickets, review):
+    from .dashboard_config import confirm_terminal
+
+    return tickets.offer(
+        review.target,
+        lambda: confirm_terminal(review),
+        expires_in=TICKET_SECONDS,
+        progress=TerminalReceipt(
+            "in_progress", None, "The terminal action is in progress.", review.proposal
+        ),
+        unresolved=TerminalReceipt("unresolved", "unresolved", _UNRESOLVED, review.proposal),
+    )
+
+
+def receipt(review, *, problem=None, result=None):
+    if problem is not None:
+        state = "unresolved" if problem.category == "unresolved" else "refused"
+        return TerminalReceipt(
+            state, problem.category, str(problem), review.proposal, problem.reference
+        )
+    terminal = result.get("terminal", {})
+    reference = result.get("receipt_reference")
+    if (
+        terminal.get("window") != "requested"
+        or terminal.get("disposition") != review.proposal["action"]
+        or result.get("alias") != review.proposal["seat"]
+    ):
+        return TerminalReceipt("unresolved", "unresolved", _UNRESOLVED, review.proposal, reference)
+    return TerminalReceipt(
+        "window_requested",
+        None,
+        f"Requested a Terminal window for {review.proposal['seat']}.",
+        review.proposal,
+        reference,
+    )
+
+
 def perform(repo, alias, pin):
     """Execute a server-held choice after the opener checks its identity again."""
     _require_terminal()
     if not isinstance(pin, dict):
         raise store.StateConflict("Review the terminal action before confirming it.")
-    return terminal_open.open_terminal(repo, alias, detach=True, expected=pin, show=_show)
+    reference = None
+
+    def show_window(repo, alias, directory, request):
+        nonlocal reference
+        # A digest identifies this durable window receipt without returning its capability token.
+        reference = "window:" + store.fingerprint(request)
+        try:
+            _show(repo, alias, directory, request)
+        except Exception as error:
+            message = str(error) if isinstance(error, store.UnresolvedEffect) else _UNRESOLVED
+            raise _WindowUnresolved(message, reference) from None
+
+    result = terminal_open.open_terminal(repo, alias, detach=True, expected=pin, show=show_window)
+    return {**result, "receipt_reference": reference}
 
 
 def _show(repo, alias, directory, request):

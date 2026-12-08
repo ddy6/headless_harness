@@ -556,6 +556,34 @@ class ManagedTransport:
             raise ManagedRPCError(method, {"code": -32000})
         return self._request(method, params, timeout=timeout)
 
+    def name_bound_thread(self, thread, role):
+        """Set and read back the admitted root name without opening a turn."""
+        from .host import terminal_role
+
+        for method, fields in (
+            ("thread/name/set", {"name": terminal_role(role)}),
+            ("thread/read", {"includeTurns": False}),
+        ):
+            with self._state:
+                if not self._grants or thread != self._thread or not self._started:
+                    return False
+                request = _Request(method, {"threadId": thread, **fields}, "controller")
+                request_id = self._submit(request)
+            # A missing metadata reply is inconclusive. Keep the writer enrolled.
+            if not request.ready.wait(_PROOF_TIMEOUT):
+                with self._state:
+                    self._requests.pop(request_id, None)
+                return False
+            result = (request.reply or {}).get("result")
+            if not isinstance(result, dict):
+                return False
+        observed = result.get("thread")
+        return (
+            isinstance(observed, dict)
+            and observed.get("id") == thread
+            and observed.get("name") == role
+        )
+
     def idle_after(self, thread, boundary):
         """Require the most recent joined turn and no competing native request."""
         with self._state:

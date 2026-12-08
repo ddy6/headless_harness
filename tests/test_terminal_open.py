@@ -1,5 +1,6 @@
 import json
 import os
+import select
 import subprocess
 import sys
 from threading import Event, Thread
@@ -7,12 +8,28 @@ from types import SimpleNamespace
 
 import pytest
 
-from harness import launch, managed, store
+from harness import host, launch, managed, store
 from harness import terminal_open as opener
 from harness.cli import main
 from harness.discovery import deployment_for, discover
+from harness.terminal_open import _Tmux
 
 PANE = opener._pane("84|$0|%0|123|/dev/ttys010|0\n")
+
+
+def test_foreground_role_title_is_sent_only_to_its_terminal():
+    from harness.host import terminal_role, title_current_tty
+
+    with pytest.raises(ValueError):
+        terminal_role("engineer\x1b")
+    master, slave = os.openpty()
+    try:
+        assert title_current_tty("engineer", slave)
+        assert select.select([master], [], [], 2)[0]
+        assert os.read(master, 128) == b"\x1b]0;engineer\x07"
+    finally:
+        os.close(slave)
+        os.close(master)
 
 
 class Tmux:
@@ -188,12 +205,16 @@ def test_two_openers_do_not_create_competing_panes(installed, monkeypatch):
     assert not worker.is_alive() and len(result) == len(tmux.created) == 1
 
 
-def test_live_reattach_joins_writer_worker_and_same_pane(installed):
+def test_live_reattach_joins_writer_worker_and_same_pane(installed, monkeypatch):
     repo, deployment, tmux = installed
     opener.open_terminal(repo, "engine", detach=True)
     directory, ticket = current(deployment)
     endpoint = "managed-mail:/tmp/exact-fixture"
-    reservation = reserve(deployment, repo, endpoint=endpoint)
+    titles = []
+    monkeypatch.setattr(
+        tmux, "title", lambda pane, role: titles.append((pane, role)), raising=False
+    )
+    reservation = reserve(deployment, repo, endpoint=endpoint, spec={"role": "pinned-role"})
     token = ticket["token"]
     writer = {
         "lineage": reservation["lineage"],
@@ -214,6 +235,7 @@ def test_live_reattach_joins_writer_worker_and_same_pane(installed):
         tmux.sessions[ticket["session"]] = {**PANE, "server_pid": "85"}
         with pytest.raises(store.UnresolvedEffect, match="unverified"):
             opener.open_terminal(repo, "engine", detach=True)
+    assert titles == [(PANE, "pinned-role")]
     assert len(tmux.created) == 1
 
 
@@ -251,20 +273,89 @@ def test_lost_tmux_reply_reconciles_only_exact_live_owner(installed):
     assert len(tmux.created) == 1
 
 
-def test_released_managed_pane_resumes_same_generation(installed):
+@pytest.mark.parametrize("keep_review", [False, True], ids=["final-seat", "second-seat"])
+def test_released_managed_pane_resumes_same_generation(installed, monkeypatch, keep_review):
     repo, deployment, tmux = installed
     opener.open_terminal(repo, "engine", detach=True)
     _, initial = current(deployment)
     reservation = reserve(deployment, repo, endpoint=managed.DISCONNECTED)
-    tmux.sessions.clear()
-    result = opener.open_terminal(repo, "engine", detach=True)
+    del tmux.sessions[initial["session"]]
+    review_pane = opener._pane("84|$1|%1|124|/dev/ttys011|0\n")
+    if keep_review:
+        tmux.sessions["review"] = review_pane
+    queries = []
+
+    def query(*args, english):
+        assert english and args[args.index("-t") + 1].startswith("=")
+        session = args[args.index("-t") + 1][1:]
+        queries.append((args[0], session))
+        if args[0] == "has-session":
+            assert session not in tmux.sessions
+            return subprocess.CompletedProcess(args, 1, "", f"can't find session: {session}\n")
+        assert args[0] == "list-panes"
+        if session in tmux.sessions:
+            return subprocess.CompletedProcess(
+                args, 0, "|".join(tmux.sessions[session].values()), ""
+            )
+        error = (
+            f"can't find window: {session}"
+            if tmux.sessions
+            else "no server running on /fixture/socket"
+        )
+        return subprocess.CompletedProcess(args, 1, "", error + "\n")
+
+    lookup = SimpleNamespace(_query=query)
+    monkeypatch.setattr(tmux, "find", lambda session: _Tmux.find(lookup, session))
+    monkeypatch.setattr(host, "host_report", lambda: {})
+    monkeypatch.setattr(managed, "availability", lambda report: None)
+    pin = opener.describe_terminal(repo, "engine")
+    assert pin["action"] == "resume"
+    shown = []
+    result = opener.open_terminal(
+        repo, "engine", detach=True, expected=pin, show=lambda *args: shown.append(args)
+    )
     assert result["terminal"]["disposition"] == "resume"
     _, resumed = current(deployment)
     assert resumed["token"] != initial["token"]
     assert resumed["generation"] == [reservation["lineage"], 1, "native-writer"]
-    assert len(tmux.created) == 2
+    assert len(tmux.created) == 2 and len(shown) == 1
+    assert queries.count(("has-session", initial["session"])) == (2 if keep_review else 0)
+    if keep_review:
+        assert tmux.find("review") == review_pane
     with store.connect(deployment.directory, deployment.id, readonly=True) as db:
         assert db.execute("SELECT count(*) FROM launch_intents").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize(
+    ("initial", "exact"),
+    [
+        ((1, "", "can't find window: engine"), (0, "", "")),
+        ((1, "", "can't find window: engine"), (1, "", "no server running on /fixture/socket")),
+        ((1, "", "can't find window: engine"), (1, "", "can't find session: other")),
+        ((1, "", "can't find window: engine"), (1, "", "error connecting to /fixture/socket")),
+        ((1, "", "can't find window: engine"), (1, "unexpected", "can't find session: engine")),
+        ((1, "", "can't find window: engine"), (2, "", "can't find session: engine")),
+        ((1, "", "can't find window: other"), None),
+        ((1, "", "can't find session: other"), None),
+        ((2, "", "can't find window: engine"), None),
+        ((1, "unexpected", "can't find window: engine"), None),
+    ],
+)
+def test_tmux_missing_window_requires_corroborated_exact_session_absence(initial, exact):
+    calls = []
+
+    def query(*args, english):
+        assert english
+        calls.append(args)
+        result = initial if len(calls) == 1 else exact
+        assert result is not None
+        return subprocess.CompletedProcess(args, *result)
+
+    with pytest.raises(store.UnresolvedEffect, match="could not verify the recorded seat"):
+        _Tmux.find(SimpleNamespace(_query=query), "engine")
+    assert calls == [("list-panes", "-s", "-t", "=engine", "-F", opener._PANE_FORMAT)] + (
+        [("has-session", "-t", "=engine")] if exact is not None else []
+    )
 
 
 @pytest.mark.parametrize("endpoint", [None, "managed-mail:/tmp/externally-open"])

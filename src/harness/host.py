@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import platform
 import re
 import shutil
@@ -127,6 +128,19 @@ def _token(value, label: str, pattern=_SLUG) -> str:
     if not isinstance(value, str) or not pattern.fullmatch(value):
         raise ValueError(f"Invalid {label}")
     return value
+
+
+def terminal_role(role):
+    return _token(role, "terminal role title", _ROLE_NAME)
+
+
+def title_current_tty(role, fd=1):
+    title = terminal_role(role)
+    if not os.isatty(fd):
+        return False
+    # Set only this launcher's own terminal. Never type a command into its input.
+    sequence = f"\033]0;{title}\007".encode("ascii")
+    return os.write(fd, sequence) == len(sequence)
 
 
 def _absolute(value: str | Path, label: str) -> str:

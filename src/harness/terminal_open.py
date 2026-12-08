@@ -318,16 +318,29 @@ class _Tmux:
         return _pane(result.stdout)
 
     def find(self, session):
-        result = self._query(
-            "list-panes", "-s", "-t", "=" + session, "-F", _PANE_FORMAT, english=True
-        )
-        if result.returncode:
-            if result.stderr.startswith(
-                ("can't find session:", "no server running on ", "no sessions")
+        target = "=" + session
+        result = self._query("list-panes", "-s", "-t", target, "-F", _PANE_FORMAT, english=True)
+        if result.returncode == 0:
+            return _pane(result.stdout)
+        if result.returncode == 1 and not result.stdout:
+            error = result.stderr.rstrip("\r\n")
+            absent = {f"can't find session: {session}", f"can't find session: {target}"}
+            if (
+                error in absent
+                or error == "no sessions"
+                or error.startswith("no server running on ")
             ):
                 return None
-            raise store.UnresolvedEffect("tmux could not verify the recorded seat terminal.")
-        return _pane(result.stdout)
+            if error in {f"can't find window: {session}", f"can't find window: {target}"}:
+                # A live server can report a missing window for an absent session.
+                exact = self._query("has-session", "-t", target, english=True)
+                if (
+                    exact.returncode == 1
+                    and not exact.stdout
+                    and exact.stderr.rstrip("\r\n") in absent
+                ):
+                    return None
+        raise store.UnresolvedEffect("tmux could not verify the recorded seat terminal.")
 
     def attached(self, pane):
         result = self._query("display-message", "-p", "-t", pane["pane_id"], "#{session_attached}")
@@ -336,9 +349,8 @@ class _Tmux:
             raise store.UnresolvedEffect("tmux could not verify if the seat already has a client.")
         return int(count) > 0
 
-    def attach(self, pane, session, *, unattached=False):
-        # Evaluate identity in the same tmux command queue as attach. The
-        # compared values came from the bounded pane parser, never a shell.
+    @staticmethod
+    def _same_pane(pane):
         condition = "1"
         for name, field in zip(
             ("pid", "session_id", "pane_id", "pane_pid", "pane_tty", "pane_dead"),
@@ -346,6 +358,25 @@ class _Tmux:
             strict=True,
         ):
             condition = "#{&&:" + condition + ",#{==:#{" + name + "}," + pane[field] + "}}"
+        return condition
+
+    def title(self, pane, role):
+        from .host import terminal_role
+
+        role = terminal_role(role)
+        target = pane["pane_id"]
+        # tmux evaluates the complete pane identity and changes only its session.
+        commands = (
+            f"set-option -t {target} set-titles-string {role} ; "
+            f"set-option -t {target} set-titles on ; "
+            f"display-message -p -t {target} '#{{set-titles}}|#{{set-titles-string}}'"
+        )
+        result = self._query("if-shell", "-F", "-t", target, self._same_pane(pane), commands)
+        if result.returncode or result.stdout.strip() not in {f"on|{role}", f"1|{role}"}:
+            raise store.UnresolvedEffect("The original tmux terminal title could not be verified.")
+
+    def attach(self, pane, session, *, unattached=False):
+        condition = self._same_pane(pane)
         if unattached:
             condition = "#{&&:" + condition + ",#{==:#{session_attached},0}}"
         status = subprocess.call(
@@ -785,6 +816,10 @@ def open_terminal(
                     )
         elif previous.get("pane") is None:
             _write(directory / "current.json", {**previous, "pane": pane})
+        if pane is not None and row and (ticket is None or ticket["action"] == "resume"):
+            role = (row.get("spec") or {}).get("role")
+            if role is not None:
+                tmux.title(pane, role)
         if show is not None:
             window = _reserve_window(directory, ticket or previous, pane, expected)
     if foreground:
@@ -856,6 +891,20 @@ def _run_worker(repo, deployment, alias, directory, token):
         def on_writer(binding):
             proof["writer"] = binding
             _write(receipt, proof)
+            if ticket["kind"] == "foreground":
+                return None
+            try:
+                tmux = _Tmux(deployment)
+                pane = tmux.find(ticket["session"])
+                current = _ledger(deployment, alias)
+                if _verified_pane(pane, proof, True) and _matches_writer(
+                    deployment, current, proof
+                ):
+                    tmux.title(pane, current["spec"]["role"])
+                    return "verified"
+            except (OSError, RuntimeError, ValueError):
+                pass
+            return "unverified"
 
         try:
             if ticket["action"] == "resume":

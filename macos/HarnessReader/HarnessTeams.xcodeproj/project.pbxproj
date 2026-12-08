@@ -1,0 +1,95 @@
+// !$*UTF8*$!
+{
+  archiveVersion = 1;
+  classes = {};
+  objectVersion = 56;
+  objects = {
+    000000000000000000000001 /* Project */ = {
+      isa = PBXProject;
+      buildConfigurationList = 000000000000000000000009;
+      compatibilityVersion = "Xcode 14.0";
+      developmentRegion = en;
+      knownRegions = (en, Base);
+      mainGroup = 000000000000000000000003;
+      productRefGroup = 000000000000000000000004;
+      projectDirPath = "";
+      projectRoot = "";
+      targets = (000000000000000000000002 /* Harness Teams */);
+    };
+    000000000000000000000002 /* Harness Teams */ = {
+      isa = PBXNativeTarget;
+      buildConfigurationList = 00000000000000000000000A;
+      buildPhases = (000000000000000000000006 /* Sources */);
+      buildRules = ();
+      dependencies = ();
+      name = "Harness Teams";
+      productName = "Harness Teams";
+      productReference = 000000000000000000000005;
+      productType = "com.apple.product-type.application";
+    };
+    000000000000000000000003 = {isa = PBXGroup; children = (
+      000000000000000000000064 /* CLI.swift */,
+      000000000000000000000065 /* ReadProcesses.swift */,
+      000000000000000000000066 /* Reports.swift */,
+      000000000000000000000067 /* ReportField.swift */,
+      000000000000000000000068 /* ReaderApp.swift */,
+      000000000000000000000069 /* UsagePanel.swift */,
+      00000000000000000000006A /* TerminalControl.swift */,
+      00000000000000000000006B /* TerminalReview.swift */,
+      000000000000000000000004 /* Products */,
+    ); sourceTree = "<group>"; };
+    000000000000000000000004 /* Products */ = {isa = PBXGroup; children = (000000000000000000000005); name = Products; sourceTree = "<group>"; };
+    000000000000000000000005 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = "Harness Teams.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+    000000000000000000000006 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (
+      0000000000000000000000C8 /* CLI.swift in Sources */,
+      0000000000000000000000C9 /* ReadProcesses.swift in Sources */,
+      0000000000000000000000CA /* Reports.swift in Sources */,
+      0000000000000000000000CB /* ReportField.swift in Sources */,
+      0000000000000000000000CC /* ReaderApp.swift in Sources */,
+      0000000000000000000000CD /* UsagePanel.swift in Sources */,
+      0000000000000000000000CE /* TerminalControl.swift in Sources */,
+      0000000000000000000000CF /* TerminalReview.swift in Sources */,
+    ); runOnlyForDeploymentPostprocessing = 0; };
+    000000000000000000000064 /* CLI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CLI.swift; sourceTree = "<group>"; };
+    0000000000000000000000C8 /* CLI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000064; };
+    000000000000000000000065 /* ReadProcesses.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReadProcesses.swift; sourceTree = "<group>"; };
+    0000000000000000000000C9 /* ReadProcesses.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000065; };
+    000000000000000000000066 /* Reports.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Reports.swift; sourceTree = "<group>"; };
+    0000000000000000000000CA /* Reports.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000066; };
+    000000000000000000000067 /* ReportField.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReportField.swift; sourceTree = "<group>"; };
+    0000000000000000000000CB /* ReportField.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000067; };
+    000000000000000000000068 /* ReaderApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderApp.swift; sourceTree = "<group>"; };
+    0000000000000000000000CC /* ReaderApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000068; };
+    000000000000000000000069 /* UsagePanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UsagePanel.swift; sourceTree = "<group>"; };
+    0000000000000000000000CD /* UsagePanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000069; };
+    00000000000000000000006A /* TerminalControl.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalControl.swift; sourceTree = "<group>"; };
+    0000000000000000000000CE /* TerminalControl.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000006A; };
+    00000000000000000000006B /* TerminalReview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalReview.swift; sourceTree = "<group>"; };
+    0000000000000000000000CF /* TerminalReview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000006B; };
+    000000000000000000000009 = {isa = XCConfigurationList; buildConfigurations = (00000000000000000000000B, 00000000000000000000000C); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+    00000000000000000000000A = {isa = XCConfigurationList; buildConfigurations = (00000000000000000000000D, 00000000000000000000000E); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+    00000000000000000000000B = {isa = XCBuildConfiguration; name = Debug; buildSettings = { ALWAYS_SEARCH_USER_PATHS = NO; MACOSX_DEPLOYMENT_TARGET = 14.0; SDKROOT = macosx; SWIFT_VERSION = 6.0; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; }; };
+    00000000000000000000000D = {isa = XCBuildConfiguration; name = Debug; buildSettings = {
+      CODE_SIGN_IDENTITY = "-";
+      CODE_SIGN_STYLE = Manual;
+      ENABLE_APP_SANDBOX = NO;
+      EXECUTABLE_NAME = HarnessReader;
+      GENERATE_INFOPLIST_FILE = NO;
+      INFOPLIST_FILE = Info.plist;
+      PRODUCT_BUNDLE_IDENTIFIER = org.headless-harness.teams;
+      PRODUCT_NAME = "Harness Teams";
+    }; };
+    00000000000000000000000C = {isa = XCBuildConfiguration; name = Release; buildSettings = { ALWAYS_SEARCH_USER_PATHS = NO; MACOSX_DEPLOYMENT_TARGET = 14.0; SDKROOT = macosx; SWIFT_VERSION = 6.0; SWIFT_OPTIMIZATION_LEVEL = "-O"; }; };
+    00000000000000000000000E = {isa = XCBuildConfiguration; name = Release; buildSettings = {
+      CODE_SIGN_IDENTITY = "-";
+      CODE_SIGN_STYLE = Manual;
+      ENABLE_APP_SANDBOX = NO;
+      EXECUTABLE_NAME = HarnessReader;
+      GENERATE_INFOPLIST_FILE = NO;
+      INFOPLIST_FILE = Info.plist;
+      PRODUCT_BUNDLE_IDENTIFIER = org.headless-harness.teams;
+      PRODUCT_NAME = "Harness Teams";
+    }; };
+  };
+  rootObject = 000000000000000000000001;
+}

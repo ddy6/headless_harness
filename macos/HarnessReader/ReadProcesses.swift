@@ -10,7 +10,7 @@ final class ReadProcesses: @unchecked Sendable {
     private var closing = false
 
     func start(executable: String, arguments: [String], environment: [String: String],
-               output: Int32) throws -> UUID {
+               input: Int32? = nil, output: Int32) throws -> UUID {
         var attributes: posix_spawnattr_t?
         try check(posix_spawnattr_init(&attributes))
         defer { posix_spawnattr_destroy(&attributes) }
@@ -21,7 +21,11 @@ final class ReadProcesses: @unchecked Sendable {
         try check(posix_spawn_file_actions_init(&files))
         defer { posix_spawn_file_actions_destroy(&files) }
         try check(posix_spawn_file_actions_addchdir_np(&files, "/"))
-        try check(posix_spawn_file_actions_addopen(&files, STDIN_FILENO, "/dev/null", O_RDONLY, 0))
+        if let input {
+            try check(posix_spawn_file_actions_adddup2(&files, input, STDIN_FILENO))
+        } else {
+            try check(posix_spawn_file_actions_addopen(&files, STDIN_FILENO, "/dev/null", O_RDONLY, 0))
+        }
         try check(posix_spawn_file_actions_adddup2(&files, output, STDOUT_FILENO))
         try check(posix_spawn_file_actions_addopen(&files, STDERR_FILENO, "/dev/null", O_WRONLY, 0))
 

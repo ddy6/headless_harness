@@ -27,6 +27,7 @@ private struct ReaderWindow: View {
     @State private var cli: CLI?
     @State private var inventory: Inventory?
     @State private var version = ""
+    @State private var terminalReceipt: String?
     @State private var error: String?
 
     var body: some View {
@@ -51,7 +52,10 @@ private struct ReaderWindow: View {
             } else if let inventory, let cli {
                 if let team = inventory.teams.first(where: { $0.id == selection }) {
                     TeamDetail(team: team, teams: inventory.teams, cli: cli,
-                               refreshed: inventory.refreshed_at, options: $options)
+                               refreshed: inventory.refreshed_at, version: version, options: $options) { receipt in
+                        terminalReceipt = receipt
+                        reload()
+                    }
                         .id(DetailKey(id: team.id, refresh: refresh))
                 } else {
                     ContentUnavailableView(inventory.teams.isEmpty ? "No registered teams" : "Select a team",
@@ -60,6 +64,15 @@ private struct ReaderWindow: View {
             } else { ProgressView("Reading Teams") }
         }
         .frame(minWidth: 550, minHeight: 400)
+        .safeAreaInset(edge: .bottom) {
+            if let terminalReceipt {
+                HStack {
+                    Text(terminalReceipt).textSelection(.enabled)
+                    Spacer()
+                    Button("Dismiss") { self.terminalReceipt = nil }
+                }.padding(8)
+            }
+        }
         .navigationSubtitle(version)
         .toolbar {
             Button { reload() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
@@ -152,8 +165,10 @@ private struct TeamDetail: View {
     let team: Team
     let teams: [Team]
     let cli: CLI
-    let refreshed: String
+    let refreshed, version: String
     @Binding var options: DetailOptions
+    let onReceipt: (String) -> Void
+    @State private var terminal: TerminalSelection?
     @State private var observedAliases: [String] = []
 
     private var aliases: [String] {
@@ -195,6 +210,11 @@ private struct TeamDetail: View {
                             if let path = item.worktree { Text(path).font(.caption).foregroundStyle(.secondary) }
                         }
                         .accessibilityElement(children: .contain)
+                        if let key = options.configuration, item.configured {
+                            Button("Review terminal for " + item.alias) {
+                                terminal = TerminalSelection(deployment: team.id, key: key, seat: item.alias)
+                            }
+                        }
                     }
                 }
                 .accessibilityElement(children: .contain)
@@ -223,5 +243,8 @@ private struct TeamDetail: View {
                 }.padding()
             }.tabItem { Label("Usage", systemImage: "chart.bar") }.tag(1)
         }.padding(8)
+        .sheet(item: $terminal) { target in
+            TerminalReview(cli: cli, version: version, target: target, report: onReceipt)
+        }
     }
 }
