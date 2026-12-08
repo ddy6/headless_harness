@@ -168,8 +168,8 @@ private struct TeamDetail: View {
                 VStack(alignment: .leading, spacing: 14) {
                     Text(team.title).font(.title)
                     Text(team.id).font(.callout.monospaced()).textSelection(.enabled)
-                    LabeledContent("Coverage", value: team.coverage)
-                    LabeledContent("Refreshed", value: refreshed)
+                    ReportField("Coverage", value: team.coverage)
+                    ReportField("Refreshed", value: refreshed)
                     if let configs = team.configurations, !configs.isEmpty {
                         Picker("Configuration worktree", selection: $options.configuration) {
                             ForEach(configs, id: \.key) { config in
@@ -183,19 +183,22 @@ private struct TeamDetail: View {
                     }
                     if let counts = team.counts {
                         ForEach(["configured", "roots", "bound", "forks", "retired", "archived"], id: \.self) { key in
-                            LabeledContent(key.capitalized, value: (counts[key] ?? nil).map(String.init) ?? "Unavailable")
+                            ReportField(key.capitalized, value: (counts[key] ?? nil).map(String.init) ?? "Unavailable")
                         }
                     }
                     Divider()
                     Text("Seats").font(.headline)
                     ForEach(Array(team.seats.enumerated()), id: \.offset) { _, item in
                         VStack(alignment: .leading) {
-                            LabeledContent(item.alias, value: item.status)
+                            ReportField(item.alias, value: item.status)
                             if let lineage = item.lineage { Text(lineage).font(.caption.monospaced()) }
                             if let path = item.worktree { Text(path).font(.caption).foregroundStyle(.secondary) }
                         }
+                        .accessibilityElement(children: .contain)
                     }
-                }.padding()
+                }
+                .accessibilityElement(children: .contain)
+                .padding()
             }.tabItem { Label("Team", systemImage: "person.2") }.tag(0)
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {

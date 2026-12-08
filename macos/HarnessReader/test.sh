@@ -7,3 +7,7 @@ xcrun swiftc -swift-version 6 -parse-as-library -target "$(uname -m)-apple-macos
     -module-cache-path "$build/modules" CLI.swift ReadProcesses.swift Reports.swift Tests/ReaderChecks.swift \
     -o "$build/ReaderChecks"
 "$PWD/$build/ReaderChecks" check "$@"
+xcrun swiftc -swift-version 6 -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
+    -module-cache-path "$build/modules" Reports.swift Tests/AccessibilityChecks.swift \
+    -o "$build/AccessibilityChecks"
+"$build/AccessibilityChecks" --self-test

@@ -54,3 +54,14 @@ From the repository root, run `sh macos/HarnessReader/build.sh` with Xcode and S
 Select a team by deployment ID. The **Team** tab shows coverage, worktrees, seats and retirement counts. **Usage** shows observed counters and daily timing for all seats or one alias. Choose a second team to compare its aggregate and retention window. Use **Refresh** (⌘R) for a fresh snapshot. The app stores connection settings locally and keeps report data in memory.
 
 Each CLI read has a 12-second deadline and a 4 MiB output limit. Cancelling a read or reaching its deadline stops that CLI and its Git helpers. Quitting the app stops all active reads. Run `sh macos/HarnessReader/test.sh` for the reader checks. Swift builds separately from the Python wheel.
+
+To check the native accessibility tree, open the app in a graphical macOS session and select a disposable deployment. From a terminal with Accessibility access, run the commands below for the selected tab. Use the same CLI and state directory as the app. For Usage, choose the same seat in both places, expand the root and child totals and each UTC day, and leave the comparison team unset.
+
+```sh
+app="$PWD/build/HarnessReader/Harness Teams.app"
+probe="$PWD/build/HarnessReader/AccessibilityChecks"
+harness teams --json | "$probe" "$app" team "$deployment"
+harness teams usage --deployment "$deployment" --seat "$seat" --json | "$probe" "$app" usage "$deployment"
+```
+
+The probe checks separate metric names and values, seat aliases and statuses, and the disclosure controls. An empty deployment with **All seats** selected exercises the unavailable rate. Omit `--seat` for that check. Exit 77 indicates that the native window check needs a graphical session or Accessibility access.

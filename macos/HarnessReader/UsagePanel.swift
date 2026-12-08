@@ -15,7 +15,9 @@ struct UsagePanel: View {
                 Label("Usage unavailable", systemImage: "exclamationmark.circle")
                 Text(error).textSelection(.enabled)
             } else { ProgressView("Reading usage") }
-        }.task {
+        }
+        .accessibilityElement(children: .contain)
+        .task {
             report = nil
             error = nil
             do {
@@ -36,12 +38,12 @@ private struct UsageSummary: View {
 
     var body: some View {
         Text(report.deployment).font(.caption.monospaced()).textSelection(.enabled)
-        LabeledContent("Refreshed", value: report.refreshed_at)
-        LabeledContent("Collection", value: usage.enabled ? "Enabled" : "Disabled")
-        LabeledContent("Retention", value: "\(usage.retention_days) days")
-        LabeledContent("Observed threads", value: "\(usage.coverage.threads)")
-        LabeledContent("Baseline intervals", value: "\(usage.coverage.baseline_intervals)")
-        LabeledContent("Counter gaps", value: "\(usage.coverage.counter_gaps)")
+        ReportField("Refreshed", value: report.refreshed_at)
+        ReportField("Collection", value: usage.enabled ? "Enabled" : "Disabled")
+        ReportField("Retention", value: "\(usage.retention_days) days")
+        ReportField("Observed threads", value: "\(usage.coverage.threads)")
+        ReportField("Baseline intervals", value: "\(usage.coverage.baseline_intervals)")
+        ReportField("Counter gaps", value: "\(usage.coverage.counter_gaps)")
         if usage.coverage.threads == 0 {
             Text("No thread observations in this period.").foregroundStyle(.secondary)
         } else {
@@ -59,20 +61,20 @@ private struct UsageSummary: View {
 
     private func counters(_ title: String, _ values: TokenCounts) -> some View {
         DisclosureGroup("\(title) · \(values.totalTokens.formatted())") {
-            LabeledContent("Input", value: values.inputTokens.formatted())
-            LabeledContent("Cached input (subset)", value: values.cachedInputTokens.formatted())
-            LabeledContent("Cache write input", value: values.cacheWriteInputTokens.formatted())
-            LabeledContent("Output", value: values.outputTokens.formatted())
-            LabeledContent("Reasoning output (subset)", value: values.reasoningOutputTokens.formatted())
+            ReportField("Input", value: values.inputTokens.formatted())
+            ReportField("Cached input (subset)", value: values.cachedInputTokens.formatted())
+            ReportField("Cache write input", value: values.cacheWriteInputTokens.formatted())
+            ReportField("Output", value: values.outputTokens.formatted())
+            ReportField("Reasoning output (subset)", value: values.reasoningOutputTokens.formatted())
         }
     }
 
     @ViewBuilder private func timing(_ day: Day) -> some View {
-        LabeledContent("Connected seconds", value: day.connected_seconds.formatted())
-        LabeledContent("Active seconds", value: day.active_seconds.formatted())
-        LabeledContent("Tokens per managed root-hour", value: day.tokens_per_hour?.formatted() ?? "Unavailable")
+        ReportField("Connected seconds", value: day.connected_seconds.formatted())
+        ReportField("Active seconds", value: day.active_seconds.formatted())
+        ReportField("Tokens per managed root-hour", value: day.tokens_per_hour?.formatted() ?? "Unavailable")
             .help("Time is summed across managed roots with matching observations.")
-        LabeledContent("Token samples", value: day.token_samples.formatted())
-        LabeledContent("Clock gaps", value: day.clock_gaps.formatted())
+        ReportField("Token samples", value: day.token_samples.formatted())
+        ReportField("Clock gaps", value: day.clock_gaps.formatted())
     }
 }
