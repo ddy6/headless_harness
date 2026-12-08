@@ -107,24 +107,30 @@ def terminal(argv, cwd, env):
                 os.waitpid(pid, 0)
 
 
-def response(fd, prefix):
+def response(fd, prefix, *, role=None):
+    # On launch the terminal title and the fixture's READY record share one line.
+    frame = prefix if role is None else f"\x1b]0;{role}\x07".encode("ascii") + prefix
     deadline = time.monotonic() + 20
-    output = bytearray()
-    while time.monotonic() < deadline and len(output) < 65536:
+    pending = bytearray()
+    remaining = 65536
+    while time.monotonic() < deadline and remaining:
         if not select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
             break
         try:
-            data = os.read(fd, 4096)
+            data = os.read(fd, min(4096, remaining))
         except OSError as error:
             if error.errno != errno.EIO:
                 raise
             break
         if not data:
             break
-        output.extend(data)
-        for line in output.splitlines(keepends=True):
-            if line.startswith(prefix) and line.endswith(b"\n"):
-                return json.loads(line[len(prefix) :])
+        remaining -= len(data)
+        pending.extend(data)
+        if b"\n" in data:
+            *lines, pending = pending.split(b"\n")
+            for line in lines:
+                if line.startswith(frame):
+                    return json.loads(line[len(frame) :])
     raise SelfTestError(f"Fixture terminal did not return {prefix.decode().strip()}")
 
 
@@ -210,7 +216,7 @@ def exercise(base, cli, git):
                 "Incorrect deployment or target worktree",
             )
             pid, fd = stack.enter_context(terminal([cli, "launch", seat], project, env))
-            ready = response(fd, b"HARNESS_READY ")
+            ready = response(fd, b"HARNESS_READY ", role=role)
             require(
                 (ready["seat"], ready["role"], ready["cwd"], ready["pid"], ready["interactive"])
                 == (seat, role, str(worktree), pid, True),
