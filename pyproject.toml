@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "headless-harness"
-version = "0.0.6.dev1"
-description = "Configure and launch small teams of interactive Codex sessions"
+version = "0.0.6.dev2"
+description = "Configure and launch local teams of interactive CLI sessions"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []

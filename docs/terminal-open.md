@@ -8,6 +8,10 @@ Use `harness open SEAT --dry-run --json` to review the provider, target worktree
 
 An attempted Claude launch holds the seat. If Claude exits unsuccessfully during `open --foreground`, Harness exits 4 (`unavailable`). The JSON receipt gives Claude’s exit status in `exit_code`. Inspect the held seat with `harness status SEAT`. Harness reports the native session ID as unverified until an adapter can corroborate it at startup and resume the same UUID in its original worktree. A session name or most-recent selector can refer to another conversation. Standalone detached launch, verified reattachment, managed access and exact resume are unavailable in this version.
 
+On the tested macOS arm64 Claude Code 2.1.332 build, the host report identifies observations from native print mode. A completed session resumed at its exact UUID. A peer retained its own history, and a fork taken after one completed turn continued independently. The resumed print process streamed a fresh reply and reported the fixture's supplied token counts. Two fresh interactive terminals stopped at the provider connectivity check before their first model request. Harness therefore keeps Claude seats operator-controlled. Team Usage aggregates covered managed turns only.
+
+In a Claude/Codex team, use `harness peers --from SOURCE --to TARGET --json` after both seats have a generation. Inspect each direction. The unbound Claude seat cannot receive a route grant or authenticate a mail send. For an operator handoff, use the shared graph to reserve, deliver and record each occurrence. A job result still requires its original owner and handle. See the [CLI adapter qualification recipe](cli-adapters.md) for the build checks and evidence needed to extend this behavior.
+
 ## Qwen operator seats
 
 Install the `mixed-team` template in a new deployment with `harness init --template mixed-team`. Its `engine` seat uses Codex. Its `analysis` seat selects `provider = "qwen"` and a root role declared compatible with Qwen. Existing templates default to Codex. Use a distinct lineage for a provider handoff.

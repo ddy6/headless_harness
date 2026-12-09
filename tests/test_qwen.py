@@ -35,6 +35,17 @@ def report():
     }
 
 
+def test_adapter_controls_preview_argument_order(mixed, monkeypatch):
+    monkeypatch.setattr(qwen, "host_report", report)
+    monkeypatch.setattr(
+        qwen,
+        "launch_argv",
+        lambda build, model, instructions: [build["entry"], "--role", instructions, "--tty"],
+    )
+    preview = launch.launch(mixed, "analysis", dry_run=True)
+    assert preview["argv"] == ["/pkg/cli.js", "--role", "<pinned instructions>", "--tty"]
+
+
 def test_preview_is_private_and_missing_host_leaves_seat_free(mixed, monkeypatch, capsys):
     monkeypatch.setattr(qwen, "host_report", report)
     assert main(["launch", "analysis", "--model", "operator-choice", "--dry-run", "--json"]) == 0
@@ -232,7 +243,19 @@ def test_transport_observations_do_not_grant_interactive_operations():
         assert reference[name]["next_probe"]
 
 
-def test_mixed_routes_mail_and_original_job(mixed, monkeypatch, capsys, tmp_path):
+@pytest.fixture(params=["qwen", "claude"])
+def operator_provider(mixed, request):
+    if request.param == "claude":
+        config = mixed.worktree / ".harness"
+        manifest = config / "team.toml"
+        manifest.write_text(manifest.read_text().replace("qwen", "claude"))
+        (config / "roles/claude-operator.md").write_text("Inspect this disposable team.")
+    return request.param
+
+
+def test_mixed_routes_mail_and_original_job(
+    mixed, operator_provider, monkeypatch, capsys, tmp_path
+):
     deploy = deployment_for(mixed)
     args = dict(
         config_digest="test", role_revision="test", worktree=str(mixed.worktree), expected_epoch=0
@@ -250,7 +273,10 @@ def test_mixed_routes_mail_and_original_job(mixed, monkeypatch, capsys, tmp_path
         )
         engine = mail.Root(codex["lineage"], 1, "fixture-codex")
         analysis = store.reserve_launch(
-            db, "analysis", spec={"role": "qwen-operator", "provider": "qwen"}, **args
+            db,
+            "analysis",
+            spec={"role": f"{operator_provider}-operator", "provider": operator_provider},
+            **args,
         )
         store.launch_attempt(db, analysis)
         jobs.register_session(db, engine, "work", 73)
@@ -264,14 +290,15 @@ def test_mixed_routes_mail_and_original_job(mixed, monkeypatch, capsys, tmp_path
         assert refusal["category"] == "conflict" and "verified root" in refusal["message"]
         row = run(["peers", "--from", sender, "--to", receiver])["result"]
         assert row["route_approved"] is False
-        assert row["source"]["provider"] == ("codex" if sender == "engine" else "qwen")
+        assert row["source"]["provider"] == ("codex" if sender == "engine" else operator_provider)
+        assert row["target"]["provider"] == ("codex" if receiver == "engine" else operator_provider)
         assert row["sender_binding_ready"] == (sender == "engine")
         assert row["recipient_binding_ready"] == (receiver == "engine")
     run(["peers", "--to", "analysis"], 2)
     body = tmp_path / "message.json"
     body.write_text('{"task":"inspect job work"}')
     send = ["mail", "send", "--kind", "request", "--id", "request-1", "--file", str(body), "--to"]
-    run([*send, "engine"], 4)  # Operator in the Qwen terminal has no authenticated channel.
+    run([*send, "engine"], 4)  # An operator terminal has no authenticated mail channel.
     monkeypatch.setattr(cli, "require_actor", lambda: engine)
     for _ in range(2):
         run([*send, "analysis"], 3)
@@ -303,7 +330,7 @@ def test_mixed_role_route_is_rejected_by_configuration(mixed, capsys, source, ta
     assert f"routes.by_role.{source} requires managed peer mail" in refusal["message"]
 
 
-def test_operator_graph_mixed_handoff_and_correction(mixed, tmp_path, capsys):
+def test_operator_graph_mixed_handoff_and_correction(operator_provider, tmp_path, capsys):
     from test_graph_cli import plain_plan, run_json, save_private
 
     plan = plain_plan()

@@ -1,3 +1,3 @@
-"""Terminal-first configuration and operations for local Codex teams."""
+"""Terminal-first configuration and operations for local CLI teams."""
 
-__version__ = "0.0.6.dev1"
+__version__ = "0.0.6.dev2"

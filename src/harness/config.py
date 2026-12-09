@@ -9,8 +9,11 @@ from copy import deepcopy
 from importlib import resources
 from pathlib import Path
 
+from . import claude, qwen
+
 _MODEL_FIELDS = ("model", "effort")
-PROVIDERS = ("codex", "qwen", "claude")
+OPERATOR_ADAPTERS = {"claude": claude, "qwen": qwen}
+PROVIDERS = ("codex", *OPERATOR_ADAPTERS)
 PRESETS = ("small-team", "mixed-team", "claude-team")
 _MIXED_CODEX_ASSETS = {"roles/engineer.md", "roles/luna.md", "roles/deep-review.md"}
 _FIXTURE_SOURCE = "bundled-fixture"

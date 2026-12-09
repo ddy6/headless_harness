@@ -1,4 +1,4 @@
-"""Resolve a seat and hand its original terminal to the installed Codex executable."""
+"""Resolve a seat and hand its original terminal to the selected CLI."""
 
 import hashlib
 import json
@@ -8,12 +8,17 @@ from contextlib import nullcontext
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from . import claude, host, maintenance, qwen, store
+from . import host, maintenance, store
 from .actor import ACTOR_MODE
-from .config import ConfigError, compile_config, compile_portable, read_config, seat_provider
+from .config import (
+    OPERATOR_ADAPTERS,
+    ConfigError,
+    compile_config,
+    compile_portable,
+    read_config,
+    seat_provider,
+)
 from .discovery import Repository, deployment_for, discover
-
-OPERATOR_ADAPTERS = {"claude": claude, "qwen": qwen}
 
 
 class LaunchUnavailable(RuntimeError):
@@ -115,9 +120,7 @@ def launch(
     if expected_config is not None and not managed and adapter is None:
         raise ValueError("A confirmed Codex launch requires managed access.")
     if operator_access and adapter is None:
-        raise LaunchUnavailable(
-            "Operator-controlled access in the opener requires a Claude or Qwen seat."
-        )
+        raise LaunchUnavailable("This seat requires managed Codex access in the opener.")
     workspace_write = bool(workspace_write)
     if automatic_return and not managed:
         raise ValueError("--automatic-return requires --managed.")
@@ -256,7 +259,7 @@ def launch(
             existing = next((row for row in store.seats(db) if row["alias"] == alias), None)
     if dry_run:
         preview = (
-            [*argv[:-1], "--append-system-prompt=<pinned instructions>"]
+            adapter.launch_argv(report["build"], spec["model"], "<pinned instructions>")
             if adapter
             else host.preview_argv(argv)
         )

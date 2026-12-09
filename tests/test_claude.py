@@ -158,6 +158,78 @@ def test_unrecognized_interface(interface, monkeypatch, version, help_text):
     assert not report["native_launch_available"] and report["cli_version"] is None
 
 
+@pytest.mark.parametrize("mismatch", [None, "version", "digest", "system", "architecture"])
+def test_native_evidence_requires_matching_host(interface, monkeypatch, mismatch):
+    version = "2.1.331" if mismatch == "version" else "2.1.332"
+    digest = "5b8214f8f082f3187420b27b4063b9b4f4d9412cd66ea436d6d1966ad582700f"
+    monkeypatch.setattr(claude, "digest", lambda path: "0" * 64 if mismatch == "digest" else digest)
+    monkeypatch.setattr(
+        claude.platform, "system", lambda: "Linux" if mismatch == "system" else "Darwin"
+    )
+    monkeypatch.setattr(
+        claude.platform, "machine", lambda: "x86_64" if mismatch == "architecture" else "arm64"
+    )
+    monkeypatch.setattr(
+        claude,
+        "probe",
+        lambda args, *_a, **_k: (
+            f"{version} (Claude Code)"
+            if args[-1] == "--version"
+            else "Usage: claude --append-system-prompt x --model id"
+        ),
+    )
+    report = claude.host_report()
+    assert report["native_launch_available"]
+    rows = {row["operation"]: row for row in report["operations"]}
+    for name in (
+        "completed-session-resume",
+        "peer-isolation",
+        "completed-turn-fork",
+        "streamed-reply",
+        "supplied-counters",
+        "interactive-onboarding",
+    ):
+        row = rows[name]
+        assert row["transport"] == ("pty" if name == "interactive-onboarding" else "print")
+        assert row["status"] == ("unverified" if mismatch else "observed")
+        assert row.get("receipt_sha256") == (
+            None if mismatch else "2f81653b06c9c6c8592cc086a8fd9225ed74a1104f1e941dd1a3caee6e3236cc"
+        )
+    for name in (
+        "exact-resume",
+        "managed-writer",
+        "reattach",
+        "mail",
+        "graphs",
+        "jobs",
+        "children",
+        "wait",
+        "fork",
+        "usage",
+        "managed-access",
+    ):
+        assert rows[name]["status"] == "unavailable" and rows[name]["next_probe"]
+
+
+def test_status_reads_original_generation_evidence_offline(seat, monkeypatch):
+    dep = deployment_for(seat)
+    historical = [{"operation": "session-capture", "status": "unverified", "reason": "fixture"}]
+    with store.connect(dep.directory, dep.id) as db:
+        res = store.reserve_launch(
+            db,
+            "analysis",
+            expected_epoch=0,
+            config_digest="fixture",
+            role_revision="fixture",
+            worktree=str(seat.worktree),
+            spec={"provider": "claude", "role": "claude-operator", "operations": historical},
+        )
+        store.launch_attempt(db, res)
+    monkeypatch.setattr(claude, "host_report", lambda: pytest.fail("status probed a live host"))
+    row = launch.roster(seat, seat="analysis")["seat"]
+    assert row["operations"] == historical and row["native_session"]["id"] is None
+
+
 def test_review_displays_operator_provider_and_requires_its_access(seat, interface, monkeypatch):
     monkeypatch.setattr(terminal_open, "_Tmux", lambda _: None)
     monkeypatch.setattr(dashboard_terminal, "_require_terminal", lambda: None)

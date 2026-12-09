@@ -42,7 +42,7 @@ def output_flag(parser: argparse.ArgumentParser) -> None:
 
 def parser() -> argparse.ArgumentParser:
     cli = CommandParser(
-        prog="harness", description="Manage a local team of interactive Codex sessions."
+        prog="harness", description="Manage a local team of interactive CLI sessions."
     )
     cli.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     output_flag(cli)
@@ -183,7 +183,7 @@ def parser() -> argparse.ArgumentParser:
 
     dashboard.add_argument("--read-only", action="store_true", help="serve status and usage only")
 
-    doctor = commands.add_parser("doctor", help="inspect local Codex capabilities")
+    doctor = commands.add_parser("doctor", help="inspect local CLI hosts and capabilities")
     doctor.add_argument("--provider", choices=PROVIDERS, help="inspect this CLI host")
     doctor.add_argument(
         "--host", action="store_true", help="inspect the local host and installed binary"
