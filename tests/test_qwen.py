@@ -4,7 +4,7 @@ import subprocess
 
 import pytest
 
-from harness import launch, maintenance, qwen, store, terminal_open
+from harness import cli, jobs, launch, mail, maintenance, qwen, store, terminal_open
 from harness.cli import main
 from harness.discovery import deployment_for, discover
 
@@ -207,3 +207,123 @@ def test_doctor_checks_absolute_package_and_runtime_without_project_settings(tmp
     assert not qwen.host_report()["native_launch_available"]
     manifest.write_text(json.dumps({**metadata, "bin": {"qwen": "other.js"}}))
     assert not qwen.host_report()["native_launch_available"]
+
+
+def test_transport_observations_do_not_grant_interactive_operations():
+    reference = {op["operation"]: op for op in qwen.operations(True, True)}
+    unrelated = {op["operation"]: op for op in qwen.operations(True)}
+    for name in (
+        "session-replay",
+        "tool-events",
+        "agent-result",
+        "shell-result",
+        "background-start",
+        "optional-counters",
+    ):
+        assert reference[name]["status"] == "observed"
+        assert reference[name]["transport"] == (
+            "headless" if name == "optional-counters" else "acp"
+        )
+        assert unrelated[name]["status"] == "unverified"
+    assert reference["concurrent-session-access"]["transport"] == "acp/pty"
+    assert unrelated["concurrent-session-access"]["status"] == "unverified"
+    for name in ("managed-writer", "mail", "graphs", "jobs", "wait", "children", "fork", "usage"):
+        assert reference[name]["status"] == unrelated[name]["status"] == "unavailable"
+        assert reference[name]["next_probe"]
+
+
+def test_mixed_routes_mail_and_original_job(mixed, monkeypatch, capsys, tmp_path):
+    deploy = deployment_for(mixed)
+    args = dict(
+        config_digest="test", role_revision="test", worktree=str(mixed.worktree), expected_epoch=0
+    )
+    with store.connect(deploy.directory, deploy.id) as db:
+        codex = store.reserve_launch(db, "engine", spec={"role": "engineer"}, **args)
+        store.launch_attempt(db, codex)
+        store.commit_binding(
+            db,
+            codex,
+            parent="fixture-codex",
+            endpoint="fixture",
+            policy={"source": "fixture"},
+            children=[],
+        )
+        engine = mail.Root(codex["lineage"], 1, "fixture-codex")
+        analysis = store.reserve_launch(
+            db, "analysis", spec={"role": "qwen-operator", "provider": "qwen"}, **args
+        )
+        store.launch_attempt(db, analysis)
+        jobs.register_session(db, engine, "work", 73)
+
+    def run(argv, expected=0):
+        assert main([*argv, "--json"]) == expected
+        return json.loads(capsys.readouterr().out)
+
+    for sender, receiver in (("engine", "analysis"), ("analysis", "engine")):
+        refusal = run(["route", "allow", sender, receiver], 3)
+        assert refusal["category"] == "conflict" and "verified root" in refusal["message"]
+        row = run(["peers", "--from", sender, "--to", receiver])["result"]
+        assert row["route_approved"] is False
+        assert row["source"]["provider"] == ("codex" if sender == "engine" else "qwen")
+        assert row["sender_binding_ready"] == (sender == "engine")
+        assert row["recipient_binding_ready"] == (receiver == "engine")
+    run(["peers", "--to", "analysis"], 2)
+    body = tmp_path / "message.json"
+    body.write_text('{"task":"inspect job work"}')
+    send = ["mail", "send", "--kind", "request", "--id", "request-1", "--file", str(body), "--to"]
+    run([*send, "engine"], 4)  # Operator in the Qwen terminal has no authenticated channel.
+    monkeypatch.setattr(cli, "require_actor", lambda: engine)
+    for _ in range(2):
+        run([*send, "analysis"], 3)
+    assert run(["job", "status", "work"])["jobs"][0]["state"] == "running"
+    with store.connect(deploy.directory, deploy.id) as db:
+        assert db.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
+        with pytest.raises(store.StateConflict):
+            jobs.record_session_result(
+                db, mail.Root(analysis["lineage"], 1, engine.thread), "work", 73, exit_code=0
+            )
+        with pytest.raises(store.StateConflict):
+            jobs.record_session_result(db, engine, "work", 74, exit_code=0)
+        jobs.record_session_result(db, engine, "work", 73, exit_code=0)
+    recorded = run(["job", "result", "work"])
+    assert recorded["source"] == "recorded ledger"
+    assert recorded["jobs"][0]["exit_code"] == 0
+
+
+@pytest.mark.parametrize(
+    ("source", "target"), [("engineer", "qwen-operator"), ("qwen-operator", "engineer")]
+)
+def test_mixed_role_route_is_rejected_by_configuration(mixed, capsys, source, target):
+    manifest = mixed.worktree / ".harness/team.toml"
+    with manifest.open("a") as stream:
+        stream.write(f'\n[routes.by_role]\n{source} = ["{target}"]\n')
+    assert main(["launch", "analysis", "--dry-run", "--json"]) == 2
+    refusal = json.loads(capsys.readouterr().out)
+    assert refusal["category"] == "validation"
+    assert f"routes.by_role.{source} requires managed peer mail" in refusal["message"]
+
+
+def test_operator_graph_mixed_handoff_and_correction(mixed, tmp_path, capsys):
+    from test_graph_cli import plain_plan, run_json, save_private
+
+    plan = plain_plan()
+    plan["slices"][0]["nodes"][1]["seat"] = "analysis"
+    path = save_private(tmp_path / "mixed-plan.json", plan)
+    run_json(capsys, ["graph", "apply", str(path)])
+    for seat, outcome, previous in (
+        ("engine", "done", None),
+        ("analysis", "changes", "done"),
+        ("engine", "done", "changes"),
+        ("analysis", "approve", "done"),
+    ):
+        reserved = run_json(capsys, ["graph", "reserve", "--seat", seat])["graph"]
+        assert reserved["operator"] is True
+        token = reserved["token"]
+        if previous:
+            assert reserved["handoff"]["outcome"] == previous
+        run_json(capsys, ["graph", "delivery", token, "delivered"])
+        end = run_json(
+            capsys,
+            ["graph", "complete", token, outcome, "--evidence", f"Operator recorded {outcome}"],
+        )
+    assert end["graph"]["current"] is None

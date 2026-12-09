@@ -86,21 +86,94 @@ def operations(available=False, reference=False):
         record("native-name", "unverified", "TTY title and native session name are separate."),
         record("reattach", "unverified", "Native writer ownership has not been attested."),
     ]
-    return rows + [
-        record(name, "unavailable", "Requires an independently qualified provider adapter.")
-        for name in (
-            "managed-writer",
-            "managed-access",
-            "effort",
-            "children",
-            "mail",
-            "wait",
-            "jobs",
-            "graphs",
-            "fork",
-            "usage",
+    # Transport evidence is pinned with the launch spec. It does not grant a
+    # managed operation or attribute activity to the interactive generation.
+    for name, transport, observed in (
+        (
+            "concurrent-session-access",
+            "acp/pty",
+            "A second client prompted the loaded session between two successful turns on the original PTY.",
+        ),
+        ("session-replay", "acp", "Loading the same ID replayed prior session and tool updates."),
+        ("tool-events", "acp", "Session updates carried tool IDs, completion and end_turn."),
+        ("agent-result", "acp", "The parent tool invocation returned the native agent result."),
+        ("shell-result", "acp", "The foreground tool returned command output and exit status."),
+        (
+            "background-start",
+            "acp",
+            "The background tool returned a PID and start acknowledgement.",
+        ),
+        (
+            "optional-counters",
+            "headless",
+            "Supplied counters appeared in the result. Missing counters produced zeros with no total.",
+        ),
+    ):
+        rows.append(
+            {
+                **record(
+                    name,
+                    "observed" if reference else "unverified",
+                    observed if reference else "No matching fixture.",
+                    "exact-build-fixture" if reference else "operator-adapter",
+                ),
+                "transport": transport,
+            }
         )
-    ]
+    for name, reason, probe in (
+        (
+            "managed-writer",
+            "Session identity cannot establish exclusive foreground control.",
+            "Bind the interactive endpoint and demonstrate rejection of a second writer.",
+        ),
+        (
+            "managed-access",
+            "The operator owns native approval and trust prompts.",
+            "Verify effective sandbox and approval settings on the bound writer.",
+        ),
+        (
+            "effort",
+            "No effective reasoning setting readback.",
+            "Read the applied setting from the bound session.",
+        ),
+        (
+            "children",
+            "A parent tool result carries no independent child grant.",
+            "Bind both endpoints and verify an addressed return from the authorized child.",
+        ),
+        (
+            "mail",
+            "No authenticated Qwen sender or recipient binding.",
+            "Verify both endpoints and deliver once across replay and reconnect.",
+        ),
+        (
+            "wait",
+            "No bound reviewer and original-handle return.",
+            "Demonstrate one authorized wake followed by inspection of the original job.",
+        ),
+        (
+            "jobs",
+            "A background start acknowledgement carries no durable completion proof.",
+            "Inspect the original handle after disconnect and distinguish exit, cancel and unknown.",
+        ),
+        (
+            "graphs",
+            "Managed dispatch requires a bound writer and fresh turn evidence.",
+            "Separate live delivery from replay and complete the reserved occurrence once.",
+        ),
+        (
+            "fork",
+            "No independent fork with a verified turn boundary.",
+            "Verify a distinct session excluding in-flight and later parent turns.",
+        ),
+        (
+            "usage",
+            "No covered token observation for a bound interactive turn.",
+            "Verify opt-in turn attribution and deduplication with missing counters kept unknown.",
+        ),
+    ):
+        rows.append({**record(name, "unavailable", reason), "next_probe": probe})
+    return rows
 
 
 def host_report():

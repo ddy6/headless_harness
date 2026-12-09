@@ -89,6 +89,37 @@ def _allowed(db, source, target):
     )
 
 
+def inspect_route(db, source_alias, target_alias):
+    """Describe a directional grant and its recorded endpoints."""
+    endpoints = []
+    for alias in (source_alias, target_alias):
+        row = db.execute(_PROJECTION + " AND l.alias=?", (alias,)).fetchone()
+        if row is None:
+            raise store.StateConflict(f"No current launch generation for seat {alias}.")
+        endpoints.append(row)
+    source, target = endpoints
+
+    def endpoint(row):
+        spec = json.loads(row["spec"] or "{}")
+        return {
+            "alias": row["alias"],
+            "lineage": row["id"],
+            "epoch": row["epoch"],
+            "provider": spec.get("provider", "codex"),
+            "phase": row["phase"],
+            "bound": bool(row["native_thread"]),
+        }
+
+    return {
+        "source": endpoint(source),
+        "target": endpoint(target),
+        "route_approved": _allowed(db, source, target),
+        "sender_binding_ready": bool(source["native_thread"]) and source["phase"] == "active",
+        "recipient_binding_ready": bool(target["native_thread"])
+        and target["phase"] in ("active", "parked"),
+    }
+
+
 def peers(db, alias=None):
     source = _lookup(db, alias, alias=True) if alias else None
     return [

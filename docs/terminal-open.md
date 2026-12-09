@@ -8,6 +8,11 @@ Run `harness doctor --host --provider qwen --json` to inspect the npm Qwen Code 
 
 Qwen handles its own sign-in, project trust and permissions. Harness passes the role instructions through the native appended-system-prompt option and leaves the model at its native default unless the configuration or operator selects one. The instructions are arguments of the local process and are redacted in Harness previews. Use `harness status analysis --json` to inspect the saved generation and build. An attempted launch holds its seat while native identity is unverified. Inspect the original terminal after an uncertain exit. Harness currently has no qualified Qwen native binding, exact resume, managed mail, child dispatch, or attributable usage.
 
+On the qualified Qwen build, the host report labels native ACP tool results and replayed events as transport observations. Headless counters have a separate scope. A missing total leaves token coverage unknown. Each managed operation investigated in the capability probes lists the next probe required to qualify it.
+
+After both seats have a launch generation, inspect each direction with `harness peers --from engine --to analysis --json` and `harness peers --from analysis --to engine --json`. Both report `route_approved: false` for this mixed team. The Qwen seat lacks the verified binding required by `harness route allow`, and configuration validation rejects either direction in `routes.by_role`. Mail to or from the Qwen seat is unavailable.
+
+For a mixed graph, the operator can reserve, deliver and complete each seat's occurrence with explicit evidence. Use `harness job status ID` to inspect the shared record and return to the owning terminal for the original job result.
 
 Run `harness open SEAT` from an initialized project worktree. On a supported managed host, Harness uses tmux to open a fresh seat, attach to its verified terminal, or reconnect its exact disconnected generation. The tmux server belongs to the deployment. Separate Git deployments can open the same seat name independently.
 

@@ -228,6 +228,7 @@ def parser() -> argparse.ArgumentParser:
     output_flag(compact)
     peers = commands.add_parser("peers", help="inspect registered peers and directional routes")
     peers.add_argument("--from", dest="source", help="show routes from a specific seat")
+    peers.add_argument("--to", dest="target", help="inspect a recorded route with --from")
     output_flag(peers)
     send = (
         commands.add_parser("mail", help="publish authenticated peer work")
@@ -549,6 +550,11 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
                     raise store.StateConflict("Unknown job ID in this deployment.")
                 return {"jobs": rows, "source": "recorded ledger"}
             if args.command == "peers":
+                if args.target is not None:
+                    if not args.source:
+                        raise ValueError("--to requires --from.")
+                    db.execute("BEGIN")
+                    return {"result": mail.inspect_route(db, args.source, args.target)}
                 return {"peers": mail.peers(db, args.source)}
             return {"messages": mail.inbox(db, args.alias, limit=args.limit)}
     if args.command in {"child", "template", "route"} or (
@@ -929,8 +935,9 @@ def render(payload: dict, machine: bool) -> None:
         if report.get("provider") == "qwen":
             print(f"Qwen: {report['cli_version'] or report['launch_problem']}", file=stream)
             for operation in report["operations"]:
+                scope = f" [{operation['transport']}]" if "transport" in operation else ""
                 print(
-                    f"{operation['operation']}: {operation['status']} ({operation['reason']})",
+                    f"{operation['operation']}{scope}: {operation['status']} ({operation['reason']})",
                     file=stream,
                 )
             return
