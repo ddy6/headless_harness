@@ -4,9 +4,9 @@ Harness is a Python 3.11+ CLI for configuring a small team of interactive Codex 
 
 Development began with a disposable two-terminal experiment. Two interactive roots exchanged a decision within their original active turns on the first tested host. The compatibility report records the precise fixture, supported observations and remaining gates. [Codex 0.173.0 on macOS](docs/compatibility/codex-0.173.0-macos.md)
 
-For the v0.0.4 CLI, see the [release notes, installation instructions and support matrix](docs/releases/v0.0.4.md). Operators upgrading from v0.0.2 can also consult the [v0.0.2 operator guide](docs/operator-guide.md).
+The v0.0.5 CLI adds operator-controlled Qwen seats alongside Codex. See the [release notes, installation instructions and v0.0.4 upgrade procedure](docs/releases/v0.0.5.md).
 
-After installing v0.0.4, run `harness doctor --self-test` from any directory to check two disposable terminals on a fixture host. A live launch uses your installed Codex CLI.
+After installing v0.0.5, run `harness doctor --self-test` from any directory to check two disposable terminals on a fixture host. A live launch uses the provider configured for the seat. Existing configurations default to Codex.
 
 From an initialized worktree, run `harness status --json` to inspect the deployment or `harness status engine` to inspect the engine seat. The seat view shows its generation and binding, model and effort settings and their sources, startup slot readiness and return mode. Use `harness status engine --json` for scripts.
 
@@ -16,7 +16,7 @@ For a local rolling pilot, use a dedicated installation shared by your repositor
 
 ## Inspect a deployment with MCP
 
-To install the optional local stdio server, activate your CLI virtual environment. From the directory containing the verified v0.0.4 wheel, run `python -m pip install './headless_harness-0.0.4-py3-none-any.whl[mcp]'`. From a source checkout, use `python -m pip install '.[mcp]'`. Configure your MCP client to launch that environment’s `harness-mcp` executable with arguments `["--worktree", "/absolute/path/to/worktree"]`. Supply the same `XDG_STATE_HOME` as the CLI if you use a custom state directory. Initialize the deployment with the CLI before connecting.
+To install the optional local stdio server, activate your CLI virtual environment. From the directory containing the verified v0.0.5 wheel, run `python -m pip install './headless_harness-0.0.5-py3-none-any.whl[mcp]'`. From a source checkout, use `python -m pip install '.[mcp]'`. Configure your MCP client to launch that environment’s `harness-mcp` executable with arguments `["--worktree", "/absolute/path/to/worktree"]`. Supply the same `XDG_STATE_HOME` as the CLI if you use a custom state directory. Initialize the deployment with the CLI before connecting.
 
 Both tools take an empty argument object. `harness_status` reports the number of non-retired seats recorded in the deployment ledger and the actor, return and job modes. A configured seat first enters this count when it has a ledger record. `harness_held_counts` counts the records reported by `harness doctor --ledger`, grouped by recovery category. Counts cover the deployment shared by linked worktrees. Responses use schema version 1. The server rechecks its binding on each call. A pending ledger checkpoint returns `checkpoint_required`. Use the CLI to inspect and reconcile it.
 

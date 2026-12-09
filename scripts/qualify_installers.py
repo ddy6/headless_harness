@@ -22,7 +22,9 @@ RELEASES = {
     "0.0.2": "0ab88a16d45cc1dba31e670ba2f5608d2c50a84b1f3ed4d00b8177a3f31ad1f8",
 }
 OLD, NEW = RELEASES
-CANDIDATE = "0.0.4"
+PREVIOUS_STABLE = "0.0.4"
+PREVIOUS_STABLE_SHA256 = "8aebcb2eff7de7ac9e52d1b95ef5dc0df49709eb44a53a03e8131643175a9648"
+CANDIDATE = "0.0.5"
 PIP_SEED = "pip-26.0.1-py3-none-any.whl"
 PIP_SEED_SHA256 = "bdb1b08f4274833d62c1aa29e20907365a2ceb950410df15fc9521bad440122b"
 
@@ -106,7 +108,7 @@ def release_pins(candidate_sha256):
     if candidate_sha256 is None:
         return RELEASES.copy()
     require(re.fullmatch(r"[0-9a-fA-F]{64}", candidate_sha256), "candidate-wheel-sha256-format")
-    return {NEW: RELEASES[NEW], CANDIDATE: candidate_sha256.lower()}
+    return {PREVIOUS_STABLE: PREVIOUS_STABLE_SHA256, CANDIDATE: candidate_sha256.lower()}
 
 
 def read_wheel(path, version, expected):
@@ -301,7 +303,7 @@ def verify_reader(installation, version, spec, pinned_files):
             installation.python, "-I", "-B", "-c", READER_ARGV, stdin=json.dumps(spec)
         )
     )
-    prefix = [packet["entry"]] if version == CANDIDATE else ["-m", "harness.cli"]
+    prefix = ["-m", "harness.cli"] if version in RELEASES else [packet["entry"]]
     reader = packet["argv"]
     require(
         reader
@@ -552,7 +554,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--old-wheel", type=Path, required=True)
     parser.add_argument("--new-wheel", type=Path, required=True)
-    parser.add_argument("--candidate-sha256", help="external SHA-256 pin for the 0.0.4 candidate")
+    parser.add_argument(
+        "--candidate-sha256", help=f"external SHA-256 pin for the {CANDIDATE} candidate"
+    )
     parser.add_argument("--installer", choices=["pipx", "uv", "both"], default="both")
     parser.add_argument("--pip-seed-wheel", type=Path, help=f"offline pipx seed ({PIP_SEED})")
     parser.add_argument("--pipx", default="pipx", help="pipx executable or absolute path")
