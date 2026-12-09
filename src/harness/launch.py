@@ -8,10 +8,12 @@ from contextlib import nullcontext
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from . import host, maintenance, qwen, store
+from . import claude, host, maintenance, qwen, store
 from .actor import ACTOR_MODE
 from .config import ConfigError, compile_config, compile_portable, read_config, seat_provider
 from .discovery import Repository, deployment_for, discover
+
+OPERATOR_ADAPTERS = {"claude": claude, "qwen": qwen}
 
 
 class LaunchUnavailable(RuntimeError):
@@ -95,10 +97,10 @@ def launch(
     config_dir = repo.worktree / ".harness"
     files = read_config(config_dir)
     provider, provider_source = seat_provider(files, alias)
-    is_qwen = provider == "qwen"
+    adapter = OPERATOR_ADAPTERS.get(provider)
     if managed is None:  # Shared opener chooses the configured topology.
-        managed = not is_qwen
-    if is_qwen and (
+        managed = adapter is None
+    if adapter and (
         managed
         or workspace_write is not None
         or development
@@ -108,12 +110,14 @@ def launch(
         or automatic_return
     ):
         raise LaunchUnavailable(
-            "Qwen supports operator-controlled access only. Managed settings require Codex."
+            f"{provider.capitalize()} supports operator-controlled access only. Managed settings require Codex."
         )
-    if expected_config is not None and not managed and not is_qwen:
+    if expected_config is not None and not managed and adapter is None:
         raise ValueError("A confirmed Codex launch requires managed access.")
-    if operator_access and not is_qwen:
-        raise LaunchUnavailable("Operator-controlled access in the opener requires a Qwen seat.")
+    if operator_access and adapter is None:
+        raise LaunchUnavailable(
+            "Operator-controlled access in the opener requires a Claude or Qwen seat."
+        )
     workspace_write = bool(workspace_write)
     if automatic_return and not managed:
         raise ValueError("--automatic-return requires --managed.")
@@ -129,14 +133,14 @@ def launch(
         raise ValueError("--workspace-write requires --managed.")
     if delegate_mail and not managed:
         raise ValueError("--delegate-mail requires --managed.")
-    report = qwen.host_report() if is_qwen else host.host_report()
+    report = adapter.host_report() if adapter else host.host_report()
     overrides = {
         key: value for key, value in {"model": model, "effort": effort}.items() if value is not None
     }
     models = report.get("models")
     catalog = {"source": "codex-bundled", "models": models} if models else None
     resolved = compile_config(
-        files, overrides={alias: overrides}, catalog=catalog, validate_codex=not is_qwen
+        files, overrides={alias: overrides}, catalog=catalog, validate_codex=adapter is None
     )
     spec = resolved["roots"][alias]
     path = (repo.worktree / spec["worktree"]).resolve(strict=True)
@@ -165,7 +169,7 @@ def launch(
     }
     spec["provider"] = provider
     spec["provider_source"] = provider_source
-    if is_qwen:
+    if adapter:
         spec["provider_build"] = report["build"]
         spec["operations"] = report["operations"]
         spec["topology"] = "operator-terminal"
@@ -239,9 +243,9 @@ def launch(
             from . import managed_delegation
 
             spec["managed_mail_handlers"] = managed_delegation.profile_names(spec)
-    if is_qwen:
+    if adapter:
         instructions = files[resolved["roles"][spec["role"]]["instructions"]]
-        argv = qwen.launch_argv(report["build"], spec["model"], instructions)
+        argv = adapter.launch_argv(report["build"], spec["model"], instructions)
     else:
         argv = host.launch_argv(
             report.get("cli_path") or "/codex", path, spec, role_paths, alias=alias
@@ -253,10 +257,10 @@ def launch(
     if dry_run:
         preview = (
             [*argv[:-1], "--append-system-prompt=<pinned instructions>"]
-            if is_qwen
+            if adapter
             else host.preview_argv(argv)
         )
-        if not is_qwen and not report.get("cli_path"):
+        if adapter is None and not report.get("cli_path"):
             preview[0] = "codex"
         if managed:
             at = preview.index("--")
@@ -275,8 +279,8 @@ def launch(
             "wake_mode": "guarded-dispatch"
             if automatic_return and not managed_problem
             else "manual",
-            "policy_source": "Operator-controlled Qwen settings"
-            if is_qwen
+            "policy_source": f"Operator-controlled {provider.capitalize()} settings"
+            if adapter
             else "Local Git transactions, localhost sockets and Codex Auto-review"
             if development
             else (
@@ -383,7 +387,7 @@ def launch(
     except OSError:
         pass
     try:
-        if is_qwen and on_writer is not None:
+        if adapter and on_writer is not None:
             # Keep the pane worker and its one-use lock until the operator exits.
             proc = subprocess.Popen(argv, cwd=path)
         else:
@@ -393,14 +397,14 @@ def launch(
         with store.connect(deployment.directory, deployment.id) as db:
             store.record_exec_failure(db, reservation, error)
         raise LaunchUnavailable(f"{provider} could not start: {error}") from error
-    if is_qwen and on_writer is not None:
+    if adapter and on_writer is not None:
         with proc:
             status = proc.wait()
         return {
             "provider": provider,
             "exit_code": status,
             "binding": "unverified",
-            "message": f"Qwen exited with status {status}. Inspect the original launch with harness status {alias}.",
+            "message": f"{provider.capitalize()} exited with status {status}. Inspect the original launch with harness status {alias}.",
         }
     raise RuntimeError("Interactive exec returned unexpectedly.")
 
@@ -535,18 +539,21 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
             "unresolved_effect_count": uncertain.get(current["lineage"], 0) if current else 0,
             "next_action": next_action,
         }
-        if requested.get("provider") == "qwen":
+        provider = requested.get("provider")
+        if provider in OPERATOR_ADAPTERS:
             roots[alias].update(
                 topology="operator-terminal",
-                native_session={"provider": "qwen", "id": None, "disposition": "unverified"},
-                operations=requested.get("operations", qwen.operations()),
+                native_session={"provider": provider, "id": None, "disposition": "unverified"},
+                operations=requested["operations"]
+                if "operations" in requested
+                else OPERATOR_ADAPTERS[provider].operations(),
                 requested_model=requested.get("model"),
                 observed_model=None,
                 slot_support=requested.get("slot_support", {}),
             )
             if state == "attempted":
                 roots[alias]["next_action"] = (
-                    "Inspect the original Qwen terminal. Native session identity is unverified."
+                    f"Inspect the original {provider.capitalize()} terminal. Native session identity is unverified."
                 )
         if current and requested.get("fork"):
             origin = requested["fork"]
@@ -648,9 +655,10 @@ def resume_managed(
         raise store.StateConflict("Register this deployment before resuming a managed seat.")
     with store.connect(deployment.directory, deployment.id, readonly=True) as db:
         row = next((r for r in store.seats(db) if r["alias"] == alias), None)
-    if row and (row["spec"] or {}).get("provider") == "qwen":
+    provider = (row["spec"] or {}).get("provider") if row else None
+    if provider in OPERATOR_ADAPTERS:
         raise LaunchUnavailable(
-            "Qwen exact resume requires an attested native session and qualified adapter."
+            f"{provider.capitalize()} exact resume requires an attested native session and qualified adapter."
         )
     if expected_generation is not None and (
         row is None

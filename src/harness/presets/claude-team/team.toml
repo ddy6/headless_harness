@@ -1,0 +1,12 @@
+schema = 1
+team = "claude-team"
+
+[roles.claude-operator]
+kind = "root"
+provider = "claude"
+instructions = "roles/claude-operator.md"
+
+[roots.analysis]
+provider = "claude"
+role = "claude-operator"
+worktree = "."

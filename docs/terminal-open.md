@@ -1,5 +1,13 @@
 # Open a persistent terminal
 
+## Claude Code operator seats
+
+In a new deployment, `harness init --template claude-team` configures the `analysis` seat. For a custom team, set `provider = "claude"` on the root and its root role. A fresh Claude seat uses the operator's interactive terminal. Run `harness doctor --host --provider claude --json` in the environment that will open the terminal. It resolves the native `claude` executable on PATH, records its version and SHA-256, and checks local help for the launch options. A missing executable or an unsupported script wrapper leaves the seat available.
+
+Use `harness open SEAT --dry-run --json` to review the provider, target worktree and role. Start with `harness launch SEAT`, `harness open SEAT --foreground`, or the attached tmux opener. In the Teams dashboard, review **operator-controlled** access. Harness passes the configured role instructions and any explicit model choice as arguments and leaves sign-in, project trust, and approval prompts to Claude Code. Use `harness status SEAT --json` to inspect the saved generation and distinguish requested settings from observed ones.
+
+An attempted Claude launch holds the seat. If Claude exits unsuccessfully during `open --foreground`, Harness exits 4 (`unavailable`). The JSON receipt gives Claude’s exit status in `exit_code`. Inspect the held seat with `harness status SEAT`. Harness reports the native session ID as unverified until an adapter can corroborate it at startup and resume the same UUID in its original worktree. A session name or most-recent selector can refer to another conversation. Standalone detached launch, verified reattachment, managed access and exact resume are unavailable in this version.
+
 ## Qwen operator seats
 
 Install the `mixed-team` template in a new deployment with `harness init --template mixed-team`. Its `engine` seat uses Codex. Its `analysis` seat selects `provider = "qwen"` and a root role declared compatible with Qwen. Existing templates default to Codex. Use a distinct lineage for a provider handoff.

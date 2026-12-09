@@ -4,6 +4,7 @@ from html import escape
 from urllib.parse import quote
 
 from . import dashboard_config, library
+from .launch import OPERATOR_ADAPTERS
 
 _TITLES = {
     "team-name": "Rename team",
@@ -88,10 +89,10 @@ def manage(repo, role=None):
     for alias in sorted(team["roots"].keys() | set(view["other_seats"])):
         spec = team["roots"].get(alias)
         inputs = _hidden("alias", alias)
-        if alias in view["fresh_seats"] and spec and spec.get("provider") == "qwen":
+        if alias in view["fresh_seats"] and spec and spec.get("provider") in OPERATOR_ADAPTERS:
             inputs += (
                 _hidden("access", "operator-controlled")
-                + "<p>Qwen controls terminal access and approvals.</p>"
+                + f"<p>{escape(spec['provider'].capitalize())} controls terminal access and approvals.</p>"
             )
         elif alias in view["fresh_seats"]:
             inputs += (

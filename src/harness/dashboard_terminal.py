@@ -81,13 +81,11 @@ def capabilities():
     if not shutil.which("tmux"):
         return [], "Terminal actions require an installed tmux executable."
     if managed.availability(host.host_report()):
-        from . import qwen
-
-        if shutil.which("qwen") and qwen.host_report()["native_launch_available"]:
-            return [
-                "launch",
-                "reattach",
-            ], "Qwen supports operator-controlled launch. Exact resume is unavailable."
+        for name, adapter in launch.OPERATOR_ADAPTERS.items():
+            if shutil.which(name) and adapter.host_report()["native_launch_available"]:
+                return ["launch", "reattach"], (
+                    f"{name.capitalize()} supports operator-controlled launch. Exact resume is unavailable."
+                )
         return ["reattach"], "Fresh launch and resume require a supported managed Codex executable."
     return ["launch", "reattach", "resume"], None
 
@@ -187,6 +185,8 @@ def review(repo, target, alias, *, base, team, access=None):
         "generation": generation,
         "previous_generation": previous,
     }
+    if "Provider" in settings:
+        projection["provider"] = settings["Provider"]
     for key, label in _DISPLAY_SETTINGS:
         value = settings.get(label)
         projection[key] = None if value in ("Unavailable", "No applied plan") else value
@@ -213,6 +213,8 @@ def browser_preview(review):
         "Worktree": proposal["target_worktree"],
         "Generation": generation(proposal["generation"]),
     }
+    if "provider" in proposal:
+        details["Provider"] = proposal["provider"]
     if proposal["previous_generation"]:
         details["Previous generation"] = generation(proposal["previous_generation"])
     for key, label in _DISPLAY_SETTINGS:

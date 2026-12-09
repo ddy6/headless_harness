@@ -16,6 +16,7 @@ from tempfile import NamedTemporaryFile
 
 from . import store
 from .discovery import deployment_for, discover
+from .launch import OPERATOR_ADAPTERS
 
 _ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 _TOKEN = re.compile(r"[0-9a-f]{32}")
@@ -533,9 +534,10 @@ def _preview_launch(repo, alias, options, *, detached_only):
     preview = launch.launch(repo, alias, dry_run=True, **{"managed": None, **options})
     if not preview["cli_available"]:
         raise launch.LaunchUnavailable(preview["launch_problem"] or "Managed Codex is unavailable.")
-    if detached_only and preview.get("resolved", {}).get("provider") == "qwen":
+    provider = preview.get("resolved", {}).get("provider")
+    if detached_only and provider in OPERATOR_ADAPTERS:
         raise launch.LaunchUnavailable(
-            "Open Qwen in an attached terminal. Reattachment is unverified."
+            f"Open {provider.capitalize()} in an attached terminal. Reattachment is unverified."
         )
     return preview
 
@@ -547,7 +549,7 @@ def _ticket(deployment, repo, alias, directory, kind, options, row, pin, *, deta
         if pin is None:
             preview = _preview_launch(repo, alias, options, detached_only=detached_only)
             provider = preview.get("resolved", {}).get("provider", "codex")
-            if provider == "qwen":
+            if provider in OPERATOR_ADAPTERS:
                 from . import launch
 
                 with store.connect(deployment.directory, deployment.id, readonly=True) as db:
@@ -626,12 +628,12 @@ def _display_settings(spec, observed=None):
     graph = spec.get("graph_enrollment") or {}
     write = spec.get("managed_workspace_write")
     return {
-        **({"Provider": "qwen"} if spec.get("provider") == "qwen" else {}),
+        **({"Provider": spec["provider"]} if spec.get("provider") in OPERATOR_ADAPTERS else {}),
         "Role": spec.get("role") or "Unavailable",
         "Model": effective.get("model") or "Unavailable",
         "Effort": effective.get("effort") or "Unavailable",
         "Workspace access": "operator-controlled"
-        if spec.get("provider") == "qwen"
+        if spec.get("provider") in OPERATOR_ADAPTERS
         else "workspace-write"
         if write is True
         else "read-only"
@@ -672,11 +674,13 @@ def _decision(
     if action == "launch":
         preview = _preview_launch(repo, alias, options, detached_only=detached_only)
         if (
-            preview["resolved"].get("provider") == "qwen"
+            preview["resolved"].get("provider") in OPERATOR_ADAPTERS
             and not operator_preview
             and not options.get("operator_access")
         ):
-            raise launch.LaunchUnavailable("Review operator-controlled Qwen access for this seat.")
+            raise launch.LaunchUnavailable(
+                f"Review operator-controlled {preview['resolved']['provider'].capitalize()} access for this seat."
+            )
         if preview["deployment"] != deployment.id:
             raise store.StateConflict("The configured seat deployment changed.")
         configuration = launch.open_configuration(
@@ -688,7 +692,7 @@ def _decision(
         )
         target = configuration["target"]
         spec = preview["resolved"]
-        if spec.get("provider") == "qwen":
+        if spec.get("provider") in OPERATOR_ADAPTERS:
             provider_evidence = {
                 key: spec[key]
                 for key in (

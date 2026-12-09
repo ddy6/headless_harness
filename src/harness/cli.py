@@ -19,7 +19,7 @@ from . import (
     teams,
 )
 from .actor import ACTOR_MODE, ActorUnavailable, JobUnavailable, require_actor
-from .config import compile_portable, read_config
+from .config import PROVIDERS, compile_portable, read_config
 from .discovery import DiscoveryConflict, deployment_for, discover, rebind_deployment
 from .install import InstallConflict, install, read_lock
 
@@ -184,7 +184,7 @@ def parser() -> argparse.ArgumentParser:
     dashboard.add_argument("--read-only", action="store_true", help="serve status and usage only")
 
     doctor = commands.add_parser("doctor", help="inspect local Codex capabilities")
-    doctor.add_argument("--provider", choices=("codex", "qwen"), help="inspect this CLI host")
+    doctor.add_argument("--provider", choices=PROVIDERS, help="inspect this CLI host")
     doctor.add_argument(
         "--host", action="store_true", help="inspect the local host and installed binary"
     )
@@ -346,9 +346,8 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
             }
         }
     if args.command == "doctor" and not args.ledger and not args.migrate:
-        from . import qwen
-
-        return {"host": qwen.host_report() if args.provider == "qwen" else host.host_report()}
+        adapter = launch.OPERATOR_ADAPTERS.get(args.provider, host)
+        return {"host": adapter.host_report()}
     if args.command == "resume" and getattr(args, "managed", False):
         return launch.resume_managed(discover(Path.cwd()), args.alias, prompt=args.prompt)
     if args.command == "resume" and getattr(args, "prompt", None) is not None:
@@ -932,8 +931,11 @@ def render(payload: dict, machine: bool) -> None:
         )
     if "host" in payload:
         report = payload["host"]
-        if report.get("provider") == "qwen":
-            print(f"Qwen: {report['cli_version'] or report['launch_problem']}", file=stream)
+        if report.get("provider") in launch.OPERATOR_ADAPTERS:
+            print(
+                f"{report['provider'].capitalize()}: {report['cli_version'] or report['launch_problem']}",
+                file=stream,
+            )
             for operation in report["operations"]:
                 scope = f" [{operation['transport']}]" if "transport" in operation else ""
                 print(
@@ -975,6 +977,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         data = dispatch(args)
         category = "ok"
+        if args.command == "open" and args.foreground and data.get("exit_code"):
+            category = "unavailable"
     except InstallConflict as error:
         category, data = "conflict", {"message": str(error), "files": error.files}
     except (DiscoveryConflict, store.StateConflict, library.LibraryConflict) as error:

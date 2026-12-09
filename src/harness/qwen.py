@@ -1,55 +1,15 @@
 """Resolve the interactive npm Qwen CLI without starting a session."""
 
-import hashlib
 import json
 import os
 import platform
 import re
-import selectors
 import shutil
-import signal
 import subprocess
 import tempfile
-import time
 from pathlib import Path
 
-
-def digest(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def _probe(argv, home):
-    with subprocess.Popen(
-        argv,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        cwd=home,
-        env={"HOME": home, "PATH": os.defpath, "LANG": "C", "NO_COLOR": "1"},
-        start_new_session=True,
-    ) as proc:
-        output = bytearray()
-        deadline = time.monotonic() + 5
-        try:
-            with selectors.DefaultSelector() as reader:
-                reader.register(proc.stdout, selectors.EVENT_READ)
-                while reader.select(max(0, deadline - time.monotonic())):
-                    chunk = os.read(proc.stdout.fileno(), 16384)
-                    if not chunk:
-                        if proc.wait(timeout=max(0, deadline - time.monotonic())) == 0:
-                            return output.decode().strip()
-                        break
-                    output.extend(chunk)
-                    if len(output) > 262144 or time.monotonic() >= deadline:
-                        break
-            raise ValueError("Qwen host probe failed or exceeded its bounds.")
-        finally:
-            if proc.returncode is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+from .operator_probe import digest, probe
 
 
 def operations(available=False, reference=False):
@@ -120,7 +80,7 @@ def operations(available=False, reference=False):
                 "transport": transport,
             }
         )
-    for name, reason, probe in (
+    for name, reason, next_probe in (
         (
             "managed-writer",
             "Session identity cannot establish exclusive foreground control.",
@@ -172,7 +132,7 @@ def operations(available=False, reference=False):
             "Verify opt-in turn attribution and deduplication with missing counters kept unknown.",
         ),
     ):
-        rows.append({**record(name, "unavailable", reason), "next_probe": probe})
+        rows.append({**record(name, "unavailable", reason), "next_probe": next_probe})
     return rows
 
 
@@ -213,15 +173,15 @@ def host_report():
         )
         with tempfile.TemporaryDirectory(prefix="harness-host-") as home:
             native = [str(runtime), str(entry)]
-            runtime_version = _probe([str(runtime), "--version"], home)
-            reported = _probe([*native, "--version"], home)
+            runtime_version = probe([str(runtime), "--version"], home)
+            reported = probe([*native, "--version"], home)
             if (
                 not re.fullmatch(r"v\d+\.\d+\.\d+", runtime_version)
                 or not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][\w.-]+)?", reported)
                 or reported != metadata.get("version")
             ):
                 raise ValueError("Version probe disagrees with the selected package or runtime.")
-            help_text = _probe([*native, "--help"], home)
+            help_text = probe([*native, "--help"], home)
             if (
                 "Usage: qwen" not in help_text
                 or "--append-system-prompt " not in help_text

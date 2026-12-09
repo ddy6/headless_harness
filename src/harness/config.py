@@ -10,8 +10,8 @@ from importlib import resources
 from pathlib import Path
 
 _MODEL_FIELDS = ("model", "effort")
-PROVIDERS = ("codex", "qwen")
-PRESETS = ("small-team", "mixed-team")
+PROVIDERS = ("codex", "qwen", "claude")
+PRESETS = ("small-team", "mixed-team", "claude-team")
 _MIXED_CODEX_ASSETS = {"roles/engineer.md", "roles/luna.md", "roles/deep-review.md"}
 _FIXTURE_SOURCE = "bundled-fixture"
 _FIXTURE_MODELS = {
@@ -162,7 +162,7 @@ def _provider(table, label):
     source = f"{label}.provider"
     provider = _text(table["provider"], source)
     if provider not in PROVIDERS:
-        raise ConfigError(f"{source} must be codex or qwen")
+        raise ConfigError(f"{source} must be one of {', '.join(PROVIDERS)}")
     return provider, source
 
 
@@ -308,22 +308,26 @@ def _compile_roles(
                 raise ConfigError(f"{label} must specify a fixed model and effort")
             revs[name] = _fingerprint({"role": role, "instructions": files[instructions]})
 
-    has_qwen_roles = False
+    has_operator_roles = False
     codex_children = set()
     for name, role in roles.items():
         if role["kind"] == "root":
             label = f"roles.{name}"
             raw = definitions[name]
             provider = role.get("provider", "codex")
-            if provider == "qwen":
-                has_qwen_roles = True
+            if provider != "codex":
+                has_operator_roles = True
                 if "effort" in role:
-                    raise ConfigError(f"{label}.effort has no qualified Qwen mapping")
+                    raise ConfigError(
+                        f"{label}.effort has no qualified {provider.capitalize()} mapping"
+                    )
             role.update(_compile_roster(raw, label, defaults, roles, revs, provider=provider))
             if "sibling_wait_transfer" in raw:
                 transfer = raw["sibling_wait_transfer"]
-                if provider == "qwen" and transfer is True:
-                    raise ConfigError(f"{label}.sibling_wait_transfer is unavailable for Qwen")
+                if provider != "codex" and transfer is True:
+                    raise ConfigError(
+                        f"{label}.sibling_wait_transfer is unavailable for {provider.capitalize()}"
+                    )
                 if type(transfer) is not bool or (
                     transfer and not any(name != "reviewer" for name in role["peer_mail_handlers"])
                 ):
@@ -339,7 +343,7 @@ def _compile_roles(
             revs[name] = _fingerprint({"role": role, "instructions": files[assets[name]]})
     if validate_codex:
         for name, role in roles.items():
-            if role["kind"] == "child" and (not has_qwen_roles or name in codex_children):
+            if role["kind"] == "child" and (not has_operator_roles or name in codex_children):
                 label = f"roles.{name}"
                 _validate_pair(
                     role, {key: f"{label}.{key}" for key in _MODEL_FIELDS}, models, source
@@ -384,8 +388,10 @@ def _compile_roster(
         activation = spec.get("activation")
         if activation not in ("startup", "demand"):
             raise ConfigError(f"{slot_path}.activation must be startup or demand")
-        if provider == "qwen" and activation == "startup":
-            raise ConfigError(f"{slot_path} requires a startup child, unavailable for Qwen")
+        if provider != "codex" and activation == "startup":
+            raise ConfigError(
+                f"{slot_path} requires a startup child, unavailable for {provider.capitalize()}"
+            )
         count = _integer(spec.get("count", 1), f"{slot_path}.count")
         slots[name] = slot(child_name, activation, count, f"{slot_path}.role")
 
@@ -396,8 +402,10 @@ def _compile_roster(
     )
     inherited_handlers = defaults["peer_mail_handlers"] if provider == "codex" else []
     handlers = _strings(raw.get("peer_mail_handlers", inherited_handlers), handler_path)
-    if provider == "qwen" and handlers:
-        raise ConfigError(f"{handler_path} requires managed peer mail, unavailable for Qwen")
+    if provider != "codex" and handlers:
+        raise ConfigError(
+            f"{handler_path} requires managed peer mail, unavailable for {provider.capitalize()}"
+        )
     for name in handlers:
         selected = slots.get(name)
         if selected is None:
@@ -461,7 +469,9 @@ def _compile_roots(
             child_count = sum(slot["count"] for slot in role["slots"].values())
         else:
             if "effort" in settings:
-                raise ConfigError(f"{provenance['effort']} has no qualified Qwen mapping")
+                raise ConfigError(
+                    f"{provenance['effort']} has no qualified {provider.capitalize()} mapping"
+                )
             for key in _MODEL_FIELDS:
                 if key not in settings:
                     settings[key], provenance[key] = None, "native-default"
@@ -498,12 +508,12 @@ def _compile_roots(
                     "slot_support": {
                         slot: {
                             "status": "unavailable",
-                            "reason": "Qwen operator launch has no qualified native child slots.",
+                            "reason": f"{provider.capitalize()} operator launch has no qualified native child slots.",
                         }
                         for slot in role["slots"]
                     }
                 }
-                if provider == "qwen"
+                if provider != "codex"
                 else {}
             ),
             **(
@@ -524,8 +534,12 @@ def _routes(manifest: Mapping, roles: Mapping) -> dict:
         targets = _strings(destinations, label)
         if source not in root_roles or any(target not in root_roles for target in targets):
             raise ConfigError(f"{label} must connect root roles")
-        if targets and any(roles[name].get("provider") == "qwen" for name in (source, *targets)):
-            raise ConfigError(f"{label} requires managed peer mail, unavailable for Qwen")
+        for name in (source, *targets):
+            provider = roles[name].get("provider", "codex")
+            if targets and provider != "codex":
+                raise ConfigError(
+                    f"{label} requires managed peer mail, unavailable for {provider.capitalize()}"
+                )
         routes[source] = targets
     return {"by_role": routes}
 
@@ -538,7 +552,7 @@ def compile_config(
     An injected catalog is a mapping of models to efforts, or a table with a
     ``models`` mapping and optional ``source`` and ``max_children``. The latter
     counts native children excluding their parent.
-    A selected Qwen launch may skip validation against the unrelated Codex
+    An operator-only launch may skip validation against the unrelated Codex
     catalog while still checking portable configuration and provider compatibility.
     """
     files = _table(files, "configuration files")
