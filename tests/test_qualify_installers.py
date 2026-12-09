@@ -48,8 +48,8 @@ def wheel(tmp_path, version):
 def test_candidate_pin_failure_stops_before_resolving_tools(
     tmp_path, monkeypatch, capsys, candidate_pin
 ):
-    old = wheel(tmp_path, "0.0.4")
-    new = wheel(tmp_path, "0.0.5")
+    old = wheel(tmp_path, "0.0.5")
+    new = wheel(tmp_path, "0.0.6")
     monkeypatch.setattr(qualification, "PREVIOUS_STABLE_SHA256", qualification.digest(old))
 
     def unexpected(*args, **kwargs):
@@ -66,7 +66,7 @@ def test_candidate_pin_failure_stops_before_resolving_tools(
     )
 
 
-@pytest.mark.parametrize(("old", "new"), [("0.0.1", "0.0.2"), ("0.0.4", "0.0.5")])
+@pytest.mark.parametrize(("old", "new"), [("0.0.1", "0.0.2"), ("0.0.5", "0.0.6")])
 def test_resolves_only_the_verified_release_pair(tmp_path, monkeypatch, capsys, old, new):
     paths = {version: wheel(tmp_path, version) for version in (old, new)}
     expected = {version: qualification.digest(path) for version, path in paths.items()}
@@ -89,7 +89,7 @@ def test_resolves_only_the_verified_release_pair(tmp_path, monkeypatch, capsys, 
 
     monkeypatch.setattr(qualification, "qualify", qualify)
     args = ["--old-wheel", str(paths[old]), "--new-wheel", str(paths[new]), "--installer", "uv"]
-    if new == "0.0.5":
+    if new == "0.0.6":
         monkeypatch.setattr(qualification, "PREVIOUS_STABLE_SHA256", expected[old])
         args += ["--candidate-sha256", expected[new].upper()]
     assert qualification.main(args) == 0

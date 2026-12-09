@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       candidate_sha256:
-        description: "SHA-256 of the independently qualified 0.0.5 wheel for this exact commit"
+        description: "SHA-256 of the independently qualified 0.0.6 wheel for this exact commit"
         required: false
         type: string
 
@@ -85,16 +85,16 @@ jobs:
           set -euo pipefail
           [[ "$CANDIDATE_SHA256" =~ ^[0-9a-f]{64}$ ]]
           python -I -m pip install -r requirements-dev.txt
-          previous="headless_harness-0.0.4-py3-none-any.whl"
+          previous="headless_harness-0.0.5-py3-none-any.whl"
           curl --fail --location --silent --show-error --retry 2 \
-            "https://github.com/ddy6/headless_harness/releases/download/v0.0.4/$previous" \
+            "https://github.com/ddy6/headless_harness/releases/download/v0.0.5/$previous" \
             --output "$RUNNER_TEMP/$previous"
-          python -I scripts/ci.py --stage wheel --release-tag v0.0.5
+          python -I scripts/ci.py --stage wheel --release-tag v0.0.6
           tools="$RUNNER_TEMP/harness-installers/bin"
           "$tools/python" -I scripts/qualify_installers.py \
             --pipx "$tools/pipx" --uv "$tools/uv" \
             --old-wheel "$RUNNER_TEMP/$previous" \
-            --new-wheel dist/v0.0.5/headless_harness-0.0.5-py3-none-any.whl \
+            --new-wheel dist/v0.0.6/headless_harness-0.0.6-py3-none-any.whl \
             --candidate-sha256 "$CANDIDATE_SHA256" \
             --pip-seed-wheel "$RUNNER_TEMP/pip-26.0.1-py3-none-any.whl" \
             --output "$RUNNER_TEMP/candidate-installers.json"

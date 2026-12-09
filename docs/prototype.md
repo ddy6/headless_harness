@@ -1,6 +1,6 @@
 # Historical v0.0.3 CLI prototype
 
-The installation steps below reproduce the original v0.0.3 prototype. For the current CLI, follow the [v0.0.5 installation and support guide](releases/v0.0.5.md).
+The installation steps below reproduce the original v0.0.3 prototype. For the current CLI, follow the [v0.0.6 installation and support guide](releases/v0.0.6.md).
 
 Use macOS or Linux with Python 3.11 or newer and Git with SHA-256 repository support. The terminal self-test uses POSIX pseudo-terminals. For the live launch, install Codex and sign in on the deployment host. The CLI also works with SHA-1 worktrees.
 
