@@ -327,7 +327,7 @@ def prepare_role(files: Mapping[str, str], role: str, as_name: str, *, catalog=N
         role_definition["instructions"] = destination
 
     manifest = {"schema": 1, "team": f"role-{as_name}", "roles": roles}
-    if selected["kind"] == "root":
+    if selected["kind"] == "root" and selected.get("provider", "codex") == "codex":
         manifest["defaults"] = {"reviewer": compiled["defaults"]["reviewer"]}
     portable = _portable_files(manifest, assets)
     pinned = _compile(portable, catalog)[0]["role_revisions"]

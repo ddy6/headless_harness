@@ -184,6 +184,7 @@ def parser() -> argparse.ArgumentParser:
     dashboard.add_argument("--read-only", action="store_true", help="serve status and usage only")
 
     doctor = commands.add_parser("doctor", help="inspect local Codex capabilities")
+    doctor.add_argument("--provider", choices=("codex", "qwen"), help="inspect this CLI host")
     doctor.add_argument(
         "--host", action="store_true", help="inspect the local host and installed binary"
     )
@@ -311,6 +312,12 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
             teams_dashboard.serve(open_browser=args.open, controls=not args.read_only)
             return {}
         return {"teams": teams.inventory()}
+    if (
+        args.command == "doctor"
+        and args.provider
+        and (args.self_test or args.ledger or args.migrate)
+    ):
+        raise ValueError("--provider selects a host check. Run other doctor checks separately.")
     if args.command == "doctor" and args.self_test:
         if args.ledger or args.host or args.migrate:
             raise ValueError("Run doctor --self-test separately from host and ledger checks.")
@@ -338,7 +345,9 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
             }
         }
     if args.command == "doctor" and not args.ledger and not args.migrate:
-        return {"host": host.host_report()}
+        from . import qwen
+
+        return {"host": qwen.host_report() if args.provider == "qwen" else host.host_report()}
     if args.command == "resume" and getattr(args, "managed", False):
         return launch.resume_managed(discover(Path.cwd()), args.alias, prompt=args.prompt)
     if args.command == "resume" and getattr(args, "prompt", None) is not None:
@@ -559,7 +568,7 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
             effort=args.effort,
             managed=args.managed,
             development=args.development,
-            workspace_write=args.workspace_write,
+            workspace_write=args.workspace_write or None,
             delegate_mail=args.delegate_mail,
             graph_work=args.graph,
             graph_mode=args.graph_mode,
@@ -820,6 +829,7 @@ def render(payload: dict, machine: bool) -> None:
             f"{row['alias']}  {row['role']}  {row['phase']}  binding {row['binding']}", file=stream
         )
         print(f"Worktree: {row['worktree']}", file=stream)
+        print(f"Provider: {row['provider']} ({row['provider_source']})", file=stream)
         if row["epoch"] is not None:
             print(f"Generation: {row['epoch']}   Lineage: {row['lineage']}", file=stream)
         if row["model"] or row["effort"]:
@@ -916,6 +926,14 @@ def render(payload: dict, machine: bool) -> None:
         )
     if "host" in payload:
         report = payload["host"]
+        if report.get("provider") == "qwen":
+            print(f"Qwen: {report['cli_version'] or report['launch_problem']}", file=stream)
+            for operation in report["operations"]:
+                print(
+                    f"{operation['operation']}: {operation['status']} ({operation['reason']})",
+                    file=stream,
+                )
+            return
         print(f"Codex: {report.get('cli_version') or 'unavailable'}", file=stream)
         print(f"Bundled models: {len(report.get('models') or {})}", file=stream)
         print("Runtime actors: operator-only   Return: manual   Jobs: session-local", file=stream)

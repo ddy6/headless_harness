@@ -62,6 +62,25 @@ def _bundled_models(cli: str) -> dict[str, list[str]] | None:
     return catalog
 
 
+def codex_build(report):
+    build = {
+        "adapter": "codex-v1",
+        "version": report.get("cli_version"),
+        "platform": platform.platform(),
+        "launcher": report.get("cli_path"),
+    }
+    if build["launcher"]:
+        try:
+            path = Path(build["launcher"]).resolve(strict=True)
+            with path.open("rb") as stream:
+                build.update(
+                    entry=str(path), entry_sha256=hashlib.file_digest(stream, "sha256").hexdigest()
+                )
+        except OSError:
+            pass
+    return build
+
+
 def host_report() -> dict:
     """Read the local CLI interface and bundled catalog without opening a session."""
     executable = shutil.which("codex")

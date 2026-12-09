@@ -88,7 +88,12 @@ def manage(repo, role=None):
     for alias in sorted(team["roots"].keys() | set(view["other_seats"])):
         spec = team["roots"].get(alias)
         inputs = _hidden("alias", alias)
-        if alias in view["fresh_seats"]:
+        if alias in view["fresh_seats"] and spec and spec.get("provider") == "qwen":
+            inputs += (
+                _hidden("access", "operator-controlled")
+                + "<p>Qwen controls terminal access and approvals.</p>"
+            )
+        elif alias in view["fresh_seats"]:
             inputs += (
                 '<label>Workspace access<select name="access" required>'
                 '<option value="read-only" selected>Read-only</option>'

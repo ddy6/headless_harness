@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from harness import config
+from harness import config, portable_toml
 from harness.config import ConfigError, compile_config, preset_files, read_config
 
 
@@ -63,7 +63,127 @@ def test_preset_compiles_declared_roles_routes_and_child_capacity(preset):
         "by_role": {"engineer": ["integrator"], "integrator": ["engineer"]}
     }
     assert compiled["catalog_source"] == "bundled-fixture"
+    assert compiled["digest"] == "b0a9287a1b54f7bda43e8dd1480dd7645705253a038f1a073e62b6ea394fffbe"
+    assert (
+        engine["role_revision"]
+        == "9a50a034b66322c032c8c5f9281933cb9111e9148d2f80b6789888f536cc0f8b"
+    )
+    assert (
+        review["role_revision"]
+        == "d09c84c84d9829f2386f381b8954113d001c077f76ff26ecce6d60ca8df74a10"
+    )
+    assert config.seat_provider(preset, "engine") == ("codex", "legacy-default")
+    assert "provider" not in engine and "provider" not in review
     assert json.loads(json.dumps(compiled)) == compiled
+
+
+def test_mixed_preset_keeps_codex_role_and_resolves_qwen_native_defaults():
+    files = preset_files("mixed-team")
+    compiled = compile_config(files)
+    assert (
+        compiled["roots"]["engine"] == compile_config(preset_files("small-team"))["roots"]["engine"]
+    )
+    assert config.seat_provider(files, "analysis") == ("qwen", "roots.analysis.provider")
+    qwen = compiled["roots"]["analysis"]
+    assert (qwen["provider"], qwen["role"], qwen["model"], qwen["effort"]) == (
+        "qwen",
+        "qwen-operator",
+        None,
+        None,
+    )
+    assert qwen["provenance"] == {
+        "model": "native-default",
+        "effort": "native-default",
+        "provider": "roots.analysis.provider",
+    }
+    assert qwen["slots"] == qwen["slot_support"] == {} and qwen["native_slot_cap"] == 0
+    assert qwen["peer_mail_handlers"] == []
+
+
+def test_models_and_optional_children_are_provider_local():
+    files = preset_files("mixed-team")
+    original = config._manifest(files["team.toml"])
+    original["defaults"].update(model="codex-custom", effort="high")
+    original["roles"]["engineer"].pop("model")
+    original["roles"]["qwen-operator"].update(
+        model="qwen/provider-model",
+        slots={"optional": {"role": "deep-review", "activation": "demand"}},
+    )
+    original["roots"]["analysis"]["model"] = "qwen/seat-model"
+    files["team.toml"] = portable_toml.dumps(original)
+    with pytest.raises(ConfigError, match="codex-custom"):
+        compile_config(files)
+    preview = compile_config(files, validate_codex=False)
+    analysis = preview["roots"]["analysis"]
+    assert analysis["effort"] is None
+    assert (
+        analysis["model"] == "qwen/seat-model"
+        and analysis["provenance"]["model"] == "roots.analysis.model"
+    )
+    assert analysis["slots"]["optional"]["role"] == "deep-review"
+    assert analysis["slot_support"]["optional"]["status"] == "unavailable"
+    assert analysis["native_slot_cap"] == 0
+    launch = compile_config(
+        files, overrides={"analysis": {"model": "host/selected"}}, validate_codex=False
+    )
+    assert launch["roots"]["analysis"]["model"] == "host/selected"
+    assert launch["roots"]["analysis"]["provenance"]["model"] == "overrides.analysis.model"
+    assert launch["roots"]["engine"] == preview["roots"]["engine"]
+
+
+@pytest.mark.parametrize("value", ['""', '"other"', "true"])
+def test_seat_provider_rejects_invalid_explicit_values(value):
+    files = change_manifest(
+        preset_files("mixed-team"), 'provider = "qwen"\nrole', f"provider = {value}\nrole"
+    )
+    with pytest.raises(ConfigError, match=r"roots\.analysis\.provider"):
+        config.seat_provider(files, "analysis")
+    with pytest.raises(ConfigError, match=r"roots\.analysis\.provider"):
+        compile_config(files)
+
+
+@pytest.mark.parametrize(
+    ("target", "replacement", "message"),
+    [
+        ('role = "qwen-operator"', 'role = "engineer"', "selects qwen.*requires codex"),
+        ('provider = "qwen"\nrole', 'provider = "codex"\nrole', "selects codex.*requires qwen"),
+        (
+            'provider = "qwen"\nrole',
+            'provider = "qwen"\neffort = "high"\nrole',
+            "no qualified Qwen mapping",
+        ),
+        (
+            'provider = "qwen"\ninstructions',
+            'provider = "qwen"\neffort = "high"\ninstructions',
+            "no qualified Qwen mapping",
+        ),
+        (
+            'provider = "qwen"\ninstructions',
+            'provider = "qwen"\npeer_mail_handlers = ["reviewer"]\ninstructions',
+            "managed peer mail",
+        ),
+        (
+            "[roots.engine]",
+            '[roles.qwen-operator.slots.required]\nrole = "luna"\nactivation = "startup"\n[roots.engine]',
+            "requires a startup child",
+        ),
+    ],
+)
+def test_qwen_rejects_incompatible_role_or_required_settings(target, replacement, message):
+    files = change_manifest(preset_files("mixed-team"), target, replacement)
+    with pytest.raises(ConfigError, match=message):
+        compile_config(files)
+
+
+def test_qwen_needs_no_codex_roles_and_rejects_effort_override():
+    files = {
+        "team.toml": 'schema = 1\nteam = "qwen-only"\n[roles.operator]\nkind = "root"\n'
+        'provider = "qwen"\ninstructions = "role.md"\n[roots.analysis]\nrole = "operator"\nprovider = "qwen"\n',
+        "role.md": "Work on the operator's question.",
+    }
+    assert compile_config(files, catalog={})["roots"]["analysis"]["model"] is None
+    with pytest.raises(ConfigError, match=r"overrides\.analysis\.effort.*Qwen"):
+        compile_config(files, overrides={"analysis": {"effort": "medium"}})
 
 
 def test_each_field_resolves_independently_and_overrides_stay_on_their_root(preset):

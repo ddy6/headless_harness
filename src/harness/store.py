@@ -340,6 +340,18 @@ def reserve_launch(
                     "SELECT phase FROM launch_intents WHERE lineage=? AND epoch=?",
                     (lineage, expected_epoch),
                 ).fetchone()
+                previous = db.execute(
+                    "SELECT s.spec FROM launch_specs s JOIN launch_intents i ON s.intent=i.id "
+                    "WHERE i.lineage=? AND i.epoch=?",
+                    (lineage, expected_epoch),
+                ).fetchone()
+                prior_provider = (
+                    json.loads(previous["spec"]).get("provider", "codex") if previous else "codex"
+                )
+                if prior_provider != (spec or {}).get("provider", "codex"):
+                    raise StateConflict(
+                        "Changing providers requires a handoff to a distinct lineage."
+                    )
                 if old is None or old["phase"] != "failed":
                     raise StateConflict(
                         f"Seat {alias} already has an owner. Inspect the existing reservation."
@@ -467,6 +479,11 @@ def bind_in_transaction(db, reservation, *, parent, endpoint, policy, children):
     if not db.in_transaction:
         raise StateConflict("Native binding requires a transaction.")
     _owner(db, lineage, epoch)
+    saved = db.execute(
+        "SELECT spec FROM launch_specs WHERE intent=?", (reservation["intent"],)
+    ).fetchone()
+    if saved and json.loads(saved["spec"]).get("provider", "codex") != "codex":
+        raise StateConflict("This provider has no qualified native binding adapter.")
     if db.execute(
         "SELECT 1 FROM child_bindings WHERE child=? UNION ALL SELECT 1 FROM child_slots WHERE child=?",
         (parent, parent),

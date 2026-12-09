@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "headless-harness"
-version = "0.0.4"
+version = "0.0.5.dev1"
 description = "Configure and launch small teams of interactive Codex sessions"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -21,7 +21,7 @@ harness-mcp = "harness.mcp_server:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-harness = ["presets/small-team/team.toml", "presets/small-team/roles/*.md"]
+harness = ["presets/*/team.toml", "presets/*/roles/*.md"]
 
 [tool.ruff]
 target-version = "py311"

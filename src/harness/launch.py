@@ -3,13 +3,14 @@
 import hashlib
 import json
 import os
+import subprocess
 from contextlib import nullcontext
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from . import host, maintenance, store
+from . import host, maintenance, qwen, store
 from .actor import ACTOR_MODE
-from .config import ConfigError, compile_config, compile_portable, read_config
+from .config import ConfigError, compile_config, compile_portable, read_config, seat_provider
 from .discovery import Repository, deployment_for, discover
 
 
@@ -80,8 +81,9 @@ def launch(
     dry_run: bool,
     model: str | None = None,
     effort: str | None = None,
-    managed: bool = False,
-    workspace_write: bool = False,
+    managed: bool | None = False,
+    workspace_write: bool | None = None,
+    operator_access: bool = False,
     development: bool = False,
     delegate_mail: bool = False,
     graph_work: bool = False,
@@ -90,8 +92,29 @@ def launch(
     on_writer=None,
     expected_config=None,
 ) -> dict:
-    if expected_config is not None and not managed:
-        raise ValueError("A confirmed dashboard launch requires managed Codex.")
+    config_dir = repo.worktree / ".harness"
+    files = read_config(config_dir)
+    provider, provider_source = seat_provider(files, alias)
+    is_qwen = provider == "qwen"
+    if managed is None:  # Shared opener chooses the configured topology.
+        managed = not is_qwen
+    if is_qwen and (
+        managed
+        or workspace_write is not None
+        or development
+        or graph_work
+        or graph_mode
+        or delegate_mail
+        or automatic_return
+    ):
+        raise LaunchUnavailable(
+            "Qwen supports operator-controlled access only. Managed settings require Codex."
+        )
+    if expected_config is not None and not managed and not is_qwen:
+        raise ValueError("A confirmed Codex launch requires managed access.")
+    if operator_access and not is_qwen:
+        raise LaunchUnavailable("Operator-controlled access in the opener requires a Qwen seat.")
+    workspace_write = bool(workspace_write)
     if automatic_return and not managed:
         raise ValueError("--automatic-return requires --managed.")
     if graph_mode and (not managed or graph_work):
@@ -106,15 +129,15 @@ def launch(
         raise ValueError("--workspace-write requires --managed.")
     if delegate_mail and not managed:
         raise ValueError("--delegate-mail requires --managed.")
-    config_dir = repo.worktree / ".harness"
-    files = read_config(config_dir)
-    report = host.host_report()
+    report = qwen.host_report() if is_qwen else host.host_report()
     overrides = {
         key: value for key, value in {"model": model, "effort": effort}.items() if value is not None
     }
     models = report.get("models")
     catalog = {"source": "codex-bundled", "models": models} if models else None
-    resolved = compile_config(files, overrides={alias: overrides}, catalog=catalog)
+    resolved = compile_config(
+        files, overrides={alias: overrides}, catalog=catalog, validate_codex=not is_qwen
+    )
     spec = resolved["roots"][alias]
     path = (repo.worktree / spec["worktree"]).resolve(strict=True)
     selected = discover(path)
@@ -140,6 +163,14 @@ def launch(
             for name in names
         },
     }
+    spec["provider"] = provider
+    spec["provider_source"] = provider_source
+    if is_qwen:
+        spec["provider_build"] = report["build"]
+        spec["operations"] = report["operations"]
+        spec["topology"] = "operator-terminal"
+    else:
+        spec["provider_build"] = host.codex_build(report)
     managed_problem = None
     if managed:
         from . import managed as supervisor
@@ -208,14 +239,24 @@ def launch(
             from . import managed_delegation
 
             spec["managed_mail_handlers"] = managed_delegation.profile_names(spec)
-    argv = host.launch_argv(report.get("cli_path") or "/codex", path, spec, role_paths, alias=alias)
+    if is_qwen:
+        instructions = files[resolved["roles"][spec["role"]]["instructions"]]
+        argv = qwen.launch_argv(report["build"], spec["model"], instructions)
+    else:
+        argv = host.launch_argv(
+            report.get("cli_path") or "/codex", path, spec, role_paths, alias=alias
+        )
     existing = None
     if deployment:
         with store.connect(deployment.directory, deployment.id, readonly=True) as db:
             existing = next((row for row in store.seats(db) if row["alias"] == alias), None)
     if dry_run:
-        preview = host.preview_argv(argv)
-        if not report.get("cli_path"):
+        preview = (
+            [*argv[:-1], "--append-system-prompt=<pinned instructions>"]
+            if is_qwen
+            else host.preview_argv(argv)
+        )
+        if not is_qwen and not report.get("cli_path"):
             preview[0] = "codex"
         if managed:
             at = preview.index("--")
@@ -234,7 +275,9 @@ def launch(
             "wake_mode": "guarded-dispatch"
             if automatic_return and not managed_problem
             else "manual",
-            "policy_source": "Local Git transactions, localhost sockets and Codex Auto-review"
+            "policy_source": "Operator-controlled Qwen settings"
+            if is_qwen
+            else "Local Git transactions, localhost sockets and Codex Auto-review"
             if development
             else (
                 "Worktree-scoped Codex profile, on-request approvals (explicit opt-in)"
@@ -270,7 +313,7 @@ def launch(
         )
     if not report["native_launch_available"]:
         raise LaunchUnavailable(
-            f"Interactive Codex is unavailable ({report.get('launch_problem')}). Run harness doctor --host."
+            f"Interactive {provider} is unavailable ({report.get('launch_problem')}). Run harness doctor --provider {provider}."
         )
     if not os.isatty(0) or not os.isatty(1):
         raise LaunchUnavailable("Launch this seat at its own interactive terminal.")
@@ -307,6 +350,7 @@ def launch(
                 != expected_config
             ):
                 raise store.StateConflict("The confirmed launch settings or seat changed.")
+        if expected_config is not None and managed:
             try:
                 current_pin = graph.enrollment(deployment.directory, alias, pin["requested"])
             except graph.GraphConflict as error:
@@ -315,6 +359,7 @@ def launch(
                 raise store.StateConflict(
                     "The confirmed graph enrollment changed. Review the seat again."
                 )
+        if expected_config is not None:
             existing = current
         _materialize(deployment.directory, assets)
         reservation = store.reserve_launch(
@@ -338,12 +383,25 @@ def launch(
     except OSError:
         pass
     try:
-        os.chdir(path)
-        os.execv(argv[0], argv)
+        if is_qwen and on_writer is not None:
+            # Keep the pane worker and its one-use lock until the operator exits.
+            proc = subprocess.Popen(argv, cwd=path)
+        else:
+            os.chdir(path)
+            os.execv(argv[0], argv)
     except OSError as error:
         with store.connect(deployment.directory, deployment.id) as db:
             store.record_exec_failure(db, reservation, error)
-        raise LaunchUnavailable(f"Codex could not start: {error}") from error
+        raise LaunchUnavailable(f"{provider} could not start: {error}") from error
+    if is_qwen and on_writer is not None:
+        with proc:
+            status = proc.wait()
+        return {
+            "provider": provider,
+            "exit_code": status,
+            "binding": "unverified",
+            "message": f"Qwen exited with status {status}. Inspect the original launch with harness status {alias}.",
+        }
     raise RuntimeError("Interactive exec returned unexpectedly.")
 
 
@@ -452,6 +510,11 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
             )
         roots[alias] = {
             "graph_enrollment": requested.get("graph_enrollment"),
+            "provider": requested.get("provider", "codex"),
+            "provider_source": requested.get(
+                "provider_source", requested.get("provenance", {}).get("provider", "legacy-default")
+            ),
+            "provider_build": requested.get("provider_build"),
             "alias": alias,
             "role": requested.get("role"),
             "model": observed.get("model", requested.get("model")),
@@ -472,6 +535,19 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
             "unresolved_effect_count": uncertain.get(current["lineage"], 0) if current else 0,
             "next_action": next_action,
         }
+        if requested.get("provider") == "qwen":
+            roots[alias].update(
+                topology="operator-terminal",
+                native_session={"provider": "qwen", "id": None, "disposition": "unverified"},
+                operations=requested.get("operations", qwen.operations()),
+                requested_model=requested.get("model"),
+                observed_model=None,
+                slot_support=requested.get("slot_support", {}),
+            )
+            if state == "attempted":
+                roots[alias]["next_action"] = (
+                    "Inspect the original Qwen terminal. Native session identity is unverified."
+                )
         if current and requested.get("fork"):
             origin = requested["fork"]
             thread = fork_threads.get(current["lineage"])
@@ -572,6 +648,10 @@ def resume_managed(
         raise store.StateConflict("Register this deployment before resuming a managed seat.")
     with store.connect(deployment.directory, deployment.id, readonly=True) as db:
         row = next((r for r in store.seats(db) if r["alias"] == alias), None)
+    if row and (row["spec"] or {}).get("provider") == "qwen":
+        raise LaunchUnavailable(
+            "Qwen exact resume requires an attested native session and qualified adapter."
+        )
     if expected_generation is not None and (
         row is None
         or (row["lineage"], row["epoch"], row["native_thread"]) != tuple(expected_generation)
@@ -585,6 +665,9 @@ def resume_managed(
     ):
         raise store.StateConflict("This seat has no current managed generation to resume.")
     report = host.host_report()
+    build = (row["spec"] or {}).get("provider_build")
+    if build and build != host.codex_build(report):
+        raise LaunchUnavailable("The pinned Codex build changed. Requalify it before exact resume.")
     problem = managed.availability(report)
     if problem or not os.isatty(0) or not os.isatty(1):
         raise LaunchUnavailable(problem or "Resume this seat at an interactive terminal.")

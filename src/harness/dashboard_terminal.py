@@ -81,6 +81,13 @@ def capabilities():
     if not shutil.which("tmux"):
         return [], "Terminal actions require an installed tmux executable."
     if managed.availability(host.host_report()):
+        from . import qwen
+
+        if shutil.which("qwen") and qwen.host_report()["native_launch_available"]:
+            return [
+                "launch",
+                "reattach",
+            ], "Qwen supports operator-controlled launch. Exact resume is unavailable."
         return ["reattach"], "Fresh launch and resume require a supported managed Codex executable."
     return ["launch", "reattach", "resume"], None
 
@@ -119,9 +126,11 @@ def failure(error, *, after_claim=False):
 
 def describe(repo, alias, *, access=None):
     """Describe the permitted action on the server-resolved Git seat."""
-    if access not in (None, "read-only", "workspace-write"):
+    if access not in (None, "read-only", "workspace-write", "operator-controlled"):
         raise ValueError("Choose read-only or workspace write for this fresh launch.")
     options = {} if access is None else {"workspace_write": access == "workspace-write"}
+    if access == "operator-controlled":
+        options = {"operator_access": True}
     try:
         _require_terminal()
         pin = terminal_open.describe_terminal(repo, alias, options=options)

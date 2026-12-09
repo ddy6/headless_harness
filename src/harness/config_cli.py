@@ -1,7 +1,9 @@
 """Operator command registration and configuration editing."""
 
+import json
+
 from .actor import require_actor
-from .config import compile_portable, read_config
+from .config import PROVIDERS, compile_portable, read_config, seat_provider
 from .discovery import deployment_for, discover
 from .install import InstallConflict
 
@@ -61,10 +63,13 @@ def register(commands, roles, roots, output_flag):
         seat = edit(roots, action)
         if action == "unset":
             seat.add_argument(
-                "fields", choices=["model", "effort", "worktree", "max_children"], nargs="+"
+                "fields",
+                choices=["provider", "model", "effort", "worktree", "max_children"],
+                nargs="+",
             )
         else:
             seat.add_argument("--role", required=action == "add")
+            seat.add_argument("--provider", choices=PROVIDERS, help="CLI adapter for the seat")
             seat.add_argument("--worktree")
             seat.add_argument("--model")
             seat.add_argument("--effort")
@@ -160,4 +165,33 @@ def run(repo, args, *, native=None):
             selected = discover(path)
             if selected.worktree != path or selected.common_dir != repo.common_dir:
                 raise store.StateConflict("Select an existing worktree in the same deployment.")
-    return edits.apply(project, lambda files: edits.modify(files, args), dry_run=args.dry_run)
+
+    provider_edit = args.command == "root" and (
+        args.action == "add"
+        or getattr(args, "provider", None) is not None
+        or "provider" in getattr(args, "fields", ())
+    )
+
+    def transform(files):
+        proposed = edits.modify(files, args)
+        if provider_edit and deploy and not getattr(args, "new_lineage", False):
+            provider, _ = seat_provider(proposed, args.name)
+            with store.connect(deploy.directory, deploy.id, readonly=True) as db:
+                row = db.execute(
+                    """SELECT s.spec FROM lineages l LEFT JOIN launch_intents i
+                    ON i.lineage=l.id AND i.epoch=l.epoch
+                    LEFT JOIN launch_specs s ON s.intent=i.id WHERE l.alias=?
+                    ORDER BY l.rowid DESC LIMIT 1""",
+                    (args.name,),
+                ).fetchone()
+            if row is not None:
+                spec = json.loads(row["spec"] or "{}")
+                if not isinstance(spec, dict) or spec.get("provider", "codex") not in PROVIDERS:
+                    raise InstallConflict("The seat's recorded provider cannot be verified.")
+                if provider != spec.get("provider", "codex"):
+                    raise InstallConflict(
+                        "Changing the recorded provider requires a retired seat and --new-lineage."
+                    )
+        return proposed
+
+    return edits.apply(project, transform, dry_run=args.dry_run)

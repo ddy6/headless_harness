@@ -75,7 +75,11 @@ class Session:
             raise ValueError("Choose an exact deployment and configuration worktree from Teams.")
         if not isinstance(request["seat"], str) or not _SEAT.fullmatch(request["seat"]):
             raise ValueError("Choose a valid seat alias.")
-        if "access" in request and request["access"] not in ("read-only", "workspace-write"):
+        if "access" in request and request["access"] not in (
+            "read-only",
+            "workspace-write",
+            "operator-controlled",
+        ):
             raise ValueError("Choose read-only or workspace write for this fresh launch.")
         if self.host_problem:
             raise dashboard_terminal.TerminalControlError("unavailable", self.host_problem)

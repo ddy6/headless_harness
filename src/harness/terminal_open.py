@@ -27,6 +27,9 @@ _TERMINAL_ENV = ("LC_ALL", "LC_CTYPE", "LANG", "NO_COLOR")
 def register(commands, output_flag):
     parser = commands.add_parser("open", help="open or reattach a managed operator terminal")
     parser.add_argument("alias")
+    parser.add_argument(
+        "--dry-run", action="store_true", help="inspect the saved or configured terminal action"
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--foreground", action="store_true", help="use this interactive terminal")
     mode.add_argument("--detach", action="store_true", help="open without attaching this shell")
@@ -49,6 +52,7 @@ def register(commands, output_flag):
 
 def _options(args):
     options = {
+        "managed": args.managed,
         "model": args.model,
         "effort": args.effort,
         "workspace_write": args.workspace_write,
@@ -65,6 +69,27 @@ def _options(args):
 
 
 def dispatch(args):
+    if args.dry_run:
+        repo = discover(Path.cwd())
+        pin = describe_terminal(
+            repo,
+            args.alias,
+            options=_options(args),
+            operator_preview=True,
+            detached_only=args.detach,
+        )
+        return {
+            "result": {
+                "deployment": pin["deployment"],
+                "alias": args.alias,
+                "action": pin["action"],
+                "generation": pin["generation"],
+                "worktree": pin["target"][0],
+                "settings": pin["settings"],
+                **pin.get("provider_evidence", {}),
+                "dry_run": True,
+            }
+        }
     return open_terminal(
         discover(Path.cwd()),
         args.alias,
@@ -469,6 +494,8 @@ def _prior(deployment, directory, ticket, row, tmux, requested):
                 and _verified_pane(actual, proof, held)
                 and _matches_writer(deployment, row, proof)
             ):
+                if ticket.get("provider", "codex") == "codex" and requested.get("managed"):
+                    requested = {key: value for key, value in requested.items() if key != "managed"}
                 if requested and requested != ticket["options"]:
                     raise store.StateConflict("Use the original seat settings when reattaching.")
                 return tmux, actual
@@ -500,19 +527,46 @@ def _wait_boot(directory, ticket, pane):
     )
 
 
-def _preview_launch(repo, alias, options):
+def _preview_launch(repo, alias, options, *, detached_only):
     from . import launch
 
-    preview = launch.launch(repo, alias, dry_run=True, managed=True, **options)
+    preview = launch.launch(repo, alias, dry_run=True, **{"managed": None, **options})
     if not preview["cli_available"]:
         raise launch.LaunchUnavailable(preview["launch_problem"] or "Managed Codex is unavailable.")
+    if detached_only and preview.get("resolved", {}).get("provider") == "qwen":
+        raise launch.LaunchUnavailable(
+            "Open Qwen in an attached terminal. Reattachment is unverified."
+        )
     return preview
 
 
-def _ticket(deployment, repo, alias, directory, kind, options, row, pin):
+def _ticket(deployment, repo, alias, directory, kind, options, row, pin, *, detached_only=False):
     action = _selection(deployment, row)
-    if action == "launch" and pin is None:
-        _preview_launch(repo, alias, options)
+    provider = "codex"
+    if action == "launch":
+        if pin is None:
+            preview = _preview_launch(repo, alias, options, detached_only=detached_only)
+            provider = preview.get("resolved", {}).get("provider", "codex")
+            if provider == "qwen":
+                from . import launch
+
+                with store.connect(deployment.directory, deployment.id, readonly=True) as db:
+                    history = launch.open_history(db, alias)
+                pin = {
+                    "configuration": launch.open_configuration(
+                        deployment,
+                        Path(preview["worktree"]),
+                        preview["config_digest"],
+                        preview["resolved"],
+                        history,
+                    ),
+                    "target": launch.open_target(Path(preview["worktree"])),
+                    "owner": _owner(row),
+                }
+        else:
+            provider = pin["settings"].get("Provider", "codex")
+    if provider == "codex" and options.get("managed"):
+        options = {key: value for key, value in options.items() if key != "managed"}
     if action == "resume" and options:
         raise store.StateConflict(
             "Resume uses the saved generation settings. Open this seat without launch overrides."
@@ -520,6 +574,7 @@ def _ticket(deployment, repo, alias, directory, kind, options, row, pin):
     token = secrets.token_hex(16)
     ticket = {
         "kind": kind,
+        "provider": provider,
         "action": action,
         "token": token,
         "deployment": deployment.id,
@@ -571,10 +626,13 @@ def _display_settings(spec, observed=None):
     graph = spec.get("graph_enrollment") or {}
     write = spec.get("managed_workspace_write")
     return {
+        **({"Provider": "qwen"} if spec.get("provider") == "qwen" else {}),
         "Role": spec.get("role") or "Unavailable",
         "Model": effective.get("model") or "Unavailable",
         "Effort": effective.get("effort") or "Unavailable",
-        "Workspace access": "workspace-write"
+        "Workspace access": "operator-controlled"
+        if spec.get("provider") == "qwen"
+        else "workspace-write"
         if write is True
         else "read-only"
         if write is False
@@ -584,7 +642,17 @@ def _display_settings(spec, observed=None):
     }
 
 
-def _decision(repo, deployment, alias, directory, current, options):
+def _decision(
+    repo,
+    deployment,
+    alias,
+    directory,
+    current,
+    options,
+    *,
+    operator_preview=False,
+    detached_only=False,
+):
     from . import host, launch, managed
 
     previous, row, history, tmux, pane = current
@@ -600,8 +668,15 @@ def _decision(repo, deployment, alias, directory, current, options):
     if action != "launch" and options:
         raise store.StateConflict("Workspace access can only be chosen for a fresh launch.")
     configuration = None
+    provider_evidence = {}
     if action == "launch":
-        preview = _preview_launch(repo, alias, options)
+        preview = _preview_launch(repo, alias, options, detached_only=detached_only)
+        if (
+            preview["resolved"].get("provider") == "qwen"
+            and not operator_preview
+            and not options.get("operator_access")
+        ):
+            raise launch.LaunchUnavailable("Review operator-controlled Qwen access for this seat.")
         if preview["deployment"] != deployment.id:
             raise store.StateConflict("The configured seat deployment changed.")
         configuration = launch.open_configuration(
@@ -612,7 +687,19 @@ def _decision(repo, deployment, alias, directory, current, options):
             history,
         )
         target = configuration["target"]
-        settings = _display_settings(preview["resolved"])
+        spec = preview["resolved"]
+        if spec.get("provider") == "qwen":
+            provider_evidence = {
+                key: spec[key]
+                for key in (
+                    "provider",
+                    "provider_source",
+                    "provider_build",
+                    "topology",
+                    "operations",
+                )
+            }
+        settings = _display_settings(spec)
         if preview["resolved"].get("managed_development"):
             settings["Workspace access"] = "development"
     else:
@@ -638,6 +725,7 @@ def _decision(repo, deployment, alias, directory, current, options):
         "pane": pane,
         "window": window.get("id") if window else None,
         "configuration": configuration,
+        **({"provider_evidence": provider_evidence} if provider_evidence else {}),
         "settings": settings,
         "options": options,
     }
@@ -738,7 +826,7 @@ def _attach_window(repo, deployment, alias, directory, request):
             _write(directory / "window.json", {**current, "phase": "finished"})
 
 
-def describe_terminal(repo, alias, *, options=None):
+def describe_terminal(repo, alias, *, options=None, operator_preview=False, detached_only=False):
     """Inspect a registered seat without creating an opener or launch receipt."""
     from .launch import LaunchUnavailable
 
@@ -748,8 +836,24 @@ def describe_terminal(repo, alias, *, options=None):
     directory = _paths(deployment, alias, create=False)
     if directory and _locked(directory / "operation.lock"):
         raise store.StateConflict("Another opener already owns this seat operation.")
-    current = _current(deployment, alias, directory, _Tmux(deployment), {}, history=True)
-    return _decision(repo, deployment, alias, directory, current, dict(options or {}))
+    current = _current(
+        deployment,
+        alias,
+        directory,
+        None if operator_preview else _Tmux(deployment),
+        {},
+        history=True,
+    )
+    return _decision(
+        repo,
+        deployment,
+        alias,
+        directory,
+        current,
+        dict(options or {}),
+        operator_preview=operator_preview,
+        detached_only=detached_only,
+    )
 
 
 def open_terminal(
@@ -805,6 +909,7 @@ def open_terminal(
                 options,
                 row,
                 expected,
+                detached_only=detach and show is None,
             )
             if not foreground:
                 pane = tmux.create(repo, alias, ticket)
@@ -929,7 +1034,11 @@ def _run_worker(repo, deployment, alias, directory, token):
             if (expected_config := ticket.get("expected_config")) is not None:
                 options = {**options, "expected_config": expected_config}
             return launch.launch(
-                repo, alias, dry_run=False, managed=True, on_writer=on_writer, **options
+                repo,
+                alias,
+                dry_run=False,
+                on_writer=on_writer,
+                **{"managed": ticket.get("provider", "codex") == "codex", **options},
             )
         finally:
             # Preserve a consumed attempt even when no writer was adopted.

@@ -147,7 +147,9 @@ def test_hello_reports_partial_or_missing_capability(
 
     monkeypatch.setattr(dashboard_terminal, "_require_terminal", require_terminal)
     monkeypatch.setattr(
-        dashboard_terminal.shutil, "which", lambda _: "/fixture/tmux" if tmux else None
+        dashboard_terminal.shutil,
+        "which",
+        lambda name: "/fixture/tmux" if tmux and name == "tmux" else None,
     )
     monkeypatch.setattr(dashboard_terminal.host, "host_report", lambda: {})
     monkeypatch.setattr(

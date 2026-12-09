@@ -10,6 +10,9 @@ from importlib import resources
 from pathlib import Path
 
 _MODEL_FIELDS = ("model", "effort")
+PROVIDERS = ("codex", "qwen")
+PRESETS = ("small-team", "mixed-team")
+_MIXED_CODEX_ASSETS = {"roles/engineer.md", "roles/luna.md", "roles/deep-review.md"}
 _FIXTURE_SOURCE = "bundled-fixture"
 _FIXTURE_MODELS = {
     "gpt-6-luna": ("medium",),
@@ -97,13 +100,18 @@ def _instructions(manifest: Mapping) -> dict[str, str]:
 
 def preset_files(template: str) -> dict[str, str]:
     """Read the built-in preset as portable text files relative to .harness."""
-    if template != "small-team":
-        raise ConfigError(f"unknown template {template!r}. Available template: small-team")
-    bundle = resources.files("harness").joinpath("presets", template)
+    if template not in PRESETS:
+        raise ConfigError(
+            f"unknown template {template!r}. Available templates: {', '.join(PRESETS)}"
+        )
+    bundles = resources.files("harness").joinpath("presets")
 
     def read(name: str) -> str:
+        bundle = (
+            "small-team" if template == "mixed-team" and name in _MIXED_CODEX_ASSETS else template
+        )
         try:
-            return bundle.joinpath(*name.split("/")).read_text(encoding="utf-8")
+            return bundles.joinpath(bundle, *name.split("/")).read_text(encoding="utf-8")
         except (OSError, UnicodeError) as error:
             raise ConfigError(f"could not read preset asset {name!r}: {error}") from error
 
@@ -146,6 +154,30 @@ def _fingerprint(value) -> str:
 
 def _model_fields(table: Mapping, label: str) -> dict[str, str]:
     return {key: _text(table[key], f"{label}.{key}") for key in _MODEL_FIELDS if key in table}
+
+
+def _provider(table, label):
+    if "provider" not in table:
+        return "codex", "legacy-default"
+    source = f"{label}.provider"
+    provider = _text(table["provider"], source)
+    if provider not in PROVIDERS:
+        raise ConfigError(f"{source} must be codex or qwen")
+    return provider, source
+
+
+def _root_selection(raw, label):
+    choice = _table(raw, label, {*_MODEL_FIELDS, "provider", "role", "worktree", "max_children"})
+    return choice, _provider(choice, label)
+
+
+def seat_provider(files, alias):
+    """Resolve a seat's adapter without compiling its models or discovering a host."""
+    manifest = _manifest(files.get("team.toml"))
+    roots = _table(manifest.get("roots", {}), "roots")
+    if alias not in roots:
+        raise ConfigError(f"Unknown seat {alias!r}")
+    return _root_selection(roots[alias], f"roots.{alias}")[1]
 
 
 def _model_catalog(catalog) -> tuple[Mapping, str, int | None]:
@@ -217,7 +249,13 @@ def _defaults(manifest: Mapping) -> dict:
 
 
 def _compile_roles(
-    files: Mapping, manifest: Mapping, defaults: Mapping, models: Mapping, source: str
+    files: Mapping,
+    manifest: Mapping,
+    defaults: Mapping,
+    models: Mapping,
+    source: str,
+    *,
+    validate_codex: bool,
 ) -> tuple[dict, dict]:
     assets = _instructions(manifest)
     definitions = manifest["roles"]
@@ -235,37 +273,57 @@ def _compile_roles(
                 "slots",
                 "peer_mail_handlers",
                 "sibling_wait_transfer",
+                "provider",
             },
         )
         kind = raw.get("kind")
         if kind not in ("root", "child"):
             raise ConfigError(f"{label}.kind must be root or child")
+        if (
+            kind == "child"
+            and {
+                "slots",
+                "peer_mail_handlers",
+                "sibling_wait_transfer",
+                "provider",
+            }
+            & raw.keys()
+        ):
+            raise ConfigError(
+                f"{label} is a child role and cannot define root slots, handlers or providers"
+            )
+        provider, _ = _provider(raw, label)
         if not isinstance(files.get(instructions), str):
             raise ConfigError(f"{label}.instructions needs the text asset {instructions!r}")
         role = {
             "kind": kind,
             "instructions": instructions,
             "duties": _strings(raw.get("duties", []), f"{label}.duties"),
+            **({"provider": provider} if "provider" in raw else {}),
             **_model_fields(raw, label),
         }
         roles[name] = role
         if kind == "child":
-            if {"slots", "peer_mail_handlers", "sibling_wait_transfer"} & raw.keys():
-                raise ConfigError(
-                    f"{label} is a child role and cannot define root slots or handlers"
-                )
             if not all(key in role for key in _MODEL_FIELDS):
                 raise ConfigError(f"{label} must specify a fixed model and effort")
-            _validate_pair(role, {key: f"{label}.{key}" for key in _MODEL_FIELDS}, models, source)
             revs[name] = _fingerprint({"role": role, "instructions": files[instructions]})
 
+    has_qwen_roles = False
+    codex_children = set()
     for name, role in roles.items():
         if role["kind"] == "root":
             label = f"roles.{name}"
             raw = definitions[name]
-            role.update(_compile_roster(raw, label, defaults, roles, revs))
+            provider = role.get("provider", "codex")
+            if provider == "qwen":
+                has_qwen_roles = True
+                if "effort" in role:
+                    raise ConfigError(f"{label}.effort has no qualified Qwen mapping")
+            role.update(_compile_roster(raw, label, defaults, roles, revs, provider=provider))
             if "sibling_wait_transfer" in raw:
                 transfer = raw["sibling_wait_transfer"]
+                if provider == "qwen" and transfer is True:
+                    raise ConfigError(f"{label}.sibling_wait_transfer is unavailable for Qwen")
                 if type(transfer) is not bool or (
                     transfer and not any(name != "reviewer" for name in role["peer_mail_handlers"])
                 ):
@@ -273,15 +331,30 @@ def _compile_roles(
                         f"{label}.sibling_wait_transfer requires a boolean and an eligible sibling when enabled"
                     )
                 role["sibling_wait_transfer"] = transfer
-            for field in _MODEL_FIELDS:
-                if field in defaults:
-                    role.setdefault(field, defaults[field])
+            if provider == "codex":
+                codex_children.update(slot["role"] for slot in role["slots"].values())
+                for field in _MODEL_FIELDS:
+                    if field in defaults:
+                        role.setdefault(field, defaults[field])
             revs[name] = _fingerprint({"role": role, "instructions": files[assets[name]]})
+    if validate_codex:
+        for name, role in roles.items():
+            if role["kind"] == "child" and (not has_qwen_roles or name in codex_children):
+                label = f"roles.{name}"
+                _validate_pair(
+                    role, {key: f"{label}.{key}" for key in _MODEL_FIELDS}, models, source
+                )
     return roles, revs
 
 
 def _compile_roster(
-    raw: Mapping, label: str, defaults: Mapping, roles: Mapping, revisions: Mapping
+    raw: Mapping,
+    label: str,
+    defaults: Mapping,
+    roles: Mapping,
+    revisions: Mapping,
+    *,
+    provider: str,
 ) -> dict:
     def slot(child_name: str, activation: str, count: int, source: str) -> dict:
         child = roles.get(child_name)
@@ -296,17 +369,23 @@ def _compile_roster(
             "role_revision": revisions[child_name],
         }
 
-    slots = {"reviewer": slot(defaults["reviewer"], "startup", 1, "defaults.reviewer")}
+    slots = (
+        {"reviewer": slot(defaults["reviewer"], "startup", 1, "defaults.reviewer")}
+        if provider == "codex"
+        else {}
+    )
     for name, spec in _table(raw.get("slots", {}), f"{label}.slots").items():
         _name(name, f"{label} slot name")
         slot_path = f"{label}.slots.{name}"
-        if name == "reviewer":
+        if name == "reviewer" and provider == "codex":
             raise ConfigError(f"{slot_path} duplicates the implicit reviewer slot")
         spec = _table(spec, slot_path, {"role", "activation", "count"})
         child_name = _name(spec.get("role"), f"{slot_path}.role")
         activation = spec.get("activation")
         if activation not in ("startup", "demand"):
             raise ConfigError(f"{slot_path}.activation must be startup or demand")
+        if provider == "qwen" and activation == "startup":
+            raise ConfigError(f"{slot_path} requires a startup child, unavailable for Qwen")
         count = _integer(spec.get("count", 1), f"{slot_path}.count")
         slots[name] = slot(child_name, activation, count, f"{slot_path}.role")
 
@@ -315,7 +394,10 @@ def _compile_roster(
         if "peer_mail_handlers" in raw
         else "defaults.peer_mail_handlers"
     )
-    handlers = _strings(raw.get("peer_mail_handlers", defaults["peer_mail_handlers"]), handler_path)
+    inherited_handlers = defaults["peer_mail_handlers"] if provider == "codex" else []
+    handlers = _strings(raw.get("peer_mail_handlers", inherited_handlers), handler_path)
+    if provider == "qwen" and handlers:
+        raise ConfigError(f"{handler_path} requires managed peer mail, unavailable for Qwen")
     for name in handlers:
         selected = slots.get(name)
         if selected is None:
@@ -328,45 +410,72 @@ def _compile_roster(
 
 
 def _compile_roots(
-    manifest, roles, revisions, defaults, overrides, models, source, catalog_cap
+    manifest,
+    specs,
+    roles,
+    revisions,
+    defaults,
+    overrides,
+    models,
+    source,
+    catalog_cap,
+    *,
+    validate_codex,
 ) -> dict:
-    specs = _table(manifest.get("roots", {}), "roots")
     overrides = _table(overrides if overrides is not None else {}, "overrides")
     for alias in overrides:
         if alias not in specs:
             raise ConfigError(f"overrides references unknown root {alias!r}")
     roots = {}
-    for alias, raw in specs.items():
+    for alias, (raw, (provider, provider_source)) in specs.items():
         _name(alias, "root alias")
         label = f"roots.{alias}"
-        raw = _table(raw, label, {*_MODEL_FIELDS, "role", "worktree", "max_children"})
         name = _name(raw.get("role"), f"{label}.role")
         role = roles.get(name)
         if role is None or role["kind"] != "root":
             raise ConfigError(f"{label}.role must reference a root role. Got {name!r}")
+        role_provider = role.get("provider", "codex")
+        if role_provider != provider:
+            raise ConfigError(
+                f"{label} selects {provider}, but role {name!r} requires {role_provider}"
+            )
         launch_path = f"overrides.{alias}"
         launch = _table(overrides.get(alias, {}), launch_path, _MODEL_FIELDS)
         settings, provenance = {}, {}
-        for values, prefix in (
-            (defaults, "defaults"),
+        layers = (
             (manifest["roles"][name], f"roles.{name}"),
             (raw, label),
             (launch, launch_path),
-        ):
+        )
+        if provider == "codex":
+            layers = ((defaults, "defaults"), *layers)
+        for values, prefix in layers:
             for key, value in _model_fields(values, prefix).items():
                 settings[key], provenance[key] = value, f"{prefix}.{key}"
-        for key in _MODEL_FIELDS:
-            if key not in settings:
-                raise ConfigError(f"{label} has no resolved {key}")
-        _validate_pair(settings, provenance, models, source)
-        child_count = sum(slot["count"] for slot in role["slots"].values())
+        if provider == "codex":
+            for key in _MODEL_FIELDS:
+                if key not in settings:
+                    raise ConfigError(f"{label} has no resolved {key}")
+            if validate_codex:
+                _validate_pair(settings, provenance, models, source)
+            child_count = sum(slot["count"] for slot in role["slots"].values())
+        else:
+            if "effort" in settings:
+                raise ConfigError(f"{provenance['effort']} has no qualified Qwen mapping")
+            for key in _MODEL_FIELDS:
+                if key not in settings:
+                    settings[key], provenance[key] = None, "native-default"
+            child_count = 0
+        if "provider" in raw:
+            provenance["provider"] = provider_source
         root_cap = (
             _integer(raw["max_children"], f"{label}.max_children", 0)
             if "max_children" in raw
             else None
         )
+        provider_cap = catalog_cap if validate_codex and provider == "codex" else None
         for cap, cap_source in (
-            (catalog_cap, f"{source} max_children"),
+            (provider_cap, f"{source} max_children"),
             (defaults.get("max_children"), "defaults.max_children"),
             (root_cap, f"{label}.max_children"),
         ):
@@ -378,11 +487,25 @@ def _compile_roots(
             "role": name,
             "role_revision": revisions[name],
             "worktree": _text(raw.get("worktree", "."), f"{label}.worktree"),
+            **({"provider": provider} if "provider" in raw else {}),
             **settings,
             "provenance": provenance,
             "slots": deepcopy(role["slots"]),
             "peer_mail_handlers": list(role["peer_mail_handlers"]),
             "native_slot_cap": child_count,
+            **(
+                {
+                    "slot_support": {
+                        slot: {
+                            "status": "unavailable",
+                            "reason": "Qwen operator launch has no qualified native child slots.",
+                        }
+                        for slot in role["slots"]
+                    }
+                }
+                if provider == "qwen"
+                else {}
+            ),
             **(
                 {"sibling_wait_transfer": role["sibling_wait_transfer"]}
                 if "sibling_wait_transfer" in role
@@ -401,24 +524,36 @@ def _routes(manifest: Mapping, roles: Mapping) -> dict:
         targets = _strings(destinations, label)
         if source not in root_roles or any(target not in root_roles for target in targets):
             raise ConfigError(f"{label} must connect root roles")
+        if targets and any(roles[name].get("provider") == "qwen" for name in (source, *targets)):
+            raise ConfigError(f"{label} requires managed peer mail, unavailable for Qwen")
         routes[source] = targets
     return {"by_role": routes}
 
 
-def compile_config(files: Mapping[str, str], *, overrides=None, catalog=None) -> dict:
+def compile_config(
+    files: Mapping[str, str], *, overrides=None, catalog=None, validate_codex=True
+) -> dict:
     """Compile text assets into JSON-compatible settings with per-field provenance.
 
     An injected catalog is a mapping of models to efforts, or a table with a
     ``models`` mapping and optional ``source`` and ``max_children``. The latter
     counts native children excluding their parent.
+    A selected Qwen launch may skip validation against the unrelated Codex
+    catalog while still checking portable configuration and provider compatibility.
     """
     files = _table(files, "configuration files")
     manifest = _manifest(files.get("team.toml"))
     _table(manifest, "team.toml", {"schema", "team", "defaults", "roles", "roots", "routes"})
     team = _text(manifest.get("team"), "team")
+    specs = {
+        alias: _root_selection(raw, f"roots.{alias}")
+        for alias, raw in _table(manifest.get("roots", {}), "roots").items()
+    }
     models, source, catalog_cap = _model_catalog(catalog)
     defaults = _defaults(manifest)
-    roles, revisions = _compile_roles(files, manifest, defaults, models, source)
+    roles, revisions = _compile_roles(
+        files, manifest, defaults, models, source, validate_codex=validate_codex
+    )
     compiled = {
         "schema": 1,
         "team": team,
@@ -427,7 +562,16 @@ def compile_config(files: Mapping[str, str], *, overrides=None, catalog=None) ->
         "role_revisions": revisions,
         "roles": roles,
         "roots": _compile_roots(
-            manifest, roles, revisions, defaults, overrides, models, source, catalog_cap
+            manifest,
+            specs,
+            roles,
+            revisions,
+            defaults,
+            overrides,
+            models,
+            source,
+            catalog_cap,
+            validate_codex=validate_codex,
         ),
         "routes": _routes(manifest, roles),
     }

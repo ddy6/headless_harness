@@ -1,5 +1,14 @@
 # Open a persistent terminal
 
+## Qwen operator seats
+
+Install the `mixed-team` template in a new deployment with `harness init --template mixed-team`. Its `engine` seat uses Codex. Its `analysis` seat selects `provider = "qwen"` and a root role declared compatible with Qwen. Existing templates default to Codex. Use a distinct lineage for a provider handoff.
+
+Run `harness doctor --host --provider qwen --json` to inspect the npm Qwen Code launcher and Node runtime on the terminal PATH. Use `harness launch analysis --dry-run --json` to review the worktree, model source and available operations. Launch with `harness launch analysis` or `harness open analysis --foreground`. Preview the shared opener with `harness open analysis --dry-run --json`. The tmux opener can also start an attached operator terminal. A standalone detached start requires verified reattachment and is unavailable for Qwen. In Teams, review **operator-controlled** access for a fresh Qwen seat. Managed Codex access presets require a Codex seat.
+
+Qwen handles its own sign-in, project trust and permissions. Harness passes the role instructions through the native appended-system-prompt option and leaves the model at its native default unless the configuration or operator selects one. The instructions are arguments of the local process and are redacted in Harness previews. Use `harness status analysis --json` to inspect the saved generation and build. An attempted launch holds its seat while native identity is unverified. Inspect the original terminal after an uncertain exit. Harness currently has no qualified Qwen native binding, exact resume, managed mail, child dispatch, or attributable usage.
+
+
 Run `harness open SEAT` from an initialized project worktree. On a supported managed host, Harness uses tmux to open a fresh seat, attach to its verified terminal, or reconnect its exact disconnected generation. The tmux server belongs to the deployment. Separate Git deployments can open the same seat name independently.
 
 ```sh

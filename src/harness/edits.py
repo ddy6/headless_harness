@@ -253,7 +253,7 @@ def modify(files, args):
             roots[name].update(
                 {
                     k: getattr(args, k)
-                    for k in ("role", "model", "effort", "worktree")
+                    for k in ("role", "provider", "model", "effort", "worktree")
                     if getattr(args, k, None) is not None
                 }
             )
