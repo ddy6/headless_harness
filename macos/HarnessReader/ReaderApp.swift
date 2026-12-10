@@ -18,10 +18,13 @@ final class ReaderDelegate: NSObject, NSApplicationDelegate {
 }
 
 private struct ReaderWindow: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("cliPath") private var path = ""
     @AppStorage("stateHome") private var stateHome = ProcessInfo.processInfo.environment["XDG_STATE_HOME"] ?? ""
     @State private var refresh = UUID()
     @State private var settings = false
+    @FocusState private var focus: WindowFocus?
+    private enum WindowFocus { case chooseCLI, connection, refresh }
     @State private var selection: String?
     @State private var options = DetailOptions()
     @State private var cli: CLI?
@@ -31,37 +34,50 @@ private struct ReaderWindow: View {
     @State private var error: String?
 
     var body: some View {
-        NavigationSplitView {
-            List(selection: Binding<String?>(get: { selection }, set: { select($0) })) {
-                ForEach(inventory?.teams ?? []) { team in
-                    VStack(alignment: .leading) {
-                        Text(team.title)
-                        Text(team.repository).foregroundStyle(.secondary)
-                        Text(team.id).font(.caption2).foregroundStyle(.secondary)
-                    }.tag(team.id)
-                }
-            }.navigationTitle("Teams")
-        } detail: {
-            if path.isEmpty {
-                ContentUnavailableView {
-                    Label("Connect to Harness", systemImage: "terminal")
-                } actions: { Button("Choose CLI") { settings = true } }
-            } else if let error {
-                ContentUnavailableView("Teams unavailable", systemImage: "exclamationmark.circle",
-                                       description: Text(error))
-            } else if let inventory, let cli {
-                if let team = inventory.teams.first(where: { $0.id == selection }) {
-                    TeamDetail(team: team, teams: inventory.teams, cli: cli,
-                               refreshed: inventory.refreshed_at, version: version, options: $options) { receipt in
-                        terminalReceipt = receipt
-                        reload()
+        GeometryReader { bounds in
+            let narrow = bounds.size.width < 780
+            HStack(spacing: 0) {
+                if !narrow {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("Teams", systemImage: "person.2")
+                            .font(.headline).padding(.horizontal, 14).padding(.top, 16)
+                        let teams = inventory?.teams ?? []
+                        List(teams, selection: teamSelection) { team in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(team.repository).font(.headline)
+                                if team.title != team.repository {
+                                    Text(team.title).font(.subheadline).foregroundStyle(.secondary)
+                                }
+                                if team.needsIdentifier(in: teams) {
+                                    Text(team.id).font(.caption.monospaced()).lineLimit(2)
+                                }
+                            }
+                            .padding(.vertical, 4)
+                            .tag(team.id)
+                            .help(team.id)
+                            .accessibilityLabel(team.menuTitle(in: teams))
+                        }
+                        .listStyle(.sidebar)
+                        .accessibilityLabel("Teams")
                     }
-                        .id(DetailKey(id: team.id, refresh: refresh))
-                } else {
-                    ContentUnavailableView(inventory.teams.isEmpty ? "No registered teams" : "Select a team",
-                                           systemImage: "person.2")
+                    .frame(width: 200)
+                    .background(.bar)
+                    Divider()
                 }
-            } else { ProgressView("Reading Teams") }
+                VStack(spacing: 0) {
+                    if narrow, let teams = inventory?.teams, !teams.isEmpty {
+                        Picker("Team", selection: teamSelection) {
+                            ForEach(teams) { team in
+                                Text(team.menuTitle(in: teams)).tag(Optional(team.id))
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16).padding(.vertical, 8)
+                        Divider()
+                    }
+                    detail.frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
         }
         .frame(minWidth: 550, minHeight: 400)
         .safeAreaInset(edge: .bottom) {
@@ -69,18 +85,28 @@ private struct ReaderWindow: View {
                 HStack {
                     Text(terminalReceipt).textSelection(.enabled)
                     Spacer()
-                    Button("Dismiss") { self.terminalReceipt = nil }
+                    Button("Dismiss") {
+                        self.terminalReceipt = nil
+                        focus = .refresh
+                    }
                 }.padding(8)
+            }
+        }
+        .transaction { transaction in
+            if reduceMotion {
+                transaction.animation = nil
+                transaction.disablesAnimations = true
             }
         }
         .navigationSubtitle(version)
         .toolbar {
             Button { reload() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
-                .keyboardShortcut("r").disabled(path.isEmpty)
+                .focused($focus, equals: .refresh).labelStyle(.titleAndIcon).keyboardShortcut("r").disabled(path.isEmpty)
             Button { settings = true } label: { Label("Connection", systemImage: "slider.horizontal.3") }
+                .focused($focus, equals: .connection).labelStyle(.titleAndIcon).keyboardShortcut(",")
         }
-        .sheet(isPresented: $settings) {
-            ConnectionForm(path: path, state: stateHome) { newPath, newState in
+        .sheet(isPresented: $settings, onDismiss: { focus = path.isEmpty ? .chooseCLI : .connection }) {
+            ConnectionForm(path: path, state: stateHome, version: version) { newPath, newState in
                 path = newPath
                 stateHome = newState
                 select(nil)
@@ -109,6 +135,37 @@ private struct ReaderWindow: View {
         }
     }
 
+    private var teamSelection: Binding<String?> {
+        Binding(get: { selection }, set: { id in
+            if let id { select(id) }
+        })
+    }
+
+    @ViewBuilder private var detail: some View {
+        if path.isEmpty {
+            ContentUnavailableView {
+                Label("Connect to Harness", systemImage: "terminal")
+            } actions: {
+                Button("Choose CLI") { settings = true }.focused($focus, equals: .chooseCLI)
+            }
+        } else if let error {
+            ContentUnavailableView("Teams unavailable", systemImage: "exclamationmark.circle",
+                                   description: Text(error))
+        } else if let inventory, let cli {
+            if let team = inventory.teams.first(where: { $0.id == selection }) {
+                TeamDetail(team: team, teams: inventory.teams, cli: cli,
+                           refreshed: inventory.refreshed_at, version: version, options: $options) { receipt in
+                    terminalReceipt = receipt
+                    reload()
+                }
+                    .id(DetailKey(id: team.id, refresh: refresh))
+            } else {
+                ContentUnavailableView(inventory.teams.isEmpty ? "No registered teams" : "Select a team",
+                                       systemImage: "person.2")
+            }
+        } else { ProgressView("Reading Teams") }
+    }
+
     private func select(_ id: String?) {
         guard selection != id else { return }
         selection = id
@@ -129,7 +186,8 @@ private struct DetailKey: Hashable {
     let refresh: UUID
 }
 
-private struct DetailOptions {
+struct DetailOptions {
+    var selectedSeat: SeatIdentity?
     var tab = 0
     var seat: String?
     var compare: String?
@@ -140,111 +198,40 @@ private struct ConnectionForm: View {
     @Environment(\.dismiss) private var dismiss
     @State var path: String
     @State var state: String
+    let version: String
     let apply: (String, String) -> Void
 
     var body: some View {
-        Form {
-            TextField("Installed Harness executable", text: $path)
-            Button("Browse…") {
-                let panel = NSOpenPanel()
-                panel.canChooseDirectories = false
-                if panel.runModal() == .OK, let file = panel.url { path = file.path }
+        VStack(alignment: .leading, spacing: 16) {
+            Label("Connection", systemImage: "slider.horizontal.3").font(.title2.bold())
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Harness executable")
+                    Spacer()
+                    Button("Browse…") {
+                        let panel = NSOpenPanel()
+                        panel.canChooseDirectories = false
+                        if panel.runModal() == .OK, let file = panel.url { path = file.path }
+                    }
+                }
+                TextField("Absolute executable path", text: $path)
+                    .accessibilityLabel("Harness executable")
+                    .help(path.isEmpty ? "Choose an installed Harness executable." : path)
             }
-            TextField("State directory (optional)", text: $state)
-                .help("Leave empty to use the Harness platform default.")
+            VStack(alignment: .leading, spacing: 4) {
+                Text("State directory")
+                TextField("Platform default", text: $state)
+                    .accessibilityLabel("State directory")
+                    .help("Leave empty to use the Harness platform default.")
+            }
+            if !version.isEmpty { ReportField("Connected CLI", value: version) }
+            Divider()
             HStack {
+                Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Connect") { apply(path, state); dismiss() }
                     .keyboardShortcut(.defaultAction).disabled(path.isEmpty)
             }
-        }.padding(24).frame(minWidth: 470)
-    }
-}
-
-private struct TeamDetail: View {
-    let team: Team
-    let teams: [Team]
-    let cli: CLI
-    let refreshed, version: String
-    @Binding var options: DetailOptions
-    let onReceipt: (String) -> Void
-    @State private var terminal: TerminalSelection?
-    @State private var observedAliases: [String] = []
-
-    private var aliases: [String] {
-        var values = Set(team.seats.map(\.alias) + observedAliases)
-        if let current = options.seat { values.insert(current) }
-        return values.sorted()
-    }
-
-    var body: some View {
-        TabView(selection: $options.tab) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text(team.title).font(.title)
-                    Text(team.id).font(.callout.monospaced()).textSelection(.enabled)
-                    ReportField("Coverage", value: team.coverage)
-                    ReportField("Refreshed", value: refreshed)
-                    if let configs = team.configurations, !configs.isEmpty {
-                        Picker("Configuration worktree", selection: $options.configuration) {
-                            ForEach(configs, id: \.key) { config in
-                                Text(config.path).tag(Optional(config.key))
-                            }
-                        }.onAppear {
-                            if !configs.contains(where: { $0.key == options.configuration }) {
-                                options.configuration = configs.first(where: { $0.path == team.worktree })?.key ?? configs.first?.key
-                            }
-                        }
-                    }
-                    if let counts = team.counts {
-                        ForEach(["configured", "roots", "bound", "forks", "retired", "archived"], id: \.self) { key in
-                            ReportField(key.capitalized, value: (counts[key] ?? nil).map(String.init) ?? "Unavailable")
-                        }
-                    }
-                    Divider()
-                    Text("Seats").font(.headline)
-                    ForEach(Array(team.seats.enumerated()), id: \.offset) { _, item in
-                        VStack(alignment: .leading) {
-                            ReportField(item.alias, value: item.status)
-                            if let lineage = item.lineage { Text(lineage).font(.caption.monospaced()) }
-                            if let path = item.worktree { Text(path).font(.caption).foregroundStyle(.secondary) }
-                        }
-                        .accessibilityElement(children: .contain)
-                        if let key = options.configuration, item.configured {
-                            Button("Review terminal for " + item.alias) {
-                                terminal = TerminalSelection(deployment: team.id, key: key, seat: item.alias)
-                            }
-                        }
-                    }
-                }
-                .accessibilityElement(children: .contain)
-                .padding()
-            }.tabItem { Label("Team", systemImage: "person.2") }.tag(0)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    Picker("Usage for", selection: $options.seat) {
-                        Text("All seats").tag(nil as String?)
-                        ForEach(aliases, id: \.self) {
-                            Text($0).tag(Optional($0))
-                        }
-                    }
-                    UsagePanel(cli: cli, deployment: team.id, seat: options.seat) { observedAliases = $0 }
-                        .id(options.seat)
-                    Divider()
-                    Picker("Compare with team", selection: $options.compare) {
-                        Text("None").tag(nil as String?)
-                        ForEach(teams.filter { $0.id != team.id }) {
-                            Text("\($0.title) · \($0.id)").tag(Optional($0.id))
-                        }
-                    }
-                    if let compare = options.compare {
-                        UsagePanel(cli: cli, deployment: compare, seat: nil).id(compare)
-                    }
-                }.padding()
-            }.tabItem { Label("Usage", systemImage: "chart.bar") }.tag(1)
-        }.padding(8)
-        .sheet(item: $terminal) { target in
-            TerminalReview(cli: cli, version: version, target: target, report: onReceipt)
-        }
+        }.padding(20).frame(width: 490)
     }
 }

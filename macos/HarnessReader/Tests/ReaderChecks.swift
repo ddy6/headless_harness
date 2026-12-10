@@ -68,6 +68,9 @@ struct ReaderChecks {
         let inventory = try await cli.inventory()
         try require(inventory.teams.count == 2 && inventory.teams[1].counts == nil, "unavailable row")
         try require(inventory.teams[0].name == inventory.teams[1].name, "same-name teams")
+        let labels = inventory.teams.map { $0.menuTitle(in: inventory.teams) }
+        try require(labels == ["same · one", "same · two"], "duplicate team labels retain deployment identity")
+        try checkSeatIdentities()
         try require(try await cli.version() == "harness 0.0.4.dev26", "version")
         let seat = "past-seat"
         let retained = try await cli.usage(deployment: "one", seat: seat)
@@ -102,6 +105,21 @@ struct ReaderChecks {
         }
         try await checkShutdown(cli, temp: temp)
         print("Reader protocol, bounds, independent reads and process tree cleanup checks passed.")
+    }
+
+    static func checkSeatIdentities() throws {
+        let rows = Data(#"""
+            [
+              {"alias":"build","status":"unknown","bound":false,"configured":true,"fork":false},
+              {"alias":"build","status":"retired","lineage":"past-1","bound":false,"configured":false,"fork":false},
+              {"alias":"build","status":"retired","lineage":"past-2","bound":false,"configured":false,"fork":false},
+              {"alias":"build","status":"unlaunched","role":"engineer","bound":false,"configured":true,"fork":false}
+            ]
+            """#.utf8)
+        let seats = try JSONDecoder().decode([Seat].self, from: rows)
+        try require(Set(seats.prefix(3).map(\.id)).count == 3, "reused alias has distinct selectable rows")
+        try require(seats[0].id == seats[3].id, "a role or status update preserves selection")
+        try require(seats[0].role == nil && seats[3].role == "engineer", "only reported roles are displayed")
     }
 
     static func checkTimeoutAndCancellation(_ cli: CLI, temp: URL) async throws {

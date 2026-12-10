@@ -18,7 +18,11 @@ private struct AccessibilityChecks {
     }
 
     static func run(_ args: [String]) throws {
-        if args == ["--self-test"] { try checkGroupingDetection(); return }
+        if args == ["--self-test"] {
+            try checkWindowSelection()
+            try checkGroupingDetection()
+            return
+        }
         guard args.count == 3, ["team", "usage"].contains(args[1]), isatty(STDIN_FILENO) == 0 else {
             throw CheckFailure("Usage: AccessibilityChecks APP team|usage DEPLOYMENT < matching-cli-report.json")
         }
@@ -44,21 +48,57 @@ private struct AccessibilityChecks {
         _ = AXUIElementSetMessagingTimeout(root, 0.5)
 
         let deadline = ContinuousClock.now + .seconds(5)
-        var missing = ["A visible Harness Teams window"]
+        let windowRequirement = "A standard, nonminimized Harness Teams main or focused window"
+        var missing = [windowRequirement]
         repeat {
-            let windows: [AXUIElement] = attribute(root, kAXWindowsAttribute) ?? []
-            let visibleWindows = windows.filter { (attribute($0, kAXMinimizedAttribute) as Bool?) != true }
-            if visibleWindows.count == 1, let window = visibleWindows.first {
+            if let window = readerWindow(of: root, pid: app.processIdentifier) {
                 let snapshot = try inspect(window, expected: expected, deadline: ContinuousClock.now + .seconds(2))
                 missing = expected.missing(from: snapshot)
                 if missing.isEmpty {
                     print("PASS \(args[1]) · \(expected.rows.count) labeled rows · \(expected.controls.count) disclosures · UTC refresh")
                     return
                 }
-            }
+            } else { missing = [windowRequirement] }
             Thread.sleep(forTimeInterval: 0.1)
         } while ContinuousClock.now < deadline
         throw CheckFailure("Missing from the selected window:\n  " + missing.joined(separator: "\n  "))
+    }
+
+    static func checkWindowSelection() throws {
+        let appPID: pid_t = 123
+        let reader = WindowIdentity(pid: appPID, role: kAXWindowRole, subrole: kAXStandardWindowSubrole,
+                                    minimized: false, title: "Harness Teams – harness 0.0.6.dev2")
+        var dialog = reader
+        dialog.subrole = kAXDialogSubrole
+        for windows in [[dialog, reader], [reader, dialog]] {
+            let readerIndex = windows.firstIndex { $0.subrole == kAXStandardWindowSubrole }!
+            let dialogIndex = 1 - readerIndex
+            func select(main: Int?, focused: Int?) -> Int? {
+                selectReaderWindow(lookup: { key in
+                    switch key {
+                    case kAXMainWindowAttribute: return main
+                    case kAXFocusedWindowAttribute: return focused
+                    default: return nil
+                    }
+                }, matching: { windows[$0].isReader(for: appPID) })
+            }
+            guard select(main: readerIndex, focused: dialogIndex) == readerIndex,
+                  select(main: dialogIndex, focused: readerIndex) == readerIndex,
+                  select(main: nil, focused: readerIndex) == readerIndex,
+                  select(main: dialogIndex, focused: dialogIndex) == nil,
+                  select(main: nil, focused: nil) == nil else {
+                throw CheckFailure("The window selector failed with an auxiliary dialog.")
+            }
+        }
+        var minimized = reader
+        minimized.minimized = true
+        var unrelated = reader
+        unrelated.title = "Settings"
+        guard !reader.isReader(for: appPID + 1), !minimized.isReader(for: appPID),
+              !unrelated.isReader(for: appPID) else {
+            throw CheckFailure("The window selector accepted a foreign, minimized or unrelated window.")
+        }
+        print("PASS main and focused reader window selection with an auxiliary dialog")
     }
 
     static func checkGroupingDetection() throws {
@@ -82,7 +122,37 @@ private struct AccessibilityChecks {
         guard expected.missing(from: separate).count == 1 else {
             throw CheckFailure("The predicate accepted a missing duplicate label.")
         }
-        print("PASS grouping predicate · grouped/nameless values rejected · separate labels and counts verified")
+        let header = Expectations(rows: [], controls: ["Team details"], deployment: "disposable",
+                                  worktrees: ["/Orchard"])
+        separate.addStatic(["Configuration path: /Orchard"])
+        separate.allLabels.formUnion(["Team details", "Configuration worktree", "/Orchard"])
+        guard header.missing(from: separate).count == 2 else {
+            throw CheckFailure("Summary text satisfied an interactive Team control.")
+        }
+        separate.controls.insert("Team details")
+        for value in ["/Orchard", "Orchard"] {
+            separate.worktreePicker = WorktreeSelection(value: value, help: "/Orchard")
+            guard header.missing(from: separate).isEmpty else {
+                throw CheckFailure("The picker and expanded configuration should agree for \(value).")
+            }
+        }
+        for help in [nil, "/Harbor", "/other/Orchard"] as [String?] {
+            separate.worktreePicker = WorktreeSelection(value: "Orchard", help: help)
+            guard !header.missing(from: separate).isEmpty else {
+                throw CheckFailure("The picker leaf was accepted without matching path evidence.")
+            }
+        }
+        let sameLeaf = WorktreeSelection(value: "Orchard", help: "/a/Orchard")
+        guard sameLeaf.path(in: ["/a/Orchard", "/b/Orchard"]) == nil else {
+            throw CheckFailure("The picker accepted an ambiguous menu title.")
+        }
+        separate.worktreePicker = WorktreeSelection(value: "/Orchard", help: nil)
+        separate.staticLabels.removeValue(forKey: "Configuration path: /Orchard")
+        separate.addStatic(["Configuration path: /Harbor"])
+        guard !header.missing(from: separate).isEmpty else {
+            throw CheckFailure("The expanded path did not match the picker.")
+        }
+        print("PASS separate labels, counts, Team disclosure and selected worktree control predicates")
     }
 }
 
@@ -93,10 +163,27 @@ private struct CheckFailure: Error, CustomStringConvertible {
 
 private struct DesktopUnavailable: Error { let message: String }
 
+private struct WorktreeSelection {
+    let value: String
+    let help: String?
+
+    func path(in worktrees: Set<String>) -> String? {
+        if worktrees.contains(value) {
+            return help == nil || help == value ? value : nil
+        }
+        guard let help, worktrees.contains(help) else { return nil }
+        // The native menu uses a leaf title only when that title is unique.
+        let matches = worktrees.filter { URL(fileURLWithPath: $0).lastPathComponent == value }
+        return matches == [help] ? help : nil
+    }
+}
+
 private struct SeenLabels {
     var staticLabels: [String: Int] = [:]
     var allLabels: Set<String> = []
     var controls: Set<String> = []
+    var worktreePicker: WorktreeSelection?
+    var seatRowValues: Set<String> = []
 
     mutating func addStatic(_ labels: Set<String>) {
         for label in labels { staticLabels[label, default: 0] += 1 }
@@ -107,11 +194,16 @@ private struct Expectations {
     let rows: [String]
     let controls: Set<String>
     let deployment: String
+    let worktrees: Set<String>
+    let seatLabels: Set<String>
 
-    init(rows: [String], controls: Set<String> = [], deployment: String) {
+    init(rows: [String], controls: Set<String> = [], deployment: String,
+         worktrees: Set<String> = [], seatLabels: Set<String> = []) {
         self.rows = rows
         self.controls = controls
         self.deployment = deployment
+        self.worktrees = worktrees
+        self.seatLabels = seatLabels
     }
 
     init(report: Data, mode: String, deployment: String) throws {
@@ -130,8 +222,10 @@ private struct Expectations {
             let keys = ["configured", "roots", "bound", "forks", "retired", "archived"]
             let rows = ["Coverage: \(team.coverage)"] + keys.map { key in
                 "\(key.capitalized): \((counts[key] ?? nil).map(String.init) ?? "Unavailable")"
-            } + team.seats.map { "\($0.alias): \($0.status)" }
-            self.init(rows: rows, deployment: deployment)
+            } + ["Deployment ID: \(deployment)"]
+            self.init(rows: rows, controls: ["Team details"], deployment: deployment,
+                      worktrees: Set((team.configurations ?? []).map(\.path)),
+                      seatLabels: Set(team.seats.map { normalize("\($0.alias): \($0.status)") }))
         } else {
             let result = try decoder.decode(UsageResponse.self, from: report)
             guard result.deployment == deployment, result.usage.schema == 1 else {
@@ -180,7 +274,20 @@ private struct Expectations {
             return found < needed ? "AXStaticText \(label) (\(found)/\(needed))" : nil
         }
         missing += Set(controls.map(normalize)).subtracting(observed.controls).sorted().map { "Disclosure control \($0)" }
-        if !observed.allLabels.contains(deployment) && observed.staticLabels[deployment] == nil {
+        for seat in seatLabels.sorted() where !observed.seatRowValues.contains(seat) && observed.staticLabels[seat] == nil {
+            missing.append("Seat and state \(seat)")
+        }
+        if !worktrees.isEmpty {
+            if let path = observed.worktreePicker?.path(in: worktrees) {
+                if observed.staticLabels[normalize("Configuration path: \(path)")] == nil {
+                    missing.append("Expanded configuration path matching the picker")
+                }
+            } else {
+                missing.append("Operable Configuration worktree picker with its selected path")
+            }
+        }
+        if !observed.allLabels.contains(deployment) && observed.staticLabels[deployment] == nil
+            && observed.staticLabels[normalize("Deployment ID: \(deployment)")] == nil {
             missing.append("Deployment ID \(deployment)")
         }
         if !observed.staticLabels.keys.contains(where: isRefreshLabel) {
@@ -194,6 +301,44 @@ private func attribute<T>(_ element: AXUIElement, _ name: String) -> T? {
     var value: CFTypeRef?
     guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
     return value as? T
+}
+
+private struct WindowIdentity {
+    let pid: pid_t
+    let role: String?
+    var subrole: String?
+    var minimized: Bool?
+    var title: String?
+
+    func isReader(for expectedPID: pid_t) -> Bool {
+        guard pid == expectedPID, role == kAXWindowRole, subrole == kAXStandardWindowSubrole,
+              minimized == false, let title else { return false }
+        return title == "Harness Teams" || title.hasPrefix("Harness Teams – ")
+    }
+}
+
+private func selectReaderWindow<Window>(lookup: (String) -> Window?,
+                                        matching isReader: (Window) -> Bool) -> Window? {
+    for key in [kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
+        if let window = lookup(key), isReader(window) { return window }
+    }
+    return nil
+}
+
+private func readerWindow(of root: AXUIElement, pid: pid_t) -> AXUIElement? {
+    selectReaderWindow(lookup: { key -> AXUIElement? in
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(root, key as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return (value as! AXUIElement)
+    }, matching: { window in
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(window, &owner) == .success else { return false }
+        return WindowIdentity(pid: owner, role: attribute(window, kAXRoleAttribute),
+                              subrole: attribute(window, kAXSubroleAttribute),
+                              minimized: attribute(window, kAXMinimizedAttribute),
+                              title: attribute(window, kAXTitleAttribute)).isReader(for: pid)
+    })
 }
 
 private func inspect(_ root: AXUIElement, expected: Expectations, deadline: ContinuousClock.Instant) throws -> SeenLabels {
@@ -212,13 +357,24 @@ private func inspect(_ root: AXUIElement, expected: Expectations, deadline: Cont
             .compactMap { attribute(node, $0) as String? }.map(normalize))
         result.allLabels.formUnion(labels)
         if role == kAXStaticTextRole { result.addStatic(labels) }
+        if role == kAXRowRole, let value: String = attribute(node, kAXValueAttribute),
+           let first = value.split(whereSeparator: \.isNewline).first {
+            result.seatRowValues.insert(normalize(String(first)))
+        }
         let namedControls = labels.intersection(controls)
-        if !namedControls.isEmpty {
+        let picker = (role == kAXPopUpButtonRole || role == kAXMenuButtonRole)
+            && labels.contains("Configuration worktree")
+        if !namedControls.isEmpty || picker {
             var actions: CFArray?
             _ = AXUIElementCopyActionNames(node, &actions)
             let names = actions as? [String] ?? []
-            if role == kAXDisclosureTriangleRole || names.contains(kAXPressAction)
-                || names.contains("AXExpand") || names.contains("AXCollapse") {
+            if picker && (names.contains(kAXPressAction) || names.contains(kAXShowMenuAction)),
+               (attribute(node, kAXEnabledAttribute) as Bool?) == true,
+               let value: String = attribute(node, kAXValueAttribute) {
+                result.worktreePicker = WorktreeSelection(value: value, help: attribute(node, kAXHelpAttribute))
+            }
+            if role == kAXDisclosureTriangleRole || names.contains("AXExpand") || names.contains("AXCollapse")
+                || (role == kAXButtonRole && names.contains(kAXPressAction)) {
                 result.controls.formUnion(namedControls)
             }
         }

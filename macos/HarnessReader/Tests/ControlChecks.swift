@@ -13,22 +13,39 @@ struct ControlChecks {
         let helper = try TerminalControl(cli: cli)
         defer { helper.close() }
         try await helper.connect(version: "harness fixture")
-        let target = try await helper.preview(deployment: "one", key: "linked", seat: "engine", write: false)
+        let target = try await helper.preview(deployment: "one", key: "linked", seat: "engine", access: .readOnly)
         let receipt = try await helper.confirm(target)
         try check(receipt.state == "window_requested" && receipt.proposal.role == "engineer", "Wrong terminal receipt.")
         let repeatReceipt = try await helper.confirm(target)
         try check(repeatReceipt.message == receipt.message, "Duplicate receipt changed.")
+        for provider in ["claude", "qwen"] {
+            let proposal = try await helper.preview(deployment: provider, key: "linked", seat: "engine",
+                                                    access: .operatorControlled)
+            try check(proposal.proposal.access == "operator-controlled" && proposal.proposal.provider == provider,
+                      "Operator preview lost provider or access.")
+        }
+        for mismatch in ["missing-provider", "wrong-access"] {
+            do {
+                _ = try await helper.preview(deployment: mismatch, key: "linked", seat: "engine",
+                                             access: .operatorControlled)
+            } catch { continue }
+            throw ReaderError("Accepted mismatched operator preview.")
+        }
+        let managedClaude = try? await helper.preview(deployment: "claude", key: "linked", seat: "engine",
+                                                     access: .workspaceWrite)
+        try check(managedClaude == nil, "Accepted managed workspace-write for an operator provider.")
         for broken in ["foreign", "oversize", "eof"] {
             let client = try TerminalControl(cli: cli)
             defer { client.close() }
             try await client.connect(version: "harness fixture")
             do {
-                _ = try await client.preview(deployment: broken, key: "linked", seat: "engine", write: true)
+                _ = try await client.preview(deployment: broken, key: "linked", seat: "engine", access: .workspaceWrite)
             } catch { continue }
             throw ReaderError("Accepted \(broken) preview.")
         }
         for phase in ["hello", "preview-terminal", "confirm"] {
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let scratch = ProcessInfo.processInfo.environment["TMPDIR"].map { URL(fileURLWithPath: $0) }
+            let directory = (scratch ?? FileManager.default.temporaryDirectory).appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: directory) }
             try Data(phase.utf8).write(to: directory.appendingPathComponent("hold"))
@@ -37,7 +54,7 @@ struct ControlChecks {
             defer { gone.close() }
             let pending = Task {
                 try await gone.connect(version: "harness fixture")
-                let p = try await gone.preview(deployment: "one", key: "linked", seat: "engine", write: false)
+                let p = try await gone.preview(deployment: "one", key: "linked", seat: "engine", access: .readOnly)
                 _ = try await gone.confirm(p)
             }
             let deadline = ContinuousClock.now + .seconds(4)
@@ -50,7 +67,7 @@ struct ControlChecks {
             if case .success = await pending.result { throw ReaderError("Closed helper completed \(phase).") }
             try check(start.duration(to: .now) < .seconds(2), "Helper outlived window close during \(phase).")
         }
-        print("Passed control handshake, preview/receipt identity, repeat, bounds, EOF and close during hello, preview and confirm.")
+        print("Passed control handshake, provider/access matching, preview/receipt identity, repeat, bounds, EOF and close during hello, preview and confirm.")
     }
 
     static func fixture() throws {
@@ -77,12 +94,17 @@ struct ControlChecks {
                     FileHandle.standardOutput.write(Data(repeating: 32, count: 65537))
                     return
                 }
-                let proposal: [String: Any] = [
+                var proposal: [String: Any] = [
                     "deployment": deployment == "foreign" ? "other" : deployment,
                     "team": "local", "seat": "engine", "worktree_key": "linked",
                     "configuration_worktree": "/source", "target_worktree": "/repo", "action": "launch",
                     "role": "engineer", "access": q["access"] ?? "read-only", "generation": ["state": "new"]
                 ]
+                if ["claude", "qwen"].contains(deployment) { proposal["provider"] = deployment }
+                if deployment == "wrong-access" {
+                    proposal["provider"] = "claude"
+                    proposal["access"] = "workspace-write"
+                }
                 saved = proposal
                 result = ["proposal": proposal, "ticket": "session-only", "expires_in_seconds": 120]
             case "confirm":

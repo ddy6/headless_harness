@@ -37,30 +37,47 @@ private struct UsageSummary: View {
     var usage: Usage { report.usage }
 
     var body: some View {
-        Text(report.deployment).font(.caption.monospaced()).textSelection(.enabled)
-        ReportField("Refreshed", value: report.refreshed_at)
-        ReportField("Collection", value: usage.enabled ? "Enabled" : "Disabled")
-        ReportField("Retention", value: "\(usage.retention_days) days")
-        ReportField("Observed threads", value: "\(usage.coverage.threads)")
-        ReportField("Baseline intervals", value: "\(usage.coverage.baseline_intervals)")
-        ReportField("Counter gaps", value: "\(usage.coverage.counter_gaps)")
-        if usage.coverage.threads == 0 {
-            Text("No thread observations in this period.").foregroundStyle(.secondary)
-        } else {
-            counters("Root tokens", usage.totals.root)
-            counters("Child tokens", usage.totals.child)
-        }
-        Text("Observed time").font(.headline)
-        timing(usage.timing.summary)
-        ForEach(usage.timing.days.keys.sorted(by: >), id: \.self) { date in
-            if let day = usage.timing.days[date] {
-                DisclosureGroup("\(date) UTC") { timing(day) }
+        VStack(alignment: .leading, spacing: 10) {
+            if usage.coverage.threads == 0 {
+                Text("No thread observations in this period.").foregroundStyle(.secondary)
+            } else {
+                counters("Root tokens", usage.totals.root)
+                counters("Child tokens", usage.totals.child)
+            }
+            Divider()
+            ReportField("Collection", value: usage.enabled ? "Enabled" : "Disabled")
+            DisclosureGroup("Coverage and retention") {
+                VStack(alignment: .leading, spacing: 6) {
+                    ReportField("Retention", value: "\(usage.retention_days) days")
+                    ReportField("Coverage", value: usage.coverage_mode)
+                    ReportField("Observed threads", value: "\(usage.coverage.threads)")
+                    ReportField("Baseline intervals", value: "\(usage.coverage.baseline_intervals)")
+                    ReportField("Counter gaps", value: "\(usage.coverage.counter_gaps)")
+                }.padding(.vertical, 4)
+            }
+            DisclosureGroup("Report identity and refresh") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(report.deployment).font(.callout.monospaced()).textSelection(.enabled)
+                    ReportField("Refreshed", value: report.refreshed_at)
+                }.padding(.vertical, 4)
+            }
+            DisclosureGroup("Observed time") {
+                VStack(alignment: .leading, spacing: 6) {
+                    timing(usage.timing.summary)
+                    ForEach(usage.timing.days.keys.sorted(by: >), id: \.self) { date in
+                        if let day = usage.timing.days[date] {
+                            DisclosureGroup("\(date) UTC") { timing(day) }
+                        }
+                    }
+                }.padding(.vertical, 4)
             }
         }
+        .accessibilityElement(children: .contain)
     }
 
     private func counters(_ title: String, _ values: TokenCounts) -> some View {
         DisclosureGroup("\(title) · \(values.totalTokens.formatted())") {
+            ReportField("Total", value: values.totalTokens.formatted())
             ReportField("Input", value: values.inputTokens.formatted())
             ReportField("Cached input (subset)", value: values.cachedInputTokens.formatted())
             ReportField("Cache write input", value: values.cacheWriteInputTokens.formatted())

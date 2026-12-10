@@ -33,6 +33,7 @@
       000000000000000000000066 /* Reports.swift */,
       000000000000000000000067 /* ReportField.swift */,
       000000000000000000000068 /* ReaderApp.swift */,
+      00000000000000000000006C /* TeamWorkspace.swift */,
       000000000000000000000069 /* UsagePanel.swift */,
       00000000000000000000006A /* TerminalControl.swift */,
       00000000000000000000006B /* TerminalReview.swift */,
@@ -46,6 +47,7 @@
       0000000000000000000000CA /* Reports.swift in Sources */,
       0000000000000000000000CB /* ReportField.swift in Sources */,
       0000000000000000000000CC /* ReaderApp.swift in Sources */,
+      0000000000000000000000D0 /* TeamWorkspace.swift in Sources */,
       0000000000000000000000CD /* UsagePanel.swift in Sources */,
       0000000000000000000000CE /* TerminalControl.swift in Sources */,
       0000000000000000000000CF /* TerminalReview.swift in Sources */,
@@ -59,7 +61,9 @@
     000000000000000000000067 /* ReportField.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReportField.swift; sourceTree = "<group>"; };
     0000000000000000000000CB /* ReportField.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000067; };
     000000000000000000000068 /* ReaderApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderApp.swift; sourceTree = "<group>"; };
+    00000000000000000000006C /* TeamWorkspace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeamWorkspace.swift; sourceTree = "<group>"; };
     0000000000000000000000CC /* ReaderApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000068; };
+    0000000000000000000000D0 /* TeamWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000006C; };
     000000000000000000000069 /* UsagePanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UsagePanel.swift; sourceTree = "<group>"; };
     0000000000000000000000CD /* UsagePanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000069; };
     00000000000000000000006A /* TerminalControl.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalControl.swift; sourceTree = "<group>"; };
@@ -79,11 +83,14 @@
       PRODUCT_BUNDLE_IDENTIFIER = org.headless-harness.teams;
       PRODUCT_NAME = "Harness Teams";
     }; };
-    00000000000000000000000C = {isa = XCBuildConfiguration; name = Release; buildSettings = { ALWAYS_SEARCH_USER_PATHS = NO; MACOSX_DEPLOYMENT_TARGET = 14.0; SDKROOT = macosx; SWIFT_VERSION = 6.0; SWIFT_OPTIMIZATION_LEVEL = "-O"; }; };
+    00000000000000000000000C = {isa = XCBuildConfiguration; name = Release; buildSettings = { ALWAYS_SEARCH_USER_PATHS = NO; MACOSX_DEPLOYMENT_TARGET = 14.0; SDKROOT = macosx; SWIFT_VERSION = 6.0; SWIFT_OPTIMIZATION_LEVEL = "-Osize"; }; };
     00000000000000000000000E = {isa = XCBuildConfiguration; name = Release; buildSettings = {
       CODE_SIGN_IDENTITY = "-";
       CODE_SIGN_STYLE = Manual;
       ENABLE_APP_SANDBOX = NO;
+      DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+      DEPLOYMENT_POSTPROCESSING = YES;
+      STRIP_INSTALLED_PRODUCT = YES;
       EXECUTABLE_NAME = HarnessReader;
       GENERATE_INFOPLIST_FILE = NO;
       INFOPLIST_FILE = Info.plist;

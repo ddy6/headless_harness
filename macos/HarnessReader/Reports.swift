@@ -16,10 +16,22 @@ struct Inventory: Decodable {
 
 struct Configuration: Decodable { let key, path: String }
 
-struct Seat: Decodable {
-    let alias, status: String
+struct SeatIdentity: Hashable {
+    let alias: String
     let lineage, worktree: String?
+    let configured: Bool
+}
+
+struct Seat: Decodable, Identifiable {
+    let alias, status: String
+    let lineage, worktree, role: String?
+    let archived: Bool?
+    let epoch: Int?
+    let reason: String?
     let bound, fork, configured: Bool
+    var id: SeatIdentity {
+        SeatIdentity(alias: alias, lineage: lineage, worktree: worktree, configured: configured)
+    }
 }
 
 struct Team: Decodable, Identifiable {
@@ -30,6 +42,18 @@ struct Team: Decodable, Identifiable {
     let seats: [Seat]
     var id: String { deployment }
     var title: String { name ?? repository }
+
+    func needsIdentifier(in teams: [Team]) -> Bool {
+        teams.contains { $0.id != id && $0.repository == repository && $0.title == title }
+    }
+
+    func menuTitle(in teams: [Team]) -> String {
+        let label = name == nil || name == repository ? repository : "\(repository) · \(title)"
+        if needsIdentifier(in: teams) {
+            return "\(label) · \(id)"
+        }
+        return label
+    }
 }
 
 struct UsageResponse: Decodable {

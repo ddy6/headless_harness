@@ -1,6 +1,21 @@
 import Darwin
 import Foundation
 
+enum LaunchAccess: String {
+    case readOnly = "read-only"
+    case workspaceWrite = "workspace-write"
+    case operatorControlled = "operator-controlled"
+
+    func accepts(_ proposal: TerminalProposal) -> Bool {
+        guard proposal.action == "launch" else { return self == .readOnly }
+        guard proposal.access == rawValue else { return false }
+        switch self {
+        case .operatorControlled: return proposal.provider == "qwen" || proposal.provider == "claude"
+        case .readOnly, .workspaceWrite: return proposal.provider == nil || proposal.provider == "codex"
+        }
+    }
+}
+
 struct TerminalGeneration: Decodable, Equatable {
     let state: String
     let lineage, thread: String?
@@ -10,7 +25,7 @@ struct TerminalGeneration: Decodable, Equatable {
 struct TerminalProposal: Decodable, Equatable {
     let deployment, team, seat, worktree_key: String
     let configuration_worktree, target_worktree, action: String
-    let role, model, effort, access, graph_enrollment, graph_revision: String?
+    let provider, role, model, effort, access, graph_enrollment, graph_revision: String?
     let generation: TerminalGeneration
     let previous_generation: TerminalGeneration?
 }
@@ -142,15 +157,15 @@ actor TerminalControl {
         guard !actions.isEmpty else { throw ReaderError(hello.reason ?? "Terminal controls are unavailable on this host.") }
     }
 
-    func preview(deployment: String, key: String, seat: String, write: Bool) throws -> TerminalPreview {
+    func preview(deployment: String, key: String, seat: String, access: LaunchAccess) throws -> TerminalPreview {
         var fields = ["deployment": deployment, "worktree_key": key, "seat": seat]
-        if write { fields["access"] = "workspace-write" }
+        // An omitted option lets the CLI select reattach/resume with the original access.
+        if access != .readOnly { fields["access"] = access.rawValue }
         let reply: TerminalPreview = try exchange("preview-terminal", fields)
         let p = reply.proposal
         guard !reply.ticket.isEmpty, (1...120).contains(reply.expires_in_seconds),
               p.deployment == deployment, p.worktree_key == key, p.seat == seat,
-              actions.contains(p.action), !write || p.action == "launch",
-              p.action != "launch" || p.access == (write ? "workspace-write" : "read-only") else {
+              actions.contains(p.action), access.accepts(p) else {
             throw ReaderError("The terminal preview did not match the selected seat or access.")
         }
         return reply

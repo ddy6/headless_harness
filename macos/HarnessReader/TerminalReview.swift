@@ -9,49 +9,66 @@ struct TerminalReview: View {
     let cli: CLI
     let version: String
     let target: TerminalSelection
+    let reviewed: (TerminalProposal) -> Void
     let report: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var session: TerminalControl?
     @State private var preview: TerminalPreview?
-    @State private var writeAccess = false
+    @State private var access = LaunchAccess.readOnly
+    @State private var negotiated = false
     @State private var confirming = false
     @State private var error: String?
     @State private var expired = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Review terminal action").font(.title2)
+            Label("Review terminal action", systemImage: "terminal")
+                .font(.headline).foregroundStyle(.secondary)
             if let error {
-                Text(error).foregroundStyle(.secondary)
+                Text(error).textSelection(.enabled)
+                if negotiated { accessPicker }
+                Spacer()
             } else if let p = preview?.proposal {
+                Text("\(p.action.capitalized) \(p.seat)").font(.title2.bold())
+                    .accessibilityAddTraits(.isHeader)
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 7) {
-                        ReportField("Action", value: p.action.capitalized)
+                    VStack(alignment: .leading, spacing: 10) {
                         ReportField("Team", value: p.team)
                         ReportField("Deployment", value: p.deployment)
-                        ReportField("Seat", value: p.seat)
                         ReportField("Configuration", value: p.configuration_worktree)
                         ReportField("Target worktree", value: p.target_worktree)
+                        Divider()
+                        if let provider = p.provider { ReportField("Provider", value: provider) }
                         ReportField("Role", value: p.role ?? "Unavailable")
-                        ReportField("Model", value: p.model ?? "Unavailable")
-                        ReportField("Effort", value: p.effort ?? "Unavailable")
-                        ReportField("Access", value: p.access ?? "Unavailable")
                         ReportField("Generation", value: generation(p.generation))
                         if let old = p.previous_generation {
                             ReportField("Previous generation", value: generation(old))
                         }
-                        ReportField("Graph enrollment", value: p.graph_enrollment ?? "Unavailable")
-                        ReportField("Graph revision", value: p.graph_revision ?? "Unavailable")
+                        DisclosureGroup("Model and graph details") {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ReportField("Model", value: p.model ?? "Unavailable")
+                                ReportField("Effort", value: p.effort ?? "Unavailable")
+                                ReportField("Graph enrollment", value: p.graph_enrollment ?? "Unavailable")
+                                ReportField("Graph revision", value: p.graph_revision ?? "Unavailable")
+                            }.padding(.vertical, 4)
+                        }
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if p.action == "launch" {
-                    Toggle("Request workspace write", isOn: $writeAccess)
-                        .disabled(confirming)
+                    accessPicker
+                    if p.access == LaunchAccess.operatorControlled.rawValue {
+                        Text("Sign-in, project trust and tool permissions are handled in the provider terminal.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                } else {
+                    ReportField("Saved access", value: p.access ?? "Unavailable")
                 }
                 if expired { Text("Preview expired. Close and review again.") }
             } else { ProgressView("Checking terminal availability") }
+            Divider()
             HStack {
+                Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(confirming)
                 if let preview, let session, !expired, error == nil {
                     Button("Confirm \(preview.proposal.action)") {
@@ -70,14 +87,15 @@ struct TerminalReview: View {
                             dismiss()
                         }
                     }.disabled(confirming || (preview.proposal.action == "launch" &&
-                        (preview.proposal.access == "workspace-write") != writeAccess))
+                        preview.proposal.access != access.rawValue))
                 }
             }
         }
-        .padding(20).frame(minWidth: 450, idealWidth: 550, minHeight: 220, maxHeight: 640)
+        .padding(20).frame(width: 500, height: 420)
         .interactiveDismissDisabled(confirming)
-        .task(id: writeAccess) {
-            let requestedWrite = writeAccess
+        .task(id: access) {
+            let requested = access
+            negotiated = false
             session?.close()
             session = nil
             preview = nil
@@ -87,11 +105,14 @@ struct TerminalReview: View {
                 let connection = try TerminalControl(cli: cli)
                 session = connection
                 try await connection.connect(version: version)
+                try Task.checkCancellation()
+                negotiated = true
                 let result = try await connection.preview(deployment: target.deployment, key: target.key,
-                                                          seat: target.seat, write: requestedWrite)
+                                                          seat: target.seat, access: requested)
                 try Task.checkCancellation()
                 guard session === connection else { return }
                 preview = result
+                reviewed(result.proposal)
                 try await Task.sleep(for: .seconds(result.expires_in_seconds))
                 expired = true
             } catch {
@@ -101,6 +122,19 @@ struct TerminalReview: View {
             }
         }
         .onDisappear { session?.close() }
+    }
+
+    private var accessPicker: some View {
+        Picker("Launch access", selection: Binding(get: { access }, set: { selection in
+            guard selection != access, !confirming else { return }
+            session?.close()
+            preview = nil
+            access = selection
+        })) {
+            Text("Read-only").tag(LaunchAccess.readOnly)
+            Text("Workspace write").tag(LaunchAccess.workspaceWrite)
+            Text("Operator-controlled").tag(LaunchAccess.operatorControlled)
+        }.disabled(confirming)
     }
 
     private func generation(_ g: TerminalGeneration) -> String {

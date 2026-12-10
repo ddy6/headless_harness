@@ -11,9 +11,15 @@ struct ReportField: View {
     }
 
     var body: some View {
-        LabeledContent(name, value: value)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(Text(verbatim: "\(name): \(value)"))
-            .accessibilityAddTraits(.isStaticText)
+        LabeledContent {
+            Text(verbatim: value)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+        } label: {
+            Text(verbatim: name)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: "\(name): \(value)"))
+        .accessibilityAddTraits(.isStaticText)
     }
 }
