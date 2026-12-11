@@ -23,6 +23,8 @@ struct SeatIdentity: Hashable {
 }
 
 struct Seat: Decodable, Identifiable {
+    struct ConnectedBuilds: Decodable { let summary: String }
+    var connected_builds: ConnectedBuilds? = nil
     let alias, status: String
     let lineage, worktree, role: String?
     let archived: Bool?

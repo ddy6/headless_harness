@@ -86,6 +86,88 @@ def test_global_inventory_healthy_partial_and_linked(tmp_path, monkeypatch, caps
     assert snapshot()[other.id]["counts"] is None and snapshot()[dep.id]["counts"]["roots"] == 3
 
 
+def test_connected_codex_builds_are_passive_and_generation_scoped(tmp_path, monkeypatch, capsys):
+    from harness import host
+
+    path = tmp_path / "project"
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    dep, _ = project(path, monkeypatch, capsys)
+    endpoint = "managed-mail:/tmp/harness-mail-fixture/inbox"
+    old = {"version": "0.174.0", "entry_sha256": "a" * 64}
+    new = {"version": "0.175.0", "entry_sha256": "b" * 64}
+    spec = {
+        "model": "root-model",
+        "effort": "high",
+        "worktree": str(path),
+        "role": "engineer",
+        "provider": "codex",
+        "provider_build": old,
+        "slots": {},
+    }
+    with store.connect(dep.directory, dep.id) as db:
+        seat = store.reserve_launch(
+            db,
+            "engine",
+            expected_epoch=0,
+            config_digest="fixture",
+            role_revision="role",
+            worktree=str(path),
+            spec=spec,
+        )
+        store.launch_attempt(db, seat)
+        store.commit_binding(
+            db,
+            seat,
+            parent="thread",
+            endpoint=endpoint,
+            policy={"profile": ":read-only"},
+            children=[],
+        )
+    answered = True
+    monkeypatch.setattr(
+        presence, "connected", lambda observed, proof: observed == endpoint and answered
+    )
+    monkeypatch.setattr(host, "installed_build", lambda: new)
+
+    def read_both():
+        assert main(["status", "engine", "--json"]) == 0
+        status = json.loads(capsys.readouterr().out)["seat"]
+        (team,) = teams.inventory()["teams"]
+        (entry,) = [item for item in team["seats"] if item["alias"] == "engine"]
+        assert entry.get("connected_builds") == status.get("connected_builds")
+        return entry.get("connected_builds")
+
+    def admitted(build, addr, thread="thread"):
+        with store.connect(dep.directory, dep.id) as db, store.transaction(db):
+            store.event(
+                db,
+                "codex-writer-admitted",
+                seat["lineage"],
+                seat["epoch"],
+                {"build": build, "thread": thread, "endpoint": addr},
+            )
+
+    assert read_both()["running_version"] == "Unknown"
+    admitted(old, endpoint + "-obsolete")
+    assert read_both()["upgrade_deferred"] is None
+    admitted(old, endpoint, "other-thread")
+    assert read_both()["running_sha256"] is None
+    admitted(old, endpoint)
+    before = read_both()
+    assert before["upgrade_deferred"] and before["running_sha256"] == old["entry_sha256"]
+    assert before["installed_sha256"] == new["entry_sha256"]
+    assert before["summary"] in teams_dashboard.render(teams.inventory())
+    assert main(["status", "engine"]) == 0
+    assert before["summary"] in capsys.readouterr().out
+    answered = False
+    assert read_both() is None
+    answered = True
+    admitted(new, endpoint)
+    assert read_both()["upgrade_deferred"] is False
+    monkeypatch.setattr(host, "installed_build", lambda: None)
+    assert read_both()["upgrade_deferred"] is None
+
+
 def test_owner_private_presence_requires_exact_generation():
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="harness-mail-") as folder:
         path = Path(folder) / "presence"

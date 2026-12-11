@@ -316,6 +316,10 @@ class WaitEnrollment:
         spec = box.spec
         profile = spec["managed_wait_reviewer"]
         original = [r for r in getattr(box, "startup_children", ()) if r["slot"] == "reviewer"]
+        if box.previous is not None and len(original) != 1:
+            raise store.StateConflict(
+                "The original enrolled reviewer has no unique startup receipt."
+            )
         observations = (
             box.transport.ready_participants(original)
             if original

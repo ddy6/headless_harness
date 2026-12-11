@@ -13,6 +13,18 @@ def proof(deployment, alias, lineage, epoch, thread, worktree):
     return hashlib.sha256(json.dumps(identity, ensure_ascii=True).encode()).hexdigest().encode()
 
 
+def writer_connected(deployment, row):
+    expected = proof(
+        deployment,
+        row["alias"],
+        row["lineage"],
+        row["epoch"],
+        row["native_thread"],
+        row["worktree"],
+    )
+    return connected(row["endpoint"], expected)
+
+
 def answer(listener, mailbox):
     connection, _ = listener.accept()
     with connection:

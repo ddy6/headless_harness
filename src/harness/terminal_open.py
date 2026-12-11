@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from . import store
+from . import host, store
 from .discovery import deployment_for, discover
 from .launch import OPERATOR_ADAPTERS
 
@@ -744,15 +744,8 @@ def _decision(
     else:
         if action == "reattach" and (row["spec"] or {}).get("provider", "codex") == "codex":
             with store.connect(deployment.directory, deployment.id, readonly=True) as db:
-                latest = db.execute(
-                    "SELECT detail FROM events WHERE lineage=? AND epoch=? AND kind='codex-writer-admitted' ORDER BY seq DESC LIMIT 1",
-                    (row["lineage"], row["epoch"]),
-                ).fetchone()
-            running = (
-                json.loads(latest["detail"])["build"]
-                if latest
-                else (row["spec"] or {}).get("provider_build")
-            )
+                admitted = store.writer_admission(db, row["lineage"], row["epoch"])
+            running = host.admitted_build(row, admitted)
         if action == "resume":
             candidate, fallback, reason = launch.resume_hosts(deployment, row)
         target = _bound_target(repo, row)

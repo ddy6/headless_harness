@@ -668,6 +668,8 @@ def render(payload: dict, machine: bool) -> None:
                 print(
                     f"  {seat['alias']:<18} {seat['status']}  {seat['worktree'] or ''}", file=stream
                 )
+                if builds := seat.get("connected_builds"):
+                    print(f"    Codex: {builds['summary']}", file=stream)
     if "usage" in payload:
         usage_report = payload["usage"]
         enabled = usage_report.get("enabled") is True
@@ -822,6 +824,8 @@ def render(payload: dict, machine: bool) -> None:
                 f"{name:<12} {root['role']}  {root['phase']}  binding {root['binding']}",
                 file=stream,
             )
+            if builds := root.get("connected_builds"):
+                print(f"  Codex: {builds['summary']}", file=stream)
             if "workspace_access" in root:
                 print(
                     f"  Workspace access: {root['workspace_access']} ({root['workspace_policy']})",
@@ -835,6 +839,8 @@ def render(payload: dict, machine: bool) -> None:
         )
         print(f"Worktree: {row['worktree']}", file=stream)
         print(f"Provider: {row['provider']} ({row['provider_source']})", file=stream)
+        if builds := row.get("connected_builds"):
+            print(f"Codex: {builds['summary']}", file=stream)
         if row["epoch"] is not None:
             print(f"Generation: {row['epoch']}   Lineage: {row['lineage']}", file=stream)
         if row["model"] or row["effort"]:

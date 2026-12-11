@@ -548,6 +548,15 @@ def bind_child_in_transaction(db, lineage, epoch, parent, child):
     db.executemany("INSERT INTO child_duties VALUES(?,?)", [(child["child"], d) for d in duties])
 
 
+def writer_admission(db, lineage, epoch):
+    row = db.execute(
+        """SELECT detail FROM events WHERE lineage=? AND epoch=? AND kind='codex-writer-admitted'
+        ORDER BY seq DESC LIMIT 1""",
+        (lineage, epoch),
+    ).fetchone()
+    return json.loads(row["detail"]) if row else {}
+
+
 def seats(db) -> list[dict]:
     rows = db.execute("""SELECT l.alias,l.id AS lineage,l.epoch,g.phase,g.native_thread,
         g.config_digest,g.role_revision,g.worktree,g.endpoint,g.policy,i.phase AS launch_state,s.spec,s.cli_version

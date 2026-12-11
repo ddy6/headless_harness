@@ -703,6 +703,10 @@ def verify_legacy_children(
             view = check_policy(native, ident, root, slot, policy)
             if guarded:
                 require(policy == readonly, "read-only enrolled WAIT reviewer")
+                require(
+                    direct[ident].get("agentRole") == spec["managed_wait_reviewer"],
+                    "original enrolled reviewer profile",
+                )
             observations.append(
                 {
                     "slot": name,
@@ -714,6 +718,18 @@ def verify_legacy_children(
                     "ready": ready_kind,
                     "permission_profile": view["activePermissionProfile"]["id"],
                     "role_revision": slot["role_revision"],
+                    **(
+                        {
+                            "child": ident,
+                            "profile": direct[ident]["agentRole"],
+                            "task_path": spawn.task_path,
+                            "model": view["model"],
+                            "effort": view["reasoningEffort"],
+                            "approval_policy": view["approvalPolicy"],
+                        }
+                        if guarded
+                        else {}
+                    ),
                 }
             )
     for child, name in owners.items():

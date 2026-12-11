@@ -18,6 +18,8 @@ From a registered worktree, use `harness root list --retired` or `harness root l
 
 **Connected** means the original managed supervisor answered during this refresh with the identity of the bound generation. Detaching tmux preserves that connection. **Disconnected** means the managed supervisor recorded its disconnect. A previously bound root on an older pilot can show **connection unconfirmed** until it resumes on a version that supports this check. **Launch unresolved** includes attempted operator-only launches. Those seats may be open in their original terminals. **Awaiting verification** counts unresolved launches, unconfirmed connections and unknown seats.
 
+For a connected Codex seat, `harness status SEAT`, the Teams dashboard and the macOS app’s seat details show the running and installed versions. A deferred update takes effect at a compatible cold reconnect. An unknown comparison means the writer admission or installed build could not be verified. You can read this status while the original terminal client is attached.
+
 Opening the page leaves usage recording at its existing setting. Status checks run on page requests and do not submit Codex turns. Each team card links to its worktree controls. The CLI also supports terminal operations through `harness open`.
 
 The **Graph** section on each card and team page shows the current task, its assigned seat, and its delivery or review state. Refresh to see a correction return to the builder or the coordinator close the plan. **Awaiting turn completion** means a root reported an outcome and its native turn is still pending. For a blocked graph, run `harness graph status` in that team's worktree to inspect the underlying receipt. Graph files and receipts stay in the deployment's private state.

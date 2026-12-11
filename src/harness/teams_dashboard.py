@@ -88,6 +88,8 @@ def _seat_row(seat, preview):
 
     alias = escape(seat["alias"]) + (" (fork)" if seat["fork"] else "")
     status = _LABELS[seat["status"]]
+    if builds := seat.get("connected_builds"):
+        status += f"<small>{escape(builds['summary'])}</small>"
     if "lineage" in seat:
         alias += f"<small><code>{escape(seat['lineage'])}</code> · epoch {escape(str(seat['epoch']))}</small>"
         if seat["archived"]:

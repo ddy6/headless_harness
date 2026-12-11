@@ -5,10 +5,11 @@ import json
 import os
 import subprocess
 from contextlib import nullcontext
+from functools import cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from . import host, maintenance, store
+from . import host, maintenance, presence, store
 from .actor import ACTOR_MODE
 from .config import (
     OPERATOR_ADAPTERS,
@@ -455,6 +456,8 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
     writer_builds = {}
     observed_children = {}
     family_progress = {}
+    connected_builds = {}
+    installed_build = cache(host.installed_build)
     if deploy:
         with store.connect(deploy.directory, deploy.id, readonly=True) as db:
             if seat is None:
@@ -467,12 +470,19 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
             }
             rows = {r["alias"]: r for r in store.seats(db)}
             for row in rows.values():
-                writer = db.execute(
-                    "SELECT detail FROM events WHERE lineage=? AND epoch=? AND kind='codex-writer-admitted' ORDER BY seq DESC LIMIT 1",
-                    (row["lineage"], row["epoch"]),
-                ).fetchone()
-                if writer:
-                    admitted = json.loads(writer["detail"])
+                admitted = store.writer_admission(db, row["lineage"], row["epoch"])
+                if (
+                    recover_status
+                    and seat in (None, row["alias"])
+                    and row["phase"] == "active"
+                    and row["native_thread"]
+                    and (row["spec"] or {}).get("provider", "codex") == "codex"
+                    and presence.writer_connected(deploy.id, row)
+                ):
+                    connected_builds[row["alias"]] = host.connected_builds(
+                        row, admitted, installed_build()
+                    )
+                if admitted:
                     writer_builds[row["alias"]] = admitted["build"]
                     if admitted.get("thread") == row.get("native_thread"):
                         observed_children[row["alias"]] = admitted.get(
@@ -565,6 +575,7 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
                 "provider_source", requested.get("provenance", {}).get("provider", "legacy-default")
             ),
             "provider_build": requested.get("provider_build"),
+            **({"connected_builds": connected_builds[alias]} if alias in connected_builds else {}),
             **({"last_writer_build": writer_builds[alias]} if alias in writer_builds else {}),
             "alias": alias,
             "role": requested.get("role"),

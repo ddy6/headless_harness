@@ -533,7 +533,21 @@ def test_legacy_startup_requires_native_spawn_and_completed_original_child_reply
     with pytest.raises(ManagedTransportError, match="original READY"):
         observe()
     answer["text"] = "READY"
-    assert observe()[0]["ready"] == "exact"
+    with pytest.raises(ManagedTransportError, match="original enrolled reviewer profile"):
+        observe()
+    family.inventory[0]["agentRole"] = spec["managed_wait_reviewer"]
+    (receipt,) = observe()
+    assert receipt["ready"] == "exact"
+    assert (receipt["child"], receipt["profile"], receipt["task_path"]) == (
+        family.child,
+        "native-reviewer",
+        "/root/reviewer",
+    )
+    assert (receipt["model"], receipt["effort"], receipt["approval_policy"]) == (
+        family.slot["model"],
+        family.slot["effort"],
+        "on-request",
+    )
     del spec["managed_wait_reviewer"]
     for text in ("Not ready.", "readying", "The assignment requests READY", "Ready?"):
         answer["text"] = text
@@ -565,6 +579,7 @@ def test_legacy_startup_requires_native_spawn_and_completed_original_child_reply
     ("case", "refusal"),
     [
         ("legacy-idle", None),
+        ("enrolled-reviewer", None),
         ("legacy-active", "idle original reviewer"),
         ("extra-active", "accounted original direct-child inventory"),
         ("empty-local-extra-idle", "accounted original direct-child inventory"),
@@ -598,6 +613,12 @@ def test_historical_session_admission(case, refusal, historical_family, tmp_path
         directory.mkdir(parents=True, mode=0o700)
         (directory / (role + ".md")).write_text(role)
         spec["instruction_digests"][role] = store.fingerprint(role)
+    if case == "enrolled-reviewer":
+        from harness.managed_delegation import profile_names
+
+        spec["managed_wait_reviewer"] = profile_names(spec, names=("reviewer",))["reviewer"]
+        family.inventory[0]["agentRole"] = spec["managed_wait_reviewer"]
+        family.answer["text"] = "READY"
     if case == "empty-family":
         family.inventory.clear()
     if case in ("legacy-active", "unknown-status"):
@@ -720,6 +741,21 @@ def test_historical_session_admission(case, refusal, historical_family, tmp_path
             }
         )
         native.on_admitted(owner.thread, str(uuid4()))
+        if case == "enrolled-reviewer":
+            box = on_started.__self__
+            with pytest.raises(store.StateConflict, match="has not reported READY"):
+                box.job_returns.prepare(
+                    owner, str(uuid4()), {"action": "prepare", "due_in_seconds": 1}
+                )
+            (prior,) = native.ready_participants.call_args.args
+            (receipt,) = prior
+            assert receipt["parent"] == owner.thread and receipt["child"] == family.child
+            assert receipt["profile"] == spec["managed_wait_reviewer"]
+            assert (receipt["spawn_turn"], receipt["spawn_item"], receipt["boot_turn"]) == (
+                family.turn,
+                family.item,
+                family.first,
+            )
         return 0
 
     native.run_new_tui = open_terminal
@@ -747,7 +783,9 @@ def test_historical_session_admission(case, refusal, historical_family, tmp_path
             connect()
         assert boundaries == []
     else:
-        assert connect()["wake_mode"] == "manual"
+        assert connect()["wake_mode"] == (
+            "guarded-dispatch" if case == "enrolled-reviewer" else "manual"
+        )
         assert sorted(boundaries) == ["listener", "terminal", "writer"]
     assert reads and ownership() == before
     with store.connect(dep.directory, dep.id, readonly=True) as db:

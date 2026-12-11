@@ -382,20 +382,56 @@ def preview_argv(argv: list[str]) -> list[str]:
     return [*argv[:-1], "<advisory startup packet>"]
 
 
+def installed_build():
+    try:
+        report = host_report()
+        return codex_build(report) if report["native_launch_available"] else None
+    except (OSError, ValueError):
+        return None
+
+
+def _deferred(running, installed):
+    if not (
+        running and installed and running.get("entry_sha256") and installed.get("entry_sha256")
+    ):
+        return None
+    return running["entry_sha256"] != installed["entry_sha256"]
+
+
 def installed_comparison(running):
     """Informational only. A new installation cannot invalidate an attached writer."""
     if not running:
         return {}
-    try:
-        report = host_report()
-        installed = codex_build(report) if report["native_launch_available"] else None
-    except (OSError, ValueError):
-        installed = None
+    installed = installed_build()
+    return {"installed_build": installed, "upgrade_deferred": _deferred(running, installed)}
+
+
+def admitted_build(row, admitted):
+    if (
+        admitted.get("thread") == row["native_thread"]
+        and admitted.get("endpoint") == row["endpoint"]
+        and row["endpoint"]
+    ):
+        return admitted.get("build")
+    return None
+
+
+def connected_builds(row, admitted, installed):
+    """Describe the admission joined to the endpoint that answered presence."""
+    running = admitted_build(row, admitted)
+    deferred = _deferred(running, installed)
+    disposition = (
+        "Unknown"
+        if deferred is None
+        else ("Deferred until cold reconnect" if deferred else "Current")
+    )
+    running_version = (running or {}).get("version") or "Unknown"
+    installed_version = (installed or {}).get("version") or "Unknown"
     return {
-        "installed_build": installed,
-        "upgrade_deferred": bool(
-            installed
-            and running.get("entry_sha256")
-            and running["entry_sha256"] != installed.get("entry_sha256")
-        ),
+        "running_version": running_version,
+        "running_sha256": (running or {}).get("entry_sha256"),
+        "installed_version": installed_version,
+        "installed_sha256": (installed or {}).get("entry_sha256"),
+        "upgrade_deferred": deferred,
+        "summary": f"Running {running_version} · Installed {installed_version} · {disposition}",
     }

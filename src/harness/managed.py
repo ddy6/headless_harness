@@ -256,7 +256,11 @@ class ManagedMailbox:
                             "codex-writer-admitted",
                             self.root.lineage,
                             self.root.epoch,
-                            {**self.connection_receipt, "thread": thread},
+                            {
+                                **self.connection_receipt,
+                                "thread": thread,
+                                "endpoint": self.endpoint,
+                            },
                         )
                 binding = {
                     "lineage": self.root.lineage,
@@ -1007,7 +1011,7 @@ def _run_session(
         elif previous:
             from .managed_bootstrap import verify_legacy_children
 
-            attempt["observed_startup_children"] = verify_legacy_children(
+            observed = verify_legacy_children(
                 transport,
                 previous,
                 spec,
@@ -1016,6 +1020,11 @@ def _run_session(
                 permissions,
                 root_settings=settings,
             )
+            attempt["observed_startup_children"] = observed
+            if spec.get("managed_wait_reviewer"):
+                # The receiving transport reauthenticates this exact spawn and boot turn
+                # at WAIT preparation, before binding a child or reserving a return.
+                mailbox.startup_children = [row for row in observed if row["slot"] == "reviewer"]
         reader, closer = socket.socketpair()
         stack.enter_context(reader)
         stack.enter_context(closer)

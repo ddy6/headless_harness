@@ -6,14 +6,16 @@ import stat
 import tomllib
 from collections import Counter
 from datetime import UTC, datetime
+from functools import cache
 from pathlib import Path
 
-from . import archive, config, discovery, presence, store
+from . import archive, config, discovery, host, presence, store
 
 # Project exactly the fields used for status. Messages, instructions, graph plans,
 # receipts and native history do not enter this view.
 _ROSTER = """SELECT l.alias,l.id AS lineage,l.epoch,l.retired,g.phase,g.native_thread,g.worktree,
-    g.endpoint,i.phase AS intent,json_type(s.spec,'$.fork')='object' AS fork
+    g.endpoint,i.phase AS intent,json_type(s.spec,'$.fork')='object' AS fork,
+    COALESCE(json_extract(s.spec,'$.provider'),'codex') AS provider
     FROM lineages l LEFT JOIN generations g ON g.lineage=l.id AND g.epoch=l.epoch
     LEFT JOIN launch_intents i ON i.lineage=l.id AND i.epoch=l.epoch
     LEFT JOIN launch_specs s ON s.intent=i.id ORDER BY l.alias,l.retired"""
@@ -64,17 +66,8 @@ def _status(row, deployment, paths):
         return "unknown"
     if row["endpoint"] == "managed-mail:disconnected":
         return "disconnected"
-    if row["worktree"] in paths:
-        expected = presence.proof(
-            deployment,
-            row["alias"],
-            row["lineage"],
-            row["epoch"],
-            row["native_thread"],
-            row["worktree"],
-        )
-        if presence.connected(row["endpoint"], expected):
-            return "connected"
+    if row["worktree"] in paths and presence.writer_connected(deployment, row):
+        return "connected"
     return "bound-unconfirmed"
 
 
@@ -106,7 +99,7 @@ def selected_worktree(identifier, key, *, require_manifest=True):
     raise ValueError("This registered worktree is unavailable. Refresh Teams.")
 
 
-def _registered(state, row, *, archived):
+def _registered(state, row, *, archived, installed_build):
     deployment = row["deployment_id"]
     team = {
         "deployment": deployment,
@@ -164,6 +157,14 @@ def _registered(state, row, *, archived):
         with store.connect(dep.directory, deployment, readonly=True) as db:
             ledger = db.execute(_ROSTER).fetchall()
             history = {r["lineage"]: r for r in archive.list_retired(db)}
+            statuses = {r["lineage"]: _status(r, deployment, available) for r in ledger}
+            builds = {
+                r["lineage"]: host.connected_builds(
+                    r, store.writer_admission(db, r["lineage"], r["epoch"]), installed_build()
+                )
+                for r in ledger
+                if statuses[r["lineage"]] == "connected" and r["provider"] == "codex"
+            }
         seats = []
         live_aliases = set()
         for item in ledger:
@@ -177,7 +178,12 @@ def _registered(state, row, *, archived):
                     "configured": item["alias"] in configured and not item["retired"],
                     "fork": bool(item["fork"]),
                     "bound": bool(item["native_thread"]) and not item["retired"],
-                    "status": _status(item, deployment, available),
+                    "status": statuses[item["lineage"]],
+                    **(
+                        {"connected_builds": builds[item["lineage"]]}
+                        if item["lineage"] in builds
+                        else {}
+                    ),
                 }
             )
         for alias in sorted(configured.keys() - live_aliases):
@@ -241,10 +247,13 @@ def _registered(state, row, *, archived):
 def snapshot(*, archived=False, deployment=None):
     state, rows = discovery.registrations()
     teams, directories = [], {}
+    installed_build = cache(host.installed_build)
     for row in rows:
         if deployment is not None and row["deployment_id"] != deployment:
             continue
-        team, directory = _registered(state, row, archived=archived)
+        team, directory = _registered(
+            state, row, archived=archived, installed_build=installed_build
+        )
         teams.append(team)
         if directory is not None:
             directories[team["deployment"]] = directory
