@@ -1,11 +1,7 @@
 """Request-driven Teams and Usage pages for a single loopback browser session."""
 
-import os
-import sys
 import webbrowser
-from contextlib import contextmanager
 from html import escape
-from pathlib import Path
 
 _CSS = """
 :root{color-scheme:light dark;--paper:#f6f7f4;--card:#fff;--ink:#192923;--muted:#52635a;--line:#d3dad3;--accent:#246352;--soft:#e1eee6}
@@ -193,49 +189,9 @@ def server(*, controls=True):
     return dashboard_http.server(controls=controls)
 
 
-@contextmanager
-def _pilot_host(prefix, controls):
-    """Honor an operator-selected host only inside its private pilot channel."""
-    from . import store
-
-    install = Path(prefix).resolve()
-    channel = install.parent.parent
-    selected = channel / "dashboard-codex"
-    if not (
-        controls
-        and install.parent.name == "installs"
-        and (install / "pilot-install.json").is_file()
-        and selected.is_symlink()
-    ):
-        yield
-        return
-    store.private_dir(channel)
-    hosts = channel / "hosts"
-    store.private_dir(hosts)
-    native = selected.resolve(strict=True)
-    if (
-        native.name != "codex"
-        or not native.is_relative_to(hosts)
-        or not native.is_file()
-        or not os.access(native, os.X_OK)
-    ):
-        raise ValueError(
-            "Select an executable Codex bundle under the pilot channel's hosts directory."
-        )
-    original = os.environ.get("PATH")
-    os.environ["PATH"] = str(native.parent) + os.pathsep + (original or os.defpath)
-    try:
-        yield
-    finally:
-        if original is None:
-            os.environ.pop("PATH", None)
-        else:
-            os.environ["PATH"] = original
-
-
 def serve(*, open_browser, controls=True):
     httpd, url = server(controls=controls)
-    with httpd, _pilot_host(sys.prefix, controls):
+    with httpd:
         print(f"Teams dashboard  {url}\nPress Ctrl-C to close.", flush=True)
         if open_browser:
             webbrowser.open(url)

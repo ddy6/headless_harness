@@ -217,7 +217,10 @@ class ChildBroker(Broker):
             return {"data": self.persisted_items}
         assert method == "thread/turns/list"
         sort = params["sortDirection"]
-        assert params == {"threadId": self.child, "limit": 1, "sortDirection": sort}
+        expected = {"threadId": self.child, "limit": 1, "sortDirection": sort}
+        if sort == "asc":
+            expected["itemsView"] = "full"
+        assert params == expected
         assert sort in {"asc", "desc"}
         return {"data": [self.boot if sort == "asc" else self.latest_child_turn]}
 
@@ -552,7 +555,10 @@ def test_exact_cold_child_restores_receipt_without_user_input(cold_child):
         ),
         ("thread/list", {"parentThreadId": broker.thread, "limit": 9}),
         ("thread/read", {"threadId": broker.child, "includeTurns": False}),
-        ("thread/turns/list", {"threadId": broker.child, "limit": 1, "sortDirection": "asc"}),
+        (
+            "thread/turns/list",
+            {"threadId": broker.child, "limit": 1, "sortDirection": "asc", "itemsView": "full"},
+        ),
         ("thread/turns/list", {"threadId": broker.child, "limit": 1, "sortDirection": "desc"}),
         ("thread/resume", {"threadId": broker.child}),
     ]

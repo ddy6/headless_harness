@@ -167,7 +167,7 @@ def test_tmux_interactive_locale_and_color_follow_the_caller(
         assert env["LC_CTYPE"] == "en_US.UTF-8"
         assert env.get("NO_COLOR") == no_color
     assert "attach-session -t =session" in attach_args
-    worker_env = ["/usr/bin/env"]
+    worker_env = ["/usr/bin/env", "-u", "HARNESS_CODEX_EXECUTABLE"]
     if lc_all is None:
         worker_env.extend(("-u", "LC_ALL"))
     if no_color is None:
@@ -419,3 +419,69 @@ def test_foreign_generation_cannot_be_cold_resumed(installed):
         launch.resume_managed(
             repo, "engine", expected_generation=[reservation["lineage"], 1, "other-thread"]
         )
+
+
+def test_retained_resume_binds_preview_worker_and_direct_connection(
+    installed, monkeypatch, tmp_path
+):
+    repo, deployment, tmux = installed
+    monkeypatch.setattr(tmux, "title", lambda *args: None, raising=False)
+    monkeypatch.setattr(os, "ttyname", lambda _: "/dev/ttys010")
+    exe = tmp_path / "retained"
+    exe.write_bytes(b"retained fixture")
+    exe.chmod(0o700)
+    retained = host.codex_build({"cli_path": str(exe), "cli_version": "0.174.0"})
+    spec = {
+        "provider": "codex",
+        "provider_build": retained,
+        "model": "root",
+        "effort": "high",
+        "role": "engineer",
+        "slots": {},
+    }
+    reserve(deployment, repo, endpoint=managed.DISCONNECTED, spec=spec)
+    monkeypatch.delenv("HARNESS_CODEX_EXECUTABLE", raising=False)
+    monkeypatch.setattr(
+        host,
+        "host_report",
+        lambda: {
+            "native_launch_available": False,
+            "launch_problem": "interactive-options-unavailable",
+        },
+    )
+    report = {
+        "native_launch_available": True,
+        "cli_version": retained["version"],
+        "cli_path": str(exe),
+        "codex_build": retained,
+    }
+    monkeypatch.setattr(
+        host, "interface_report", lambda path: report if path == str(exe) else pytest.fail(path)
+    )
+    monkeypatch.setattr(os, "isatty", lambda _: True)
+    runs = []
+
+    def run(dep, reservation, alias, path, effective, argv, **kwargs):
+        runs.append((effective["_connection_build"], effective["_retained_reason"], argv[0]))
+        return {"exit_code": 0}
+
+    monkeypatch.setattr(managed, "run", run)
+    launch.resume_managed(repo, "engine")
+    pin = opener.describe_terminal(repo, "engine")
+    assert pin["candidate_build"] == retained
+    assert pin["retained_reason"] == "interactive-options-unavailable"
+    opener.open_terminal(repo, "engine", detach=True, expected=pin, show=lambda *args: None)
+    directory, ticket = current(deployment)
+    opener._run_worker(repo, deployment, "engine", directory, ticket["token"])
+    assert runs == [(retained, "interactive-options-unavailable", str(exe))] * 2
+    tmux.sessions.pop(ticket["session"])
+    with monkeypatch.context() as explicit:
+        explicit.setenv("HARNESS_CODEX_EXECUTABLE", str(exe))
+        with pytest.raises(launch.LaunchUnavailable, match="^interactive-options-unavailable$"):
+            launch.resume_managed(repo, "engine")
+    exe.write_bytes(b"replacement")
+    with pytest.raises(
+        launch.LaunchUnavailable, match="interactive-options-unavailable.*No verified retained"
+    ):
+        opener.describe_terminal(repo, "engine")
+    assert len(runs) == 2

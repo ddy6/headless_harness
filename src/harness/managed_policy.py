@@ -106,6 +106,53 @@ def _raise_walk_error(error):
     raise error
 
 
+def _toml(value):
+    if isinstance(value, dict):
+        return "{" + ", ".join(json.dumps(k) + "=" + _toml(v) for k, v in value.items()) + "}"
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _declared_profile_matches(actual, expected):
+    if not isinstance(actual, dict):
+        return False
+    normalized = dict(actual)
+    # Native config/read materializes these omitted optional settings as null.
+    # Preserve every supplied value and reject any other difference.
+    for section, keys in (
+        (None, ("credentials", "description", "workspace_roots")),
+        (
+            "network",
+            (
+                "mitm",
+                "mode",
+                "proxy_url",
+                "socks_url",
+                "transparent_tcp",
+                "allow_local_binding",
+                "allow_upstream_proxy",
+                "enable_socks5",
+                "enable_socks5_udp",
+                "domains",
+                "unix_sockets",
+                "dangerously_allow_non_loopback_proxy",
+                "dangerously_allow_all_unix_sockets",
+            ),
+        ),
+        ("filesystem", ("glob_scan_max_depth",)),
+    ):
+        fields = normalized
+        declared = expected
+        if section:
+            if not isinstance(normalized.get(section), dict):
+                return False
+            fields = normalized[section] = dict(normalized[section])
+            declared = expected[section]
+        for key in keys:
+            if key not in declared and fields.get(key) is None:
+                fields.pop(key, None)
+    return json.dumps(normalized, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+
 @dataclass(frozen=True)
 class RootPermissions:
     worktree: Path
@@ -187,6 +234,20 @@ class RootPermissions:
             features={"network_proxy": True},
             approvals_reviewer=AUTO_REVIEW,
             shell_environment_policy={"set": {"TMPDIR": str(scratch)}},
+        )
+
+    def server_profile_argument(self, profile):
+        return f"permissions.{self.name}=" + _toml(profile)
+
+    def restored_config_matches(self, profile, config_reply, requirements):
+        effective = config_reply.get("config") if isinstance(config_reply, dict) else None
+        if not isinstance(effective, dict) or not isinstance(effective.get("permissions"), dict):
+            return False
+        profiles = dict(effective["permissions"])
+        if not _declared_profile_matches(profiles.pop(self.name, None), profile):
+            return False
+        return self.development_config_matches(
+            {"config": {**effective, "permissions": profiles}}, requirements
         )
 
     def development_config_matches(self, config_reply, requirements_reply):

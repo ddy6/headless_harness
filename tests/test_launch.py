@@ -196,6 +196,7 @@ def test_workspace_write_is_pinned_and_managed_resume_does_not_upgrade_old_rows(
             else "read-only"
         }
 
+    monkeypatch.setattr("harness.codex_compat.qualify", lambda *a, **kw: "fixture-receipt")
     monkeypatch.setattr(managed, "run", fake_run)
     assert main(["launch", "engine", "--managed", "--workspace-write", "--json"]) == 0
     capsys.readouterr()
@@ -358,6 +359,7 @@ def test_managed_startup_diagnostic_is_visible_without_releasing_the_seat(
         box.startup_issue("terminal setting mismatch (model)")
         raise store.UnresolvedEffect("Original terminal is held")
 
+    monkeypatch.setattr("harness.codex_compat.qualify", lambda *a, **kw: "fixture-receipt")
     monkeypatch.setattr(managed, "run", refuse)
     assert main(["launch", "engine", "--managed", "--json"]) != 0
     capsys.readouterr()

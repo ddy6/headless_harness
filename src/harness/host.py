@@ -6,6 +6,7 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from collections.abc import Mapping
@@ -63,6 +64,8 @@ def _bundled_models(cli: str) -> dict[str, list[str]] | None:
 
 
 def codex_build(report):
+    if "codex_build" in report:
+        return dict(report["codex_build"])
     build = {
         "adapter": "codex-v1",
         "version": report.get("cli_version"),
@@ -81,25 +84,85 @@ def codex_build(report):
     return build
 
 
+def _installed_cli():
+    # A legacy saved team opener prepends the private pilot's retained host.
+    # Retained copies are selected explicitly, independently of shell PATH order.
+    pin = os.environ.get("HARNESS_CODEX_EXECUTABLE")
+    if pin is not None:
+        target = Path(pin)
+        if target.is_absolute() and target.is_file() and os.access(target, os.X_OK):
+            return str(target)
+        return None
+    first = shutil.which("codex")
+    if not first:
+        return None
+    path = Path(first)
+    if not _retained_bin(path.absolute().parent):
+        return first if path.is_absolute() else None
+    paths = [p for p in os.get_exec_path() if Path(p).is_absolute() and not _retained_bin(Path(p))]
+    return shutil.which("codex", path=os.pathsep.join(paths))
+
+
+def _retained_bin(directory):
+    directory = directory.resolve()
+    channel = directory.parent.parent.parent
+    return (
+        directory.name == "bin"
+        and directory.parent.name.startswith("codex-")
+        and directory.parent.parent.name == "hosts"
+        and (channel / "versions").is_dir()
+        and (channel / "installs").is_dir()
+    )
+
+
 def host_report() -> dict:
     """Read the local CLI interface and bundled catalog without opening a session."""
-    executable = shutil.which("codex")
+    return interface_report(_installed_cli())
+
+
+def interface_report(executable):
     cli = str(Path(executable).absolute()) if executable else None
     version = None
     models = None
     problem = "codex-not-found"
+    entry = None
+    selected_build = None
     if cli is not None:
-        raw = _probe(cli, "--version") or ""
+        try:
+            entry = Path(cli).resolve(strict=True)
+            identity = entry.stat()
+            if (
+                not stat.S_ISREG(identity.st_mode)
+                or identity.st_uid not in (0, os.getuid())
+                or identity.st_mode & 0o022
+                or not os.access(entry, os.X_OK)
+            ):
+                problem, entry = "untrusted-codex-executable", None
+        except (OSError, RuntimeError):
+            problem = "version-probe-unavailable"
+    if entry is not None:
+        raw = _probe(str(entry), "--version") or ""
         match = _VERSION.fullmatch(raw.strip())
         problem = "version-probe-unavailable"
         if match is not None:
             version = match.group(1)
-            help_text = _probe(cli, "--help") or ""
+            help_text = _probe(str(entry), "--help") or ""
             interactive = re.search(r"(?m)^Usage: .*\[PROMPT\]", help_text)
             required = ("--cd", "--model", "--config")
             if interactive and all(option in help_text for option in required):
                 problem = None
-                models = _bundled_models(cli)
+                models = _bundled_models(str(entry))
+                try:
+                    selected_build = codex_build({"cli_version": version, "cli_path": cli})
+                    end = entry.stat()
+                    if (
+                        Path(cli).resolve(strict=True) != entry
+                        or identity.st_ctime_ns != end.st_ctime_ns
+                        or not os.path.samestat(identity, end)
+                    ):
+                        problem = "codex-changed-during-discovery"
+                except OSError:
+                    problem = "codex-changed-during-discovery"
             else:
                 problem = "interactive-options-unavailable"
 
@@ -108,6 +171,7 @@ def host_report() -> dict:
     release = platform.mac_ver()[0] if system == "Darwin" else platform.release()
     reference_match = (system, machine, release, version) == ("Darwin", "arm64", "26.2", "0.173.0")
     return {
+        **({"codex_build": selected_build} if problem is None and selected_build else {}),
         "cli_path": cli,
         "cli_version": version,
         "native_launch_available": problem is None,
@@ -316,3 +380,22 @@ def preview_argv(argv: list[str]) -> list[str]:
     ):
         raise ValueError("Expected an interactive launch argv with an advisory startup packet")
     return [*argv[:-1], "<advisory startup packet>"]
+
+
+def installed_comparison(running):
+    """Informational only. A new installation cannot invalidate an attached writer."""
+    if not running:
+        return {}
+    try:
+        report = host_report()
+        installed = codex_build(report) if report["native_launch_available"] else None
+    except (OSError, ValueError):
+        installed = None
+    return {
+        "installed_build": installed,
+        "upgrade_deferred": bool(
+            installed
+            and running.get("entry_sha256")
+            and running["entry_sha256"] != installed.get("entry_sha256")
+        ),
+    }

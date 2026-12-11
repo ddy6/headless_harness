@@ -109,11 +109,12 @@ def test_fake_cli_with_wrong_interface_fails_closed(
     assert report["models"] is None
 
 
-def test_probe_timeout_is_unavailable_and_bounded(monkeypatch):
-    monkeypatch.setattr(host.shutil, "which", lambda name: "/fixture/codex")
+def test_probe_timeout_is_unavailable_and_bounded(tmp_path, monkeypatch):
+    cli, _ = fake_codex(tmp_path, {})
+    monkeypatch.setattr(host.shutil, "which", lambda name: str(cli))
 
     def timeout(argv, **options):
-        assert argv == ["/fixture/codex", "--version"]
+        assert argv == [str(cli), "--version"]
         assert options["timeout"] <= 5
         raise TimeoutExpired(argv, options["timeout"])
 
@@ -226,12 +227,13 @@ def test_launch_rejects_unbounded_roster_or_nonabsolute_role_asset(tmp_path, lau
 
 
 @pytest.mark.parametrize(
-    "version,available", [("0.173.0", True), ("0.174.0", True), ("0.175.0", False)]
+    "version,available",
+    [("0.173.0", True), ("0.174.0", True), ("0.175.0", True), ("9.0.0", True), ("invalid", False)],
 )
 def test_managed_host_versions(monkeypatch, version, available):
     from harness import managed
 
-    report = {"native_launch_available": True, "cli_version": version}
+    report = {"native_launch_available": True, "cli_version": version, "cli_path": "/fixture/codex"}
     monkeypatch.setattr(managed.sys, "platform", "darwin")
     assert (managed.availability(report) is None) is available
     monkeypatch.setattr(managed.sys, "platform", "linux")

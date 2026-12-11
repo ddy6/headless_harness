@@ -3,6 +3,7 @@
 import fcntl
 import json
 import os
+import re
 import selectors
 import socket
 import sqlite3
@@ -63,8 +64,12 @@ TOOL_SPEC = {
 def availability(report):
     if not report["native_launch_available"]:
         return report.get("launch_problem") or "Codex unavailable"
-    if sys.platform != "darwin" or report.get("cli_version") not in {"0.173.0", "0.174.0"}:
-        return "managed launch currently requires macOS and Codex 0.173.0 or 0.174.0"
+    if sys.platform != "darwin":
+        return "Managed Codex requires macOS kernel peer identity."
+    if not re.fullmatch(
+        r"\d+\.\d+\.\d+(?:[-+.][A-Za-z0-9.-]+)?", report.get("cli_version") or ""
+    ) or not report.get("cli_path"):
+        return "Managed Codex requires an identified installed executable."
     return None
 
 
@@ -137,6 +142,8 @@ class ManagedMailbox:
         self.start_settings = start_settings or (spec.get("model"), spec.get("effort"))
         self.endpoint = endpoint
         self.previous = previous
+        self.connection_receipt = None
+        self.startup_children = []
         self.on_writer = on_writer
         self.transport = None
         self.root = None
@@ -205,44 +212,51 @@ class ManagedMailbox:
                     "approval": "on-request",
                     "actor_mode": MODE,
                 }
-                with self.connect() as db:
+                with self.connect() as db, store.transaction(db):
                     if self.previous:
-                        with store.transaction(db):
-                            mail._actor(db, self.previous)
-                            changed = db.execute(
-                                """UPDATE generations SET endpoint=?,policy=? WHERE lineage=? AND epoch=?
-                                AND native_thread=? AND endpoint LIKE 'managed-mail:%'""",
-                                (
-                                    self.endpoint,
-                                    store.encoded(policy),
-                                    self.previous.lineage,
-                                    self.previous.epoch,
-                                    thread,
-                                ),
-                            ).rowcount
-                            if changed != 1:
-                                raise store.StateConflict(
-                                    "This generation lost its managed enrollment."
-                                )
-                            store.event(
-                                db,
-                                "managed-reconnected",
+                        mail._actor(db, self.previous)
+                        changed = db.execute(
+                            """UPDATE generations SET endpoint=?,policy=? WHERE lineage=? AND epoch=?
+                            AND native_thread=? AND endpoint LIKE 'managed-mail:%'""",
+                            (
+                                self.endpoint,
+                                store.encoded(policy),
                                 self.previous.lineage,
                                 self.previous.epoch,
-                                {},
+                                thread,
+                            ),
+                        ).rowcount
+                        if changed != 1:
+                            raise store.StateConflict(
+                                "This generation lost its managed enrollment."
                             )
+                        store.event(
+                            db,
+                            "managed-reconnected",
+                            self.previous.lineage,
+                            self.previous.epoch,
+                            {},
+                        )
                         self.root = self.previous
                     else:
-                        store.commit_binding(
+                        store.bind_in_transaction(
                             db,
                             self.reservation,
                             parent=thread,
                             endpoint=self.endpoint,
                             policy=policy,
-                            children=[],
+                            children=self.startup_children,
                         )
                         self.root = mail.Root(
                             self.reservation["lineage"], self.reservation["epoch"], thread
+                        )
+                    if self.connection_receipt is not None:
+                        store.event(
+                            db,
+                            "codex-writer-admitted",
+                            self.root.lineage,
+                            self.root.epoch,
+                            {**self.connection_receipt, "thread": thread},
                         )
                 binding = {
                     "lineage": self.root.lineage,
@@ -701,7 +715,7 @@ def seat_lock(directory, lineage):
 def _run_session(
     deployment, reservation, alias, worktree, spec, argv, previous, on_writer, permission_pin=None
 ):
-    from . import development
+    from . import codex_compat, development, host
     from .managed_transport import ManagedTransport
 
     control_dirs = ()
@@ -711,7 +725,7 @@ def _run_session(
         from .discovery import discover
 
         repo = discover(worktree)
-        control_dirs = runtime_controls(worktree, argv[0], repo.common_dir)
+
     with ExitStack() as stack:
         stack.enter_context(seat_lock(deployment.directory, reservation["lineage"]))
         grant = None
@@ -732,10 +746,47 @@ def _run_session(
                 ):
                     raise store.StateConflict("The development permission target changed.")
                 dev_mode = grant["mode"] == "development"
-        if dev_mode:
-            from .host import host_report
+        prior = retained = reason = None
+        if previous:
+            from .launch import resume_hosts
 
-            development.require_host(host_report())
+            build, retained, reason = resume_hosts(deployment, reservation)
+            if reason != spec.get("_retained_reason"):
+                raise store.StateConflict("Codex availability changed before reconnect.")
+        else:
+            report = host.host_report()
+            build = host.codex_build(report)
+        expected = spec.get("_connection_build", spec.get("provider_build"))
+        if expected and build != expected:
+            raise store.StateConflict("The selected Codex executable changed before startup.")
+        if previous:
+            from .managed_bootstrap import verify_saved_roles
+
+            verify_saved_roles(deployment.directory, spec)
+            prior = codex_compat.resume_origin(deployment, previous, spec)
+            if "_fallback_build" in spec and spec["_fallback_build"] != retained:
+                raise store.StateConflict("The retained option changed after the terminal preview.")
+        try:
+            build, compatibility, fallback = codex_compat.choose(
+                deployment.directory,
+                build,
+                spec,
+                previous,
+                prior,
+                development=dev_mode,
+                allowed_fallback=retained,
+                retained_reason=reason,
+            )
+        except codex_compat.Incompatible as error:
+            from .launch import LaunchUnavailable
+
+            raise LaunchUnavailable(codex_compat.explain(error, retained or prior)) from error
+        if fallback:
+            print(f"Using retained Codex {build['version']}: {fallback}", file=sys.stderr)
+        argv = [build["entry"], *argv[1:]]
+        if spec.get("managed_workspace_write") is True:
+            control_dirs = runtime_controls(worktree, argv[0], repo.common_dir)
+        if dev_mode:
             if deployment.directory.resolve().is_relative_to(worktree):
                 raise store.StateConflict(
                     "Keep private deployment state outside the development checkout."
@@ -819,13 +870,17 @@ def _run_session(
         stack.callback(mailbox.disconnected)
         options = {}
         spec_tool = TOOL_SPEC
-        if spec.get("managed_mail_handlers") or mailbox.job_returns is not None:
+        if (
+            spec.get("managed_startup_roles")
+            or spec.get("managed_mail_handlers")
+            or mailbox.job_returns is not None
+        ):
             import copy
 
             from .managed_delegation import role_files
 
             options = {
-                "settings": ("multi_agent_v2_dynamic_tools",),
+                "settings": ("multi_agent_v2", "multi_agent_v2_dynamic_tools"),
                 "role_files": role_files(deployment.directory, directory, spec),
                 "on_child_tool": mailbox.child_tool,
             }
@@ -837,14 +892,29 @@ def _run_session(
                 "available enrolled handler. Use the returned slot for a native follow-up carrying "
                 "the claim IDs. A child can only read or acknowledge its assigned claims."
             )
+        attempt = {"attempt": store.new_id(), "build": build, "compatibility": compatibility}
+        if fallback:
+            attempt["fallback_reason"] = fallback
+        with store.connect(deployment.directory, deployment.id) as db, store.transaction(db):
+            store.event(
+                db, "codex-writer-opening", reservation["lineage"], reservation["epoch"], attempt
+            )
+        mailbox.connection_receipt = attempt
+        transport_type = ManagedTransport
+        if spec.get("managed_startup_roles"):
+            from . import managed_bootstrap as bootstrap
+
+            transport_type = bootstrap.FamilyTransport
         transport = stack.enter_context(
-            ManagedTransport(
+            transport_type(
                 argv[0],
                 worktree,
                 on_event=mailbox.event,
                 on_tool=mailbox.tool,
                 on_admitted=mailbox.admitted,
                 root_permissions=mailbox.permissions,
+                restore_profile=bool(previous or spec.get("managed_startup_roles")),
+                executable_digest=build["entry_sha256"],
                 usage_enabled=mailbox._usage_timing_open,
                 on_startup_issue=mailbox.startup_issue
                 if not previous and not spec.get("fork")
@@ -874,6 +944,78 @@ def _run_session(
             from .managed_graph import TOOL_SPEC as graph_tool
 
             tools.append(graph_tool)
+        start_params = {
+            "cwd": str(worktree),
+            "model": settings[0],
+            "config": {"model_reasoning_effort": settings[1]},
+            "ephemeral": False,
+            "approvalPolicy": "on-request",
+            "dynamicTools": tools,
+        }
+        if spec.get("managed_startup_roles"):
+            demand = []
+            if previous:
+                with mailbox.connect() as db:
+                    demand = bootstrap.demand_children(db, previous)
+                    saved = db.execute(
+                        """SELECT detail FROM events WHERE lineage=? AND epoch=?
+                        AND kind='managed-family-progress' ORDER BY seq DESC LIMIT 1""",
+                        (previous.lineage, previous.epoch),
+                    ).fetchone()
+                receipt = json.loads(saved["detail"]) if saved else {}
+                if receipt.get("stage") != "verified" or receipt.get("root") != resume_id:
+                    raise store.UnresolvedEffect("Reconcile the original managed startup family.")
+                mailbox.startup_children = receipt["children"]
+            else:
+                if resume_id:
+                    raise store.StateConflict(
+                        "A fork requires independent original-family evidence."
+                    )
+                role = spec["role"]
+                instructions = (
+                    deployment.directory / "role-snapshots" / spec["role_revision"] / (role + ".md")
+                )
+                text = instructions.read_text()
+                if store.fingerprint(text) != spec["instruction_digests"][role]:
+                    raise store.StateConflict("The root instruction snapshot changed.")
+
+                def record(stage, detail):
+                    bootstrap.journal(
+                        deployment.directory, deployment.id, reservation, stage, detail
+                    )
+
+                with bootstrap.SetupTransport(
+                    argv[0],
+                    worktree,
+                    target=permissions,
+                    role_files=options["role_files"],
+                    executable_digest=build["entry_sha256"],
+                ) as setup:
+                    resume_id, mailbox.startup_children = bootstrap.family(
+                        setup, spec, record, start_params, permissions, text
+                    )
+                argv = [argv[0], "resume", "--cd", str(worktree), resume_id]
+            bootstrap.verify(
+                transport,
+                resume_id,
+                {**spec, "model": settings[0], "effort": settings[1]},
+                mailbox.startup_children,
+                permissions,
+                receiving=True,
+                demand=demand,
+            )
+        elif previous:
+            from .managed_bootstrap import verify_legacy_children
+
+            attempt["observed_startup_children"] = verify_legacy_children(
+                transport,
+                previous,
+                spec,
+                deployment.directory,
+                deployment.id,
+                permissions,
+                root_settings=settings,
+            )
         reader, closer = socket.socketpair()
         stack.enter_context(reader)
         stack.enter_context(closer)
@@ -888,14 +1030,7 @@ def _run_session(
             extra = {"resume_thread_id": resume_id} if resume_id else {}
             code = transport.run_new_tui(
                 argv=argv,
-                start_params={
-                    "cwd": str(worktree),
-                    "model": settings[0],
-                    "config": {"model_reasoning_effort": settings[1]},
-                    "ephemeral": False,
-                    "approvalPolicy": "on-request",
-                    "dynamicTools": tools,
-                },
+                start_params=start_params,
                 on_started=mailbox.started,
                 **extra,
             )

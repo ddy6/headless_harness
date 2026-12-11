@@ -346,21 +346,21 @@ def test_terminal_workspace_selector_only_for_fresh_seats(projects, monkeypatch)
         assert "Resume engine" in existing
 
 
-def test_dashboard_host_scoped_to_selected_private_channel(tmp_path, monkeypatch):
-    monkeypatch.setenv("PATH", "/usr/bin")
-    prefix = tmp_path / "installs" / "candidate"
-    prefix.mkdir(parents=True)
-    (prefix / "pilot-install.json").write_text("{}")
-    hosts = tmp_path / "hosts"
-    hosts.mkdir(mode=0o700)
-    binary = hosts / "codex-available" / "bin" / "codex"
-    binary.parent.mkdir(parents=True)
-    binary.touch(mode=0o700)
-    (tmp_path / "dashboard-codex").symlink_to(binary)
-    import os
+def test_installed_host_selection_with_legacy_saved_opener(tmp_path, monkeypatch):
+    from harness import host
 
-    with teams_dashboard._pilot_host(prefix, False):
-        assert os.environ["PATH"] == "/usr/bin"
-    with teams_dashboard._pilot_host(prefix, True):
-        assert os.environ["PATH"] == str(binary.parent) + ":/usr/bin"
-    assert os.environ["PATH"] == "/usr/bin"
+    for directory in ("versions", "installs"):
+        (tmp_path / directory).mkdir()
+    retained = tmp_path / "hosts/codex-0.174.0/bin/codex"
+    normal = tmp_path / "ordinary/bin/codex"
+    for path in (normal, retained):
+        path.parent.mkdir(parents=True)
+        path.touch(mode=0o700)
+    (tmp_path / "dashboard-codex").symlink_to(retained)
+    monkeypatch.delenv("HARNESS_CODEX_EXECUTABLE", raising=False)
+    monkeypatch.setenv("PATH", f"{retained.parent}:{normal.parent}")
+    assert host._installed_cli() == str(normal)
+    monkeypatch.setenv("HARNESS_CODEX_EXECUTABLE", str(retained))
+    assert host._installed_cli() == str(retained)
+    monkeypatch.setenv("HARNESS_CODEX_EXECUTABLE", "missing")
+    assert host._installed_cli() is None

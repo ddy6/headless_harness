@@ -200,9 +200,9 @@ def test_development_request_requires_supported_host_without_writing_history(tmp
             "native_launch_available": True,
         },
     )
-    monkeypatch.setattr(managed, "availability", lambda _report: None)
+    monkeypatch.setattr(managed, "availability", lambda _report: "Unsupported protocol")
 
-    with pytest.raises(store.StateConflict, match="0.174.0 on macOS"):
+    with pytest.raises(store.StateConflict, match="Unsupported protocol"):
         development.configure(repo, "lead", "development")
     assert permission_events(deployment.directory, deployment) == []
     with store.connect(deployment.directory, deployment.id, readonly=True) as db:
@@ -231,6 +231,7 @@ def test_development_request_rejects_unsafe_scratch_or_checkout(
         scratch = repo.worktree / ".harness-scratch"
         scratch.mkdir(mode=0o700)
         (scratch / "tmp").mkdir(mode=0o755)
+        (scratch / "tmp").chmod(0o755)
 
     with pytest.raises((ValueError, store.StateConflict)):
         development.configure(repo, "lead", "development")

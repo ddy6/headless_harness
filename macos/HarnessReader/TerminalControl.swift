@@ -22,12 +22,22 @@ struct TerminalGeneration: Decodable, Equatable {
     let epoch: Int?
 }
 
+struct CodexBuild: Decodable, Equatable {
+    let version, entry, entry_sha256: String?
+}
+
 struct TerminalProposal: Decodable, Equatable {
     let deployment, team, seat, worktree_key: String
     let configuration_worktree, target_worktree, action: String
     let provider, role, model, effort, access, graph_enrollment, graph_revision: String?
     let generation: TerminalGeneration
     let previous_generation: TerminalGeneration?
+    var candidate_build: CodexBuild? = nil
+    var fallback_build: CodexBuild? = nil
+    var retained_reason: String? = nil
+    var installed_build: CodexBuild? = nil
+    var upgrade_deferred: Bool? = nil
+    var running_build: CodexBuild? = nil
 }
 
 struct TerminalPreview: Decodable {

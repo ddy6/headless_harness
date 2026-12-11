@@ -348,6 +348,7 @@ def test_confirmed_workspace_write_and_auto_enrollment_reach_reservation(fixture
     monkeypatch.setattr(
         managed, "run", lambda deploy, reservation, alias, path, spec, *a, **kw: spec
     )
+    monkeypatch.setattr("harness.codex_compat.qualify", lambda *a, **kw: "fixture-receipt")
     spec = opener._run_worker(repo, deployment, "engine", directory, ticket["token"])
     assert ticket["options"] == {"workspace_write": True}
     assert spec["managed_workspace_write"] is True

@@ -40,6 +40,15 @@ struct TerminalReview: View {
                         ReportField("Target worktree", value: p.target_worktree)
                         Divider()
                         if let provider = p.provider { ReportField("Provider", value: provider) }
+                        if let reason = p.retained_reason { ReportField("Retained Codex selected", value: reason) }
+                        if let fallback = p.fallback_build?.version { ReportField("Retained option after storage verification", value: fallback) }
+                        if let installed = p.installed_build?.version { ReportField("Installed Codex", value: installed) }
+                        if p.upgrade_deferred == true { ReportField("Host update", value: "Deferred until cold reconnect") }
+                        if let running = p.running_build?.version { ReportField("Connected Codex", value: running) }
+                        if let build = p.candidate_build {
+                            ReportField("Codex version", value: build.version ?? "Unavailable")
+                            if let entry = build.entry { ReportField("Executable", value: entry) }
+                        }
                         ReportField("Role", value: p.role ?? "Unavailable")
                         ReportField("Generation", value: generation(p.generation))
                         if let old = p.previous_generation {

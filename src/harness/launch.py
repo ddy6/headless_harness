@@ -98,6 +98,7 @@ def launch(
     automatic_return: bool = False,
     on_writer=None,
     expected_config=None,
+    expected_build=None,
 ) -> dict:
     config_dir = repo.worktree / ".harness"
     files = read_config(config_dir)
@@ -178,16 +179,27 @@ def launch(
         spec["topology"] = "operator-terminal"
     else:
         spec["provider_build"] = host.codex_build(report)
+        if expected_build is not None and spec["provider_build"] != expected_build:
+            raise store.StateConflict("The Codex executable changed after the terminal preview.")
     managed_problem = None
     if managed:
         from . import managed as supervisor
 
         managed_problem = supervisor.availability(report)
-        if workspace_write and automatic_return:
-            managed_problem = (
-                "This host cannot enroll a read-only WAIT reviewer on a writable root."
-            )
-        elif workspace_write and delegate_mail:
+        if workspace_write and not managed_problem:
+            from .managed_delegation import profile_names
+
+            startup = {k: v for k, v in spec["slots"].items() if v["activation"] == "startup"}
+            if startup and (
+                not {"reviewer"} <= startup.keys() <= {"reviewer", "copilot"}
+                or any(v["count"] != 1 for v in startup.values())
+            ):
+                managed_problem = (
+                    "Writable startup requires one original reviewer and at most one copilot."
+                )
+            elif startup:
+                spec["managed_startup_roles"] = profile_names(spec, names=tuple(startup))
+        if workspace_write and delegate_mail:
             managed_problem = supervisor.WRITABLE_HANDLER_LIMIT
         elif workspace_write and not managed_problem:
             from .managed_policy import runtime_controls
@@ -229,7 +241,7 @@ def launch(
         spec["graph_enrollment"] = pin
         if pin["mode"] in ("participant", "coordinator"):
             spec["managed_graph"] = True
-        if automatic_return and not workspace_write:
+        if automatic_return:
             from .managed_delegation import profile_names
 
             reviewer = spec["slots"].get("reviewer", {})
@@ -368,6 +380,15 @@ def launch(
                 )
         if expected_config is not None:
             existing = current
+        if managed:
+            from . import codex_compat
+
+            try:
+                codex_compat.qualify(
+                    deployment.directory, spec["provider_build"], spec, development=development
+                )
+            except codex_compat.Incompatible as error:
+                raise LaunchUnavailable(str(error)) from error
         _materialize(deployment.directory, assets)
         reservation = store.reserve_launch(
             db,
@@ -431,6 +452,9 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
     held = []
     settings = {}
     startup_issues = {}
+    writer_builds = {}
+    observed_children = {}
+    family_progress = {}
     if deploy:
         with store.connect(deploy.directory, deploy.id, readonly=True) as db:
             if seat is None:
@@ -443,6 +467,25 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
             }
             rows = {r["alias"]: r for r in store.seats(db)}
             for row in rows.values():
+                writer = db.execute(
+                    "SELECT detail FROM events WHERE lineage=? AND epoch=? AND kind='codex-writer-admitted' ORDER BY seq DESC LIMIT 1",
+                    (row["lineage"], row["epoch"]),
+                ).fetchone()
+                if writer:
+                    admitted = json.loads(writer["detail"])
+                    writer_builds[row["alias"]] = admitted["build"]
+                    if admitted.get("thread") == row.get("native_thread"):
+                        observed_children[row["alias"]] = admitted.get(
+                            "observed_startup_children", []
+                        )
+                if (row["spec"] or {}).get("managed_startup_roles"):
+                    latest = db.execute(
+                        """SELECT detail FROM events WHERE lineage=? AND epoch=? AND kind='managed-family-progress'
+                        ORDER BY seq DESC LIMIT 1""",
+                        (row["lineage"], row["epoch"]),
+                    ).fetchone()
+                    if latest:
+                        family_progress[row["alias"]] = json.loads(latest["detail"])["stage"]
                 if (
                     row["launch_state"] == "attempted"
                     and row["spec"]
@@ -522,6 +565,7 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
                 "provider_source", requested.get("provenance", {}).get("provider", "legacy-default")
             ),
             "provider_build": requested.get("provider_build"),
+            **({"last_writer_build": writer_builds[alias]} if alias in writer_builds else {}),
             "alias": alias,
             "role": requested.get("role"),
             "model": observed.get("model", requested.get("model")),
@@ -594,6 +638,19 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
             )
         if current and (current.get("endpoint") or "").startswith("managed-mail:"):
             roots[alias]["actor_mode"] = "managed-root-mail"
+            stage = family_progress.get(alias)
+            observations = observed_children.get(alias, [])
+            roots[alias]["native_startup"] = {
+                "stage": stage or "historical",
+                "ordinary_reviewer": "verified"
+                if stage == "verified" or any(child["slot"] == "reviewer" for child in observations)
+                else "unverified",
+                **({"observed_children": observations} if observations else {}),
+                "mixed_permissions": "verified" if stage == "verified" else "unverified",
+                "guarded_return": "enrolled"
+                if requested.get("managed_wait_reviewer")
+                else "manual",
+            }
             if requested.get("managed_mail_handlers"):
                 roots[alias]["delegated_mail_slots"] = list(requested["managed_mail_handlers"])
             detached = current["endpoint"] == "managed-mail:disconnected"
@@ -641,6 +698,43 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
     }
 
 
+def can_try_retained(problem):
+    return (
+        problem
+        in {"codex-not-found", "version-probe-unavailable", "interactive-options-unavailable"}
+        and os.environ.get("HARNESS_CODEX_EXECUTABLE") is None
+    )
+
+
+def resume_hosts(deployment, row):
+    """Resolve one cold connection, including an installed CLI that lost its interface."""
+    from . import codex_compat, managed
+
+    report = host.host_report()
+    problem = managed.availability(report)
+    if (row.get("spec") or {}).get("provider", "codex") != "codex":
+        raise LaunchUnavailable("Managed reconnect requires an original Codex generation.")
+    if problem and not can_try_retained(problem):
+        raise LaunchUnavailable(problem)
+    installed = {} if problem else host.codex_build(report)
+    with store.connect(deployment.directory, deployment.id, readonly=True) as db:
+        retained = codex_compat.retained_writer(db, row, installed)
+    if not problem:
+        return installed, retained, None
+    if not retained:
+        raise LaunchUnavailable(f"{problem}. No verified retained Codex executable is available.")
+    other = host.interface_report(retained["entry"])
+    detail = managed.availability(other)
+    actual = other.get("codex_build") or {}
+    if detail or any(
+        actual.get(k) != retained.get(k) for k in ("entry", "entry_sha256", "version")
+    ):
+        raise LaunchUnavailable(
+            f"{problem}. Retained Codex {retained['entry']}: {detail or 'build changed'}."
+        )
+    return actual, None, problem
+
+
 def resume_managed(
     repo,
     alias,
@@ -650,6 +744,9 @@ def resume_managed(
     expected_generation=None,
     expected_target=None,
     permission_pin=None,
+    expected_build=None,
+    fallback_build=None,
+    retained_reason=None,
 ):
     from . import mail, managed
 
@@ -675,13 +772,15 @@ def resume_managed(
         or not (row["endpoint"] or "").startswith(managed.ENDPOINT_PREFIX)
     ):
         raise store.StateConflict("This seat has no current managed generation to resume.")
-    report = host.host_report()
-    build = (row["spec"] or {}).get("provider_build")
-    if build and build != host.codex_build(report):
-        raise LaunchUnavailable("The pinned Codex build changed. Requalify it before exact resume.")
-    problem = managed.availability(report)
-    if problem or not os.isatty(0) or not os.isatty(1):
-        raise LaunchUnavailable(problem or "Resume this seat at an interactive terminal.")
+    build, fallback, reason = resume_hosts(deployment, row)
+    if expected_build is not None and (build, fallback, reason) != (
+        expected_build,
+        fallback_build,
+        retained_reason,
+    ):
+        raise store.StateConflict("The Codex executable changed after the terminal preview.")
+    if not os.isatty(0) or not os.isatty(1):
+        raise LaunchUnavailable("Resume this seat at an interactive terminal.")
     path = Path(row["worktree"]).resolve(strict=True)
     selected = discover(path)
     if selected.worktree != path or selected.common_dir != repo.common_dir:
@@ -697,20 +796,22 @@ def resume_managed(
     if pending_fork:
         if prompt is not None:
             raise ValueError("First adopt the pending branch with its pinned startup instructions.")
-        spec = row["spec"]
+        spec = {**row["spec"], "_connection_build": build}
         revisions = {spec["role"]: spec["role_revision"]}
         revisions.update({s["role"]: s["role_revision"] for s in spec["slots"].values()})
         paths = {
             r: deployment.directory / "role-snapshots" / revision / (r + ".md")
             for r, revision in revisions.items()
         }
-        argv = host.launch_argv(report["cli_path"], path, spec, paths, alias=alias)
+        if reason:
+            raise LaunchUnavailable("First fork adoption requires the installed host: " + reason)
+        argv = host.launch_argv(build["launcher"], path, spec, paths, alias=alias)
         if on_writer is None:
             return managed.run(deployment, row, alias, path, spec, argv)
         return managed.run(deployment, row, alias, path, spec, argv, on_writer=on_writer)
     previous = mail.Root(row["lineage"], row["epoch"], row["native_thread"])
     argv = [
-        report["cli_path"],
+        build.get("entry") or build["launcher"],
         "resume",
         "--cd",
         str(path),
@@ -726,7 +827,19 @@ def resume_managed(
     if permission_pin is not None:
         options["permission_pin"] = permission_pin
     return managed.run(
-        deployment, row, alias, path, row["spec"], argv, previous=previous, **options
+        deployment,
+        row,
+        alias,
+        path,
+        {
+            **row["spec"],
+            "_connection_build": build,
+            "_fallback_build": fallback,
+            "_retained_reason": reason,
+        },
+        argv,
+        previous=previous,
+        **options,
     )
 
 

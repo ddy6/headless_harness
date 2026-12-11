@@ -165,7 +165,9 @@ def test_preview_is_read_only_and_receipt_replays_without_private_pin(fixture):
     one, two = negotiated(), negotiated()
     offer = preview(one, repo, deployment, access="read-only")
     assert offer["expires_in_seconds"] == 120
+    assert offer["proposal"]["candidate_build"]["launcher"] == "/fixture/codex"
     assert offer["proposal"] == {
+        "candidate_build": offer["proposal"]["candidate_build"],
         "deployment": deployment.id,
         "worktree_key": teams.worktree_key(repo.worktree),
         "team": "local-dev",

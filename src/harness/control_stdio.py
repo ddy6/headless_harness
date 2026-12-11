@@ -2,8 +2,6 @@
 
 import json
 import re
-import sys
-from contextlib import ExitStack
 
 from . import __version__, dashboard_config, dashboard_terminal, store
 from .confirmations import Confirmations
@@ -150,13 +148,5 @@ def _stream(reader, writer, session):
 
 
 def serve(reader, writer):
-    from .teams_dashboard import _pilot_host
-
-    with ExitStack() as stack:
-        problem = None
-        try:
-            stack.enter_context(_pilot_host(sys.prefix, True))
-        except (ValueError, RuntimeError, OSError):
-            problem = "The selected pilot Codex executable could not be verified."
-        _stream(reader, writer, Session(host_problem=problem))
+    _stream(reader, writer, Session())
     return 0

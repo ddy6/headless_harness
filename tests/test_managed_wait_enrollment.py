@@ -68,21 +68,13 @@ def test_wait_preview_is_explicit_and_has_no_reservation(project, capsys):
     assert_unreserved(project)
 
 
-@pytest.mark.parametrize("case", ["unmanaged", "writable", "reviewer-without-wait-duty"])
+@pytest.mark.parametrize("case", ["unmanaged", "reviewer-without-wait-duty"])
 def test_invalid_wait_topologies_leave_no_reservation(project, capsys, monkeypatch, case):
     monkeypatch.setattr(managed, "run", lambda *args: pytest.fail("invalid seat reached launch"))
     flags = ["launch", "engine", "--automatic-return"]
     if case != "unmanaged":
         flags.append("--managed")
-    if case == "writable":
-        flags.append("--workspace-write")
-        preview = command(capsys, [*flags, "--dry-run"])
-        assert (
-            not preview["cli_available"] and "read-only WAIT reviewer" in preview["launch_problem"]
-        )
-        error = command(capsys, flags, exit_code=4)
-        assert "read-only WAIT reviewer" in error["message"]
-    elif case == "reviewer-without-wait-duty":
+    if case == "reviewer-without-wait-duty":
         config = project / ".harness" / "team.toml"
         config.write_text(config.read_text().replace('"wait-owner", ', "", 1))
         error = command(capsys, flags, exit_code=2)
@@ -90,6 +82,20 @@ def test_invalid_wait_topologies_leave_no_reservation(project, capsys, monkeypat
     else:
         error = command(capsys, flags, exit_code=2)
         assert "requires --managed" in error["message"]
+    assert_unreserved(project)
+
+
+def test_writable_wait_preview_requires_broker_owned_startup(project, capsys):
+    preview = command(
+        capsys,
+        ["launch", "engine", "--managed", "--workspace-write", "--automatic-return", "--dry-run"],
+    )
+    spec = preview["resolved"]
+    assert preview["cli_available"]
+    assert spec["managed_startup_roles"] == managed_delegation.profile_names(
+        spec, names=("reviewer",)
+    )
+    assert spec["managed_wait_reviewer"] == spec["managed_startup_roles"]["reviewer"]
     assert_unreserved(project)
 
 
@@ -180,6 +186,7 @@ def start(project, monkeypatch, capsys):
             return {"fixture": True}
 
         monkeypatch.setattr(launch.os, "isatty", lambda fd: True)
+        monkeypatch.setattr("harness.codex_compat.qualify", lambda *a, **kw: "fixture-receipt")
         monkeypatch.setattr(managed, "run", pretend_terminal)
         result = command(capsys, ["launch", "engine", "--managed", *flags])
         assert result["fixture"] and len(launched) == 1

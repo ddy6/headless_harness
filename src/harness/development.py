@@ -21,8 +21,8 @@ def prepare_scratch(worktree):
 def require_host(report):
     from .managed import availability
 
-    if report.get("cli_version") != "0.174.0" or availability(report):
-        raise store.StateConflict("Development permissions require managed Codex 0.174.0 on macOS.")
+    if problem := availability(report):
+        raise store.StateConflict(problem)
 
 
 def latest(db, lineage, epoch):

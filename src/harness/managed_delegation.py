@@ -39,6 +39,11 @@ def role_files(directory, scratch, spec):
         if names["reviewer"] != wait_profile:
             raise store.StateConflict("Recorded reviewer differs from its WAIT launch pin.")
         declared.update(names)
+    startup = spec.get("managed_startup_roles")
+    if startup:
+        if startup != profile_names(spec, names=tuple(startup)):
+            raise store.StateConflict("Recorded native startup roles differ from the launch pins.")
+        declared.update(startup)
     result = {}
     for name, profile in declared.items():
         slot = spec["slots"][name]
@@ -58,6 +63,9 @@ def role_files(directory, scratch, spec):
             "approval_policy": "on-request",
             "developer_instructions": text,
         }
+        if startup and name == "copilot":
+            # This child inherits the verified writable root profile on the later turn.
+            del config["sandbox_mode"]
         path = Path(scratch).resolve(strict=True) / (profile + ".toml")
         with os.fdopen(
             os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8"

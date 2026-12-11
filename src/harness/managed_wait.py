@@ -315,7 +315,18 @@ class WaitEnrollment:
         box = self.mailbox
         spec = box.spec
         profile = spec["managed_wait_reviewer"]
-        candidates = [p for p in box.transport.ready_participants() if p.get("profile") == profile]
+        original = [r for r in getattr(box, "startup_children", ()) if r["slot"] == "reviewer"]
+        observations = (
+            box.transport.ready_participants(original)
+            if original
+            else box.transport.ready_participants()
+        )
+        candidates = [
+            p
+            for p in observations
+            if p.get("profile") == profile
+            and (not original or p.get("child") == original[0]["child"])
+        ]
         if len(candidates) != 1:
             raise store.StateConflict("The pinned original reviewer has not reported READY.")
         reviewer = candidates[0]

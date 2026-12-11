@@ -80,13 +80,16 @@ def capabilities():
         return [], str(error)
     if not shutil.which("tmux"):
         return [], "Terminal actions require an installed tmux executable."
-    if managed.availability(host.host_report()):
+    if problem := managed.availability(host.host_report()):
+        actions = ["reattach"]
+        if launch.can_try_retained(problem):
+            actions.append("resume")
         for name, adapter in launch.OPERATOR_ADAPTERS.items():
             if shutil.which(name) and adapter.host_report()["native_launch_available"]:
-                return ["launch", "reattach"], (
+                return ["launch", *actions], (
                     f"{name.capitalize()} supports operator-controlled launch. Exact resume is unavailable."
                 )
-        return ["reattach"], "Fresh launch and resume require a supported managed Codex executable."
+        return actions, f"Installed Codex: {problem}. Cold resume checks the seat’s retained host."
     return ["launch", "reattach", "resume"], None
 
 
@@ -185,6 +188,15 @@ def review(repo, target, alias, *, base, team, access=None):
         "generation": generation,
         "previous_generation": previous,
     }
+    if pin.get("candidate_build"):
+        projection["candidate_build"] = pin["candidate_build"]
+    if pin.get("retained_reason"):
+        projection["retained_reason"] = pin["retained_reason"]
+    if pin.get("fallback_build"):
+        projection["fallback_build"] = pin["fallback_build"]
+    if pin.get("running_build"):
+        projection["running_build"] = pin["running_build"]
+        projection.update(host.installed_comparison(pin["running_build"]))
     if "Provider" in settings:
         projection["provider"] = settings["Provider"]
     for key, label in _DISPLAY_SETTINGS:
@@ -213,6 +225,18 @@ def browser_preview(review):
         "Worktree": proposal["target_worktree"],
         "Generation": generation(proposal["generation"]),
     }
+    if build := proposal.get("candidate_build"):
+        details["Codex executable"] = f"{build.get('version')} · {build.get('entry')}"
+    if reason := proposal.get("retained_reason"):
+        details["Retained Codex selected"] = reason
+    if fallback := proposal.get("fallback_build"):
+        details["Retained option after storage verification"] = str(fallback.get("version"))
+    if running := proposal.get("running_build"):
+        details["Connected Codex"] = str(running.get("version") or "Unknown")
+    if installed := proposal.get("installed_build"):
+        details["Installed Codex"] = installed.get("version")
+        if proposal["upgrade_deferred"]:
+            details["Host update"] = "Deferred until cold reconnect"
     if "provider" in proposal:
         details["Provider"] = proposal["provider"]
     if proposal["previous_generation"]:
@@ -287,7 +311,7 @@ def perform(repo, alias, pin):
 def _show(repo, alias, directory, request):
     path = terminal_open._window_path(directory, request)
     env = ["/usr/bin/env", "-u", "TMUX", "-u", "TMUX_PANE"]
-    for key in ("HOME", "PATH", "XDG_STATE_HOME", "TMUX_TMPDIR"):
+    for key in ("HOME", "PATH", "XDG_STATE_HOME", "TMUX_TMPDIR", "HARNESS_CODEX_EXECUTABLE"):
         if key in os.environ:
             env.append(f"{key}={os.environ[key]}")
         else:

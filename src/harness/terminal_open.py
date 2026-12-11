@@ -79,14 +79,27 @@ def dispatch(args):
             operator_preview=True,
             detached_only=args.detach,
         )
+        from .host import installed_comparison
+
         return {
             "result": {
+                **installed_comparison(pin.get("running_build")),
                 "deployment": pin["deployment"],
                 "alias": args.alias,
                 "action": pin["action"],
                 "generation": pin["generation"],
                 "worktree": pin["target"][0],
                 "settings": pin["settings"],
+                **{
+                    k: pin[k]
+                    for k in (
+                        "candidate_build",
+                        "running_build",
+                        "fallback_build",
+                        "retained_reason",
+                    )
+                    if k in pin
+                },
                 **pin.get("provider_evidence", {}),
                 "dry_run": True,
             }
@@ -309,10 +322,14 @@ class _Tmux:
         # The dedicated server can outlive the caller and retain older values.
         # Give the pane worker the current terminal locale and color preference.
         worker_env = ["/usr/bin/env"]
+        if "HARNESS_CODEX_EXECUTABLE" not in self.env:
+            worker_env.extend(("-u", "HARNESS_CODEX_EXECUTABLE"))
         for name in _TERMINAL_ENV:
             if name not in self.env:
                 worker_env.extend(("-u", name))
         worker_env.extend(f"{name}={self.env[name]}" for name in _TERMINAL_ENV if name in self.env)
+        if "HARNESS_CODEX_EXECUTABLE" in self.env:
+            worker_env.append("HARNESS_CODEX_EXECUTABLE=" + self.env["HARNESS_CODEX_EXECUTABLE"])
         result = self._query(
             "new-session",
             "-d",
@@ -545,10 +562,13 @@ def _preview_launch(repo, alias, options, *, detached_only):
 def _ticket(deployment, repo, alias, directory, kind, options, row, pin, *, detached_only=False):
     action = _selection(deployment, row)
     provider = "codex"
+    candidate = pin.get("candidate_build") if pin else None
     if action == "launch":
         if pin is None:
             preview = _preview_launch(repo, alias, options, detached_only=detached_only)
             provider = preview.get("resolved", {}).get("provider", "codex")
+            if provider == "codex":
+                candidate = preview.get("resolved", {}).get("provider_build")
             if provider in OPERATOR_ADAPTERS:
                 from . import launch
 
@@ -569,6 +589,12 @@ def _ticket(deployment, repo, alias, directory, kind, options, row, pin, *, deta
             provider = pin["settings"].get("Provider", "codex")
     if provider == "codex" and options.get("managed"):
         options = {key: value for key, value in options.items() if key != "managed"}
+    fallback = pin.get("fallback_build") if pin else None
+    reason = pin.get("retained_reason") if pin else None
+    if action == "resume" and not pin:
+        from .launch import resume_hosts
+
+        candidate, fallback, reason = resume_hosts(deployment, row)
     if action == "resume" and options:
         raise store.StateConflict(
             "Resume uses the saved generation settings. Open this seat without launch overrides."
@@ -577,6 +603,9 @@ def _ticket(deployment, repo, alias, directory, kind, options, row, pin, *, deta
     ticket = {
         "kind": kind,
         "provider": provider,
+        **({"candidate_build": candidate} if candidate else {}),
+        **({"fallback_build": fallback} if fallback else {}),
+        **({"retained_reason": reason} if reason else {}),
         "action": action,
         "token": token,
         "deployment": deployment.id,
@@ -655,7 +684,7 @@ def _decision(
     operator_preview=False,
     detached_only=False,
 ):
-    from . import host, launch, managed
+    from . import launch
 
     previous, row, history, tmux, pane = current
     if pane is not None and tmux.attached(pane):
@@ -671,6 +700,10 @@ def _decision(
         raise store.StateConflict("Workspace access can only be chosen for a fresh launch.")
     configuration = None
     provider_evidence = {}
+    candidate = None
+    running = None
+    reason = None
+    fallback = None
     if action == "launch":
         preview = _preview_launch(repo, alias, options, detached_only=detached_only)
         if (
@@ -703,12 +736,25 @@ def _decision(
                     "operations",
                 )
             }
+        if spec.get("provider", "codex") == "codex":
+            candidate = spec.get("provider_build")
         settings = _display_settings(spec)
         if preview["resolved"].get("managed_development"):
             settings["Workspace access"] = "development"
     else:
-        if action == "resume" and (problem := managed.availability(host.host_report())):
-            raise launch.LaunchUnavailable(problem)
+        if action == "reattach" and (row["spec"] or {}).get("provider", "codex") == "codex":
+            with store.connect(deployment.directory, deployment.id, readonly=True) as db:
+                latest = db.execute(
+                    "SELECT detail FROM events WHERE lineage=? AND epoch=? AND kind='codex-writer-admitted' ORDER BY seq DESC LIMIT 1",
+                    (row["lineage"], row["epoch"]),
+                ).fetchone()
+            running = (
+                json.loads(latest["detail"])["build"]
+                if latest
+                else (row["spec"] or {}).get("provider_build")
+            )
+        if action == "resume":
+            candidate, fallback, reason = launch.resume_hosts(deployment, row)
         target = _bound_target(repo, row)
         settings = _display_settings(row["spec"] or {}, row["observed_settings"])
         request = row.get("permission_request")
@@ -730,6 +776,10 @@ def _decision(
         "window": window.get("id") if window else None,
         "configuration": configuration,
         **({"provider_evidence": provider_evidence} if provider_evidence else {}),
+        **({"candidate_build": candidate} if candidate else {}),
+        **({"fallback_build": fallback} if fallback else {}),
+        **({"retained_reason": reason} if reason else {}),
+        **({"running_build": running} if running else {}),
         "settings": settings,
         "options": options,
     }
@@ -1026,7 +1076,22 @@ def _run_worker(repo, deployment, alias, directory, token):
                     repo,
                     alias,
                     expected_generation=ticket["generation"],
+                    **(
+                        {"retained_reason": ticket["retained_reason"]}
+                        if ticket.get("retained_reason")
+                        else {}
+                    ),
+                    **(
+                        {"expected_build": ticket["candidate_build"]}
+                        if ticket.get("candidate_build")
+                        else {}
+                    ),
                     on_writer=on_writer,
+                    **(
+                        {"fallback_build": ticket["fallback_build"]}
+                        if ticket.get("fallback_build")
+                        else {}
+                    ),
                     **(
                         {"permission_pin": ticket["permission_pin"]}
                         if "permission_pin" in ticket
@@ -1034,7 +1099,9 @@ def _run_worker(repo, deployment, alias, directory, token):
                     ),
                     **({"expected_target": target} if target is not None else {}),
                 )
-            options = ticket["options"]
+            options = dict(ticket["options"])
+            if ticket.get("candidate_build"):
+                options["expected_build"] = ticket["candidate_build"]
             if (expected_config := ticket.get("expected_config")) is not None:
                 options = {**options, "expected_config": expected_config}
             return launch.launch(

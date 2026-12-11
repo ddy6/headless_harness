@@ -112,6 +112,20 @@ class ManagedRPCError(ManagedTransportError):
         self.code = raw_code if type(raw_code) is int else None
         expected = (params or {}).get("expectedTurnId")
         message = error.get("message")
+        self.sandbox_setup_denied = isinstance(message, str) and (
+            "sandbox_apply" in message and "Operation not permitted" in message
+        )
+        # Only an explicit missing-provider refusal permits the copied-rollout probe to retry.
+        missing = (
+            re.fullmatch(
+                r"This chat uses model provider “([^“”\r\n]{1,256})”, which is no longer configured\. "
+                r"Restore this provider’s configuration to continue\.",
+                message,
+            )
+            if method == "thread/resume" and self.code == -32600 and isinstance(message, str)
+            else None
+        )
+        self.missing_saved_provider = missing.group(1) if missing else None
         self.stale_turn = (
             method == "turn/steer"
             and self.code == -32600
@@ -334,6 +348,8 @@ class ManagedTransport:
         env: Mapping[str, str] | None = None,
         settings=(),
         root_permissions=None,
+        restore_profile=False,
+        executable_digest=None,
         usage_enabled=None,
         on_startup_issue=None,
     ):
@@ -349,9 +365,16 @@ class ManagedTransport:
         if len(self._role_files) > _CHILD_LIMIT:
             raise ValueError("Too many managed native role snapshots")
         self.codex, self.worktree = str(codex), Path(worktree).resolve(strict=True)
+        self.executable_digest = executable_digest
         self.root_permissions = root_permissions or RootPermissions(self.worktree)
         if self.root_permissions.worktree != self.worktree:
             raise ValueError("Managed root permissions must match the selected worktree")
+        self.server_profile = None
+        if restore_profile:
+            # Declare the saved grant on this process before any bare parent or child resume.
+            # Selection remains per thread; a fresh or policy-less participant starts read-only.
+            scope = self.root_permissions.start_params({})["config"].get("permissions", {})
+            self.server_profile = scope.get(self.root_permissions.name)
         self.env = None if env is None else dict(env)
         self.settings = tuple(dict.fromkeys(settings))
         self.on_tool, self.on_event, self.on_admitted = on_tool, on_event, on_admitted
@@ -390,12 +413,40 @@ class ManagedTransport:
         self._children: dict[str, _Child] = {}
         self._child_overflow = False
 
-    def __enter__(self):
-        if self._server is not None or self._closing.is_set() or not wire.supported():
-            raise ManagedTransportError("Managed Codex is unavailable for this transport")
+    def _verify_process(self, proc):
+        if self.executable_digest is None:
+            return
+        import ctypes
+
+        from .codex_compat import Incompatible, verify_entry
+
+        path = ctypes.create_string_buffer(4096)
+        api = ctypes.CDLL("/usr/lib/libproc.dylib")
+        if (
+            api.proc_pidpath(proc.pid, path, len(path)) <= 0
+            or os.fsdecode(path.value) != self.codex
+        ):
+            raise ManagedTransportError("Native Codex PID did not match the selected executable.")
+        try:
+            verify_entry({"entry": self.codex, "entry_sha256": self.executable_digest})
+        except (OSError, Incompatible) as error:
+            raise ManagedTransportError(
+                "Native Codex executable changed during startup."
+            ) from error
+
+    def _server_arguments(self):
         args = [self.codex, "app-server", "--strict-config", "--listen", "stdio://"]
         if self.root_permissions.development:
             args.extend(("--enable", "network_proxy"))
+        if self.server_profile is not None:
+            args.extend(
+                (
+                    "-c",
+                    'default_permissions=":read-only"',
+                    "-c",
+                    self.root_permissions.server_profile_argument(self.server_profile),
+                )
+            )
         for setting in self.settings:
             args.extend(("--enable", setting))
         for role, snapshot in self._role_files.items():
@@ -409,6 +460,19 @@ class ManagedTransport:
                     f"agents.{role}.config_file={json.dumps(str(snapshot.path), ensure_ascii=False)}",
                 )
             )
+        return args
+
+    def _development_config_matches(self, config, requirements):
+        if self.server_profile is not None:
+            return self.root_permissions.restored_config_matches(
+                self.server_profile, config, requirements
+            )
+        return self.root_permissions.development_config_matches(config, requirements)
+
+    def __enter__(self):
+        if self._server is not None or self._closing.is_set() or not wire.supported():
+            raise ManagedTransportError("Managed Codex is unavailable for this transport")
+        args = self._server_arguments()
         try:
             self._server = subprocess.Popen(
                 args,
@@ -420,6 +484,7 @@ class ManagedTransport:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
             )
+            self._verify_process(self._server)
             os.set_blocking(self._server.stdin.fileno(), False)
             self._worker = self._daemon(self._work)
             self._reader = self._daemon(self._read_server)
@@ -431,12 +496,12 @@ class ManagedTransport:
                 },
             )
             self._send({"method": "initialized"})
-            if self.root_permissions.development:
+            if self.root_permissions.development or self.server_profile is not None:
                 config = self._request("config/read", {"cwd": str(self.worktree)})
                 requirements = self._request("configRequirements/read", {})
-                if not self.root_permissions.development_config_matches(config, requirements):
+                if not self._development_config_matches(config, requirements):
                     raise ManagedTransportError(
-                        "The native configuration cannot attest the development network profile"
+                        "The native configuration cannot attest the managed permission profile"
                     )
             return self
         except ManagedTransportError:
@@ -864,7 +929,8 @@ class ManagedTransport:
             if child.resume_attempted:
                 return None
         history = self._request(
-            "thread/turns/list", {"threadId": child_id, "limit": 1, "sortDirection": "asc"}
+            "thread/turns/list",
+            {"threadId": child_id, "limit": 1, "sortDirection": "asc", "itemsView": "full"},
         ).get("data", [])
         if len(history) != 1:
             return None
@@ -932,6 +998,18 @@ class ManagedTransport:
             )
             return child.participant
 
+    def permission_params(self, config):
+        params = self.root_permissions.start_params(config)
+        features = params["config"].get("features")
+        if features is not None and self.settings:
+            # A per-thread features table replaces the server's --enable settings.
+            # Codex persists a child's inherited tools when the parent spawns it.
+            params["config"] = {
+                **params["config"],
+                "features": {**features, **dict.fromkeys(self.settings, True)},
+            }
+        return params
+
     def _fixed_start(self, start_params):
         fixed = copy.deepcopy(dict(start_params))
         if (
@@ -948,7 +1026,7 @@ class ManagedTransport:
             approvalPolicy=_APPROVAL,
             ephemeral=False,
         )
-        fixed.update(self.root_permissions.start_params(fixed.get("config", {})))
+        fixed.update(self.permission_params(fixed.get("config", {})))
         return fixed
 
     def _accept_start(self, reply, fixed, *, resumed=False):
@@ -1032,6 +1110,7 @@ class ManagedTransport:
                     ]
                     with self._state:
                         self._tui = subprocess.Popen(args, cwd=self.worktree, env=self.env)
+                        self._verify_process(self._tui)
                         self._frontend = self._daemon(self._serve_front, listener, endpoint)
                     self._tui.wait()
                     self._check()
