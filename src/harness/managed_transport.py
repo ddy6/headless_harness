@@ -23,6 +23,7 @@ from pathlib import Path
 from uuid import UUID
 
 from . import managed_wire as wire
+from . import terminal_settings as preferences
 from .managed_policy import READ_ONLY, RootPermissions
 
 _RPC_TIMEOUT = 8
@@ -41,6 +42,10 @@ _CHILD_MAIL = "harness_mail"
 
 class GraphTurnBusy(Exception):
     """A graph prompt lost the idle boundary before submission."""
+
+
+class GraphPermissionPending(GraphTurnBusy):
+    """A root permission transition fenced the graph request before its native write."""
 
 
 _GLOBAL_READS = {
@@ -252,6 +257,7 @@ class _Request:
     joined_turn: str | None = None
     reply: dict | None = None
     ready: threading.Event = field(default_factory=threading.Event)
+    default_values: dict | None = None
 
 
 @dataclass
@@ -259,6 +265,7 @@ class _Turn:
     sequence: int
     writer: str | None = None
     admitted: bool = False
+    submitted_tier: dict = field(default_factory=dict)
     completed: bool = False
     usage_stamp: tuple[int, int] | None = None
     calls: dict = field(default_factory=dict)
@@ -369,6 +376,19 @@ class ManagedTransport:
         self.codex, self.worktree = str(codex), Path(worktree).resolve(strict=True)
         self.executable_digest = executable_digest
         self.root_permissions = root_permissions or RootPermissions(self.worktree)
+        self.family_permissions = self.root_permissions
+        self.narrow_policy = self.family_permissions.read_only_root()
+        self.narrow_attested = not self.narrow_policy.narrowed
+        self.permission_pending = None
+        self.permission_acknowledged = self.permission_observed = False
+        self.receiving_settings = None
+        self.on_preference = None
+        self.preference_ready = lambda: True
+        self.offered_profiles = set()
+        self._selected_tier = {}
+        self._requested_tier = {}
+        self._tier_observation = False
+        self._tier_ack = False
         if self.root_permissions.worktree != self.worktree:
             raise ValueError("Managed root permissions must match the selected worktree")
         self.server_profile = None
@@ -452,6 +472,17 @@ class ManagedTransport:
                     self.root_permissions.server_profile_argument(self.server_profile),
                 )
             )
+        if self.narrow_policy.narrowed:
+            if self.server_profile is None:
+                args.extend(("-c", 'default_permissions=":read-only"'))
+            args.extend(
+                (
+                    "-c",
+                    self.narrow_policy.server_profile_argument(
+                        self.narrow_policy.narrow_declaration()
+                    ),
+                )
+            )
         for setting in self.settings:
             args.extend(("--enable", setting))
         for role, snapshot in self._role_files.items():
@@ -501,9 +532,15 @@ class ManagedTransport:
                 },
             )
             self._send({"method": "initialized"})
-            if self.root_permissions.development or self.server_profile is not None:
+            if (
+                self.root_permissions.development
+                or self.server_profile is not None
+                or self.narrow_policy.narrowed
+            ):
                 config = self._request("config/read", {"cwd": str(self.worktree)})
                 requirements = self._request("configRequirements/read", {})
+                if self.narrow_policy.narrowed:
+                    self.narrow_attested = self.narrow_policy.narrow_config_matches(config)
                 if not self._development_config_matches(config, requirements):
                     raise ManagedTransportError(
                         "The native configuration cannot attest the managed permission profile"
@@ -652,10 +689,25 @@ class ManagedTransport:
                 not self._grants or request.params.get("threadId") != self._thread
             ):
                 raise ManagedRPCError(request.method, {"code": -32000})
+            if self.permission_pending and request.method in {"turn/start", "turn/steer"}:
+                raise ManagedRPCError(
+                    request.method,
+                    {"code": -32000},
+                    refusal="permission change pending; reconnect the original thread",
+                )
+            if request.method == "thread/settings/update" and self._requested_tier:
+                raise ManagedRPCError(
+                    request.method,
+                    {"code": -32000},
+                    refusal="Await the previous native tier update",
+                )
             if request.method == "turn/start":
                 if self._turn_opening is not None or self._turn_responses:
                     raise ManagedRPCError(request.method, {"code": -32000})
                 self._turn_opening = request
+            if request.method == "thread/settings/update" and "serviceTier" in request.params:
+                self._requested_tier = {"serviceTier": request.params["serviceTier"]}
+                self._tier_ack = self._tier_observation = False
             self._next_id += 1
             request_id = self._next_id
             request.sequence = self._sequence
@@ -715,6 +767,7 @@ class ManagedTransport:
             turn = self._turns.get(boundary)
             return bool(
                 self._grants
+                and self.permission_pending is None
                 and self._thread == thread
                 and turn
                 and turn.admitted
@@ -729,6 +782,8 @@ class ManagedTransport:
     def begin_idle_turn(self, boundary, params, *, eligible=None):
         """Serialize the final idle-boundary check and write, without waiting on a native reply."""
         with self._state:
+            if self.permission_pending is not None:
+                raise GraphPermissionPending()
             if not self.idle_after(params["threadId"], boundary):
                 raise GraphTurnBusy()
             request = _Request("turn/start", self._turn_params("turn/start", params), "controller")
@@ -1101,6 +1156,10 @@ class ManagedTransport:
             and reply.get("approvalPolicy") == _APPROVAL
             and reply.get("model") == fixed.get("model")
             and (
+                "serviceTier" not in fixed
+                or ("serviceTier" in reply and fixed["serviceTier"] in (None, reply["serviceTier"]))
+            )
+            and (
                 "modelProvider" not in fixed or reply.get("modelProvider") == fixed["modelProvider"]
             )
             and (not thread.get("turns") if not resumed else thread["id"] == self._resume_id)
@@ -1112,6 +1171,8 @@ class ManagedTransport:
             raise ManagedTransportError("Managed Codex start did not verify the effective scope")
         with self._state:
             self._thread = thread["id"]
+            if "serviceTier" in fixed:
+                self._selected_tier = {"serviceTier": fixed["serviceTier"]}
             self._scope = {
                 key: reply.get(key)
                 for key in _DEFAULT_TURN_FIELDS
@@ -1122,6 +1183,7 @@ class ManagedTransport:
                     "modelProvider",
                     "reasoningEffort",
                 }
+                if key != "serviceTier" or key in reply
             }
 
     def run_new_tui(self, *, argv, start_params, on_started, resume_thread_id=None):
@@ -1285,13 +1347,13 @@ class ManagedTransport:
         completed.wait(0.5)
 
     @staticmethod
-    def _refuse(front, request_id):
+    def _refuse(front, request_id, message="Operation unavailable in this managed Codex terminal"):
         front.send(
             {
                 "id": request_id,
                 "error": {
                     "code": -32000,
-                    "message": "Operation unavailable in this managed Codex terminal",
+                    "message": message,
                 },
             }
         )
@@ -1348,6 +1410,7 @@ class ManagedTransport:
                             "model",
                             "config",
                             "modelProvider",
+                            "serviceTier",
                             "runtimeWorkspaceRoots",
                         )
                         if key in self._start_params
@@ -1395,6 +1458,32 @@ class ManagedTransport:
                     {"id": request_id, "result": {"data": [self._thread], "nextCursor": None}}
                 )
                 return
+        elif method == "permissionProfile/list":
+            if (
+                not self._started
+                or not self._grants
+                or set(params) - {"cursor", "cwd", "limit"}
+                or params.get("cwd") not in (None, str(self.worktree))
+            ):
+                self._refuse(front, request_id)
+                return
+            params = {**params, "cwd": str(self.worktree)}
+        elif method in {"config/batchWrite", "config/value/write"}:
+            values = preferences.default_edit(method, params, preferences.user_config(self.env))
+            if (
+                not self._started
+                or not self._grants
+                or not self.preference_ready()
+                or values is None
+            ):
+                self._refuse(front, request_id)
+                return
+            request = _Request(method, params, "terminal", request_id, front, default_values=values)
+            self._submit(request)
+            return
+        elif method == "thread/settings/update" and params.get("permissions") is not None:
+            self._select_permission(front, request_id, params)
+            return
         elif method == "thread/settings/update":
             params = self._model_selection(params)
             if params is None:
@@ -1406,7 +1495,7 @@ class ManagedTransport:
             except ManagedRPCError as error:
                 if method == "turn/start":
                     self._startup_issue(error.refusal or "terminal grant unavailable")
-                self._refuse(front, request_id)
+                self._refuse(front, request_id, error.refusal or "Terminal grant unavailable")
                 return
         elif method not in _GLOBAL_READS and not (
             (
@@ -1435,15 +1524,26 @@ class ManagedTransport:
 
     def _model_selection(self, params):
         """Translate the enrolled terminal's native model picker into a scoped update."""
-        if not self._started or params.get("threadId") != self._thread:
+        if (
+            not self._started
+            or params.get("threadId") != self._thread
+            or self.permission_pending
+            or self._requested_tier
+        ):
             return None
         fields = {"threadId", "model", "effort", "collaborationMode", "serviceTier"}
         if any(key not in fields and value is not None for key, value in params.items()):
             return None
-        if params.get("serviceTier") not in (None, "default"):
+        if params.get("serviceTier") not in preferences.TIERS:
             return None
         change = {key: params[key] for key in ("model", "effort") if params.get(key) is not None}
-        if not change or not all(_identifier(value) for value in change.values()):
+        if "model" in change and not preferences.model_id(change["model"]):
+            return None
+        if "effort" in change and change["effort"] not in preferences.EFFORTS:
+            return None
+        if "serviceTier" in params:
+            change["serviceTier"] = params["serviceTier"]
+        if not change:
             return None
         mode = params.get("collaborationMode")
         if mode is not None and not self._same_collaboration(
@@ -1453,6 +1553,167 @@ class ManagedTransport:
         ):
             return None
         return {"threadId": self._thread, **change}
+
+    def _select_permission(self, front, request_id, params):
+        selected = params["permissions"]
+        allowed = {"threadId", "permissions", "approvalPolicy", "approvalsReviewer"}
+        # The stock picker includes the preset's review preference. Select only its
+        # offered profile and independently preserve the authenticated reviewer.
+        reviewer = self._scope.get("approvalsReviewer")
+        preset = (
+            params.get("approvalPolicy") == _APPROVAL and params.get("approvalsReviewer") == "user"
+        )
+        if (
+            not self._started
+            or not self._grants
+            or not self.on_preference
+            or not self.preference_ready()
+            or params.get("threadId") != self._thread
+            or not isinstance(selected, str)
+            or params.get("approvalPolicy") not in (None, _APPROVAL)
+            or (not preset and params.get("approvalsReviewer") not in (None, reviewer))
+            or selected not in self.offered_profiles
+            or any(v is not None and k not in allowed for k, v in params.items())
+        ):
+            reason = "The requested root permission is unavailable under the enrolled policy."
+            self._refuse_permission(front, request_id, params, reason)
+            return
+        narrowing = selected == self.narrow_policy.name
+        target = self.narrow_policy if narrowing else self.family_permissions
+        with self._state:
+            busy = (
+                self.permission_pending
+                or self._active_turn
+                or self._turn_opening
+                or self._turn_responses
+                or self._requested_tier
+                or any(r.method == "thread/settings/update" for r in self._requests.values())
+            )
+            if not busy:
+                self.permission_pending = target
+                self.permission_acknowledged = self.permission_observed = False
+        if busy:
+            self._refuse_permission(
+                front,
+                request_id,
+                params,
+                "Wait for the current turn or settings change before selecting permissions.",
+            )
+            return
+        try:
+            self.on_preference(
+                "permission",
+                {
+                    "state": "pending",
+                    "requested": READ_ONLY if narrowing else selected,
+                    "mode": "read-only" if narrowing else "enrolled",
+                    "effective": READ_ONLY
+                    if self.root_permissions.narrowed
+                    else self.root_permissions.name,
+                    "scope": "root",
+                    "domain_revision": self.family_permissions.domain_revision,
+                },
+            )
+        except Exception:
+            self._revoke()
+            raise
+        if not narrowing:
+            self._refuse(
+                front,
+                request_id,
+                "Permission choice saved. Reconnect this same root to verify its enrolled write scope.",
+            )
+            return
+        self._submit(
+            _Request(
+                "thread/settings/update",
+                {
+                    "threadId": self._thread,
+                    "permissions": target.name,
+                    **({"approvalsReviewer": reviewer} if reviewer else {}),
+                },
+                "terminal",
+                request_id,
+                front,
+            )
+        )
+
+    def _refuse_permission(self, front, request_id, params, reason):
+        selected = params["permissions"]
+        if (
+            self._started
+            and self._grants
+            and self.on_preference
+            and self.preference_ready()
+            and params.get("threadId") == self._thread
+            and selected in (READ_ONLY, self.narrow_policy.name, self.family_permissions.name)
+        ):
+            self.on_preference(
+                "limitation",
+                {
+                    "state": "refused",
+                    "operation": "permission selection",
+                    "requested": {"permissions": selected},
+                    "reason": reason,
+                    "effective": READ_ONLY
+                    if self.root_permissions.narrowed
+                    else self.root_permissions.name,
+                    "domain_revision": self.family_permissions.domain_revision,
+                },
+            )
+        self._refuse(front, request_id, reason)
+
+    def _confirm_permission(self):
+        # Both the native success reply and the observed profile belong to this
+        # live selection. Keep work fenced until its receipt is durable.
+        if not (
+            self.permission_acknowledged
+            and self.permission_observed
+            and self.permission_pending == self.narrow_policy
+            and self.root_permissions == self.narrow_policy
+            and self._grants
+        ):
+            return
+        self.on_preference(
+            "permission",
+            {
+                "scope": "root",
+                "state": "verified",
+                "mode": "read-only",
+                "requested": READ_ONLY,
+                "effective": READ_ONLY,
+                "native_profile": self.root_permissions.name,
+                "domain_revision": self.family_permissions.domain_revision,
+            },
+        )
+        with self._state:
+            self.permission_pending = None
+
+    def _confirm_tier(self):
+        if (
+            self._requested_tier
+            and self._tier_ack
+            and (self._tier_observation or self._requested_tier["serviceTier"] is None)
+        ):
+            # A reset may retain the very same effective value from the user or project layer.
+            self._selected_tier, self._requested_tier = self._requested_tier, {}
+            return True
+        return False
+
+    def tier_choice(self):
+        with self._state:
+            return (
+                {
+                    **self._selected_tier,
+                    **(
+                        {"observedTier": self._scope["serviceTier"]}
+                        if "serviceTier" in self._scope
+                        else {}
+                    ),
+                }
+                if self._grants
+                else {}
+            )
 
     def root_settings(self, thread_id):
         """Effective settings reported by the enrolled native root."""
@@ -1485,6 +1746,10 @@ class ManagedTransport:
             allowed.add("expectedTurnId")
         elif method == "turn/interrupt":
             allowed = {"threadId", "turnId"}
+        if method == "turn/start":
+            for key in ("serviceTier", "serviceTierForTurn"):
+                if key in params and params[key] in preferences.TIERS:
+                    allowed.add(key)
         comparable = {
             "cwd": str(self.worktree),
             "approvalPolicy": _APPROVAL,
@@ -1497,6 +1762,10 @@ class ManagedTransport:
         if not self._started or self._thread is None or params.get("threadId") != self._thread:
             self._revoke()
             raise ManagedRPCError(method, {"code": -32000}, refusal="terminal thread mismatch")
+        if method != "turn/interrupt" and self.permission_pending:
+            raise ManagedRPCError(
+                method, {"code": -32000}, refusal="Root permission change awaits verified adoption."
+            )
         for key, value in params.items():
             if (
                 key not in allowed
@@ -1505,6 +1774,18 @@ class ManagedTransport:
                     method == "turn/start"
                     and (
                         (key in comparable and value == comparable[key])
+                        or (
+                            key == "permissions"
+                            and self.root_permissions.narrowed
+                            and value == READ_ONLY
+                        )
+                        or (
+                            key == "approvalsReviewer"
+                            and value == "user"
+                            and params.get("permissions") == READ_ONLY
+                            and self.root_permissions.narrowed
+                            and comparable["approvalsReviewer"] == "auto_review"
+                        )
                         or (key, value) == ("turnTrigger", "user")
                         or (key, value) == ("serviceTier", "default")
                         or (
@@ -1705,6 +1986,67 @@ class ManagedTransport:
             request.reply = reply
             if "error" in reply and request.method not in _OPENING_READS:
                 self._opening_effect = "uncertain"
+        if request.front is not None and request.method == "permissionProfile/list":
+            result = reply.get("result")
+            if isinstance(result, dict):
+                rows = []
+                for row in result.get("data", []):
+                    if not isinstance(row, dict) or row.get("allowed") is not True:
+                        continue
+                    if row.get("id") == self.narrow_policy.name and self.narrow_attested:
+                        # The stock terminal joins the picker result to its native
+                        # settings event by profile ID. Keep the generated identity.
+                        rows.append({**row, "description": "Read Only (enrolled root)"})
+                    elif row.get("id") == self.family_permissions.name:
+                        rows.append(row)
+                if not request.params.get("cursor"):
+                    self.offered_profiles.clear()
+                self.offered_profiles.update(row["id"] for row in rows)
+                reply = {**reply, "result": {**result, "data": rows}}
+        if request.default_values is not None and self.on_preference:
+            receipt = preferences.default_receipt(
+                preferences.user_config(self.env), reply, request.default_values
+            )
+            self._schedule(self._finish_default, request, reply, receipt)
+            return
+        if (
+            request.front is not None
+            and request.method == "thread/settings/update"
+            and request.params.get("permissions") == self.narrow_policy.name
+            and "result" in reply
+        ):
+            self.permission_acknowledged = True
+            self._confirm_permission()
+        if request.method == "thread/settings/update" and "error" in reply:
+            if "serviceTier" in request.params:
+                self._requested_tier = {}
+            if self.on_preference and self.preference_ready():
+                self.on_preference(
+                    "limitation",
+                    {
+                        "state": "refused",
+                        "operation": request.method,
+                        "code": reply["error"].get("code"),
+                        "requested": {
+                            k: v
+                            for k, v in request.params.items()
+                            if k in ("model", "effort", "serviceTier", "permissions")
+                        },
+                    },
+                )
+        if (
+            request.method == "thread/settings/update"
+            and "result" in reply
+            and "serviceTier" in request.params
+        ):
+            with self._state:
+                self._tier_ack = True
+                confirmed = self._confirm_tier()
+                self._state.notify_all()
+            if confirmed and self.on_event:
+                self.on_event(
+                    {"method": "harness/root-tier-confirmed", "params": {"threadId": self._thread}}
+                )
         delivered = True
         if request.front is not None:
             if request.method == "thread/start" and "error" in reply:
@@ -1733,8 +2075,83 @@ class ManagedTransport:
                         self._join(turn_id)
             request.ready.set()
 
+    def _read_default_layers(self):
+        read = _Request(
+            "config/read", {"cwd": str(self.worktree), "includeLayers": True}, "controller"
+        )
+        request_id = self._submit(read)
+        if not read.ready.wait(_PROOF_TIMEOUT):
+            # An optional readback can expire without invalidating a completed save.
+            with self._state:
+                self._requests.pop(request_id, None)
+            return None
+        return (read.reply or {}).get("result")
+
+    def _finish_default(self, request, reply, receipt):
+        if "saved" in receipt:
+            try:
+                readback = self._read_default_layers()
+            except (ManagedTransportError, OSError):
+                readback = None
+            preferences.observe_default(receipt, readback, preferences.user_config(self.env))
+        self.on_preference("default", receipt)
+        self._front_send(request.front, {**reply, "id": request.frontend_id})
+        request.ready.set()
+
+    def _restore_terminal_choice(self, result, fixed):
+        """A loaded native root can return its old settings on a second resume."""
+        model = fixed["model"]
+        effort = fixed["config"]["model_reasoning_effort"]
+        tier = {k: fixed[k] for k in ("serviceTier",) if k in fixed}
+        actual = result.get("model"), result.get("reasoningEffort")
+        if actual not in (self.receiving_settings, (model, effort)):
+            raise ManagedTransportError(
+                "Receiving root settings do not match its original receipt."
+            )
+        if actual == (model, effort) and all(
+            k in result and (v is None or result[k] == v) for k, v in tier.items()
+        ):
+            return result
+        # Validate identity, grant, provider and old model/effort before addressing
+        # this root. A resume reply alone cannot prove the replacement choice.
+        prior = {
+            **fixed,
+            "model": actual[0],
+            "config": {**fixed["config"], "model_reasoning_effort": actual[1]},
+        }
+        prior.pop("serviceTier", None)
+        self._accept_start(result, prior, resumed=True)
+        self._request(
+            "thread/settings/update",
+            {"threadId": self._thread, "model": model, "effort": effort, **tier},
+        )
+        with self._state:
+
+            def observed():
+                return (
+                    not self._grants
+                    or (self._scope.get("model"), self._scope.get("reasoningEffort"))
+                    == (model, effort)
+                    and (not tier or self._selected_tier == tier and not self._requested_tier)
+                )
+
+            if not self._state.wait_for(observed, timeout=_RPC_TIMEOUT) or not self._grants:
+                raise ManagedTransportError(
+                    "Receiving root did not attest the selected substitute."
+                )
+            return {
+                **result,
+                **{
+                    k: self._scope[k]
+                    for k in ("model", "reasoningEffort", "serviceTier")
+                    if k in self._scope
+                },
+            }
+
     def _finish_start(self, request, result):
         try:
+            if request.method == "thread/resume" and self.receiving_settings is not None:
+                result = self._restore_terminal_choice(result, request.params)
             self._accept_start(result, request.params, resumed=request.method == "thread/resume")
             self._on_started(result)
         except Exception:
@@ -1755,6 +2172,11 @@ class ManagedTransport:
             return
         self._turn_responses.pop(turn_id)
         if turn.writer is None and turn.sequence > request.sequence and self._grants:
+            turn.submitted_tier = {
+                k: request.params[k]
+                for k in ("serviceTier", "serviceTierForTurn")
+                if k in request.params
+            }
             turn.writer = request.writer
             turn.usage_stamp = self._usage_stamp()
             request.joined_turn = turn_id
@@ -1775,15 +2197,24 @@ class ManagedTransport:
         if method == "thread/settings/updated":
             settings = params.get("threadSettings")
             with self._state:
+                narrower = (
+                    isinstance(settings, dict)
+                    and self.permission_pending is not None
+                    and self.permission_pending == self.narrow_policy
+                    and self.permission_pending.matches_start(
+                        {**settings, "sandbox": settings.get("sandboxPolicy")}
+                    )
+                )
+                policy = self.permission_pending if narrower else self.root_permissions
                 if (
                     not isinstance(settings, dict)
                     or settings.get("cwd") != str(self.worktree)
                     or settings.get("approvalPolicy") != _APPROVAL
                     or settings.get("approvalsReviewer") != self._scope.get("approvalsReviewer")
-                    or settings.get("sandboxPolicy") != self._scope.get("sandbox")
-                    or not self.root_permissions.matches_profile(
-                        settings.get("activePermissionProfile")
+                    or (
+                        not narrower and settings.get("sandboxPolicy") != self._scope.get("sandbox")
                     )
+                    or not policy.matches_profile(settings.get("activePermissionProfile"))
                     or settings.get("modelProvider") != self._scope.get("modelProvider")
                     or not _identifier(settings.get("model"))
                     or not _identifier(settings.get("effort"))
@@ -1791,9 +2222,24 @@ class ManagedTransport:
                     self._revoke()
                     self._startup_issue("native settings changed outside the verified scope")
                 else:
+                    if "serviceTier" in settings:
+                        self._scope["serviceTier"] = settings["serviceTier"]
+                        if self._requested_tier:
+                            self._tier_observation = self._requested_tier["serviceTier"] in (
+                                settings["serviceTier"],
+                                None,
+                            )
+                            self._confirm_tier()
+                    if narrower:
+                        self.permission_observed = True
+                        self.root_permissions = policy
+                        self._scope["sandbox"] = settings["sandboxPolicy"]
                     self._scope.update(
                         model=settings["model"], reasoningEffort=settings.get("effort")
                     )
+                    self._state.notify_all()
+            if narrower:
+                self._confirm_permission()
             return
         turn_id = (
             params.get("turn", {}).get("id")
@@ -1931,6 +2377,11 @@ class ManagedTransport:
             thread_id = self._thread
         if self.on_admitted is not None:
             self.on_admitted(thread_id, turn_id)
+        if self.on_preference and self.preference_ready() and turn.submitted_tier:
+            self.on_preference(
+                "turn",
+                {"scope": "turn", "turn": turn_id, "writer": turn.writer, **turn.submitted_tier},
+            )
         with self._state:
             turn.admitted = True
 

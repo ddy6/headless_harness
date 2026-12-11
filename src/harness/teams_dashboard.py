@@ -88,6 +88,8 @@ def _seat_row(seat, preview):
 
     alias = escape(seat["alias"]) + (" (fork)" if seat["fork"] else "")
     status = _LABELS[seat["status"]]
+    if prefs := seat.get("terminal_preferences"):
+        status += f"<small>{escape(prefs['summary'])}</small>"
     if builds := seat.get("connected_builds"):
         status += f"<small>{escape(builds['summary'])}</small>"
     if "lineage" in seat:

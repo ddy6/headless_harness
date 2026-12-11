@@ -313,7 +313,18 @@ def test_domain_operator_controls(project, monkeypatch, capsys):
     repo = project
 
     def cli(*args, code=0):
-        assert main(["domains", *args, "--json"]) == code
+        assert (
+            main(
+                [
+                    "domains",
+                    args[0],
+                    "--json",
+                    *(["--"] if args[0] in {"confirm", "cancel"} else []),
+                    *args[1:],
+                ]
+            )
+            == code
+        )
         return json.loads(capsys.readouterr().out)
 
     initial = cli("list")
@@ -347,6 +358,23 @@ def test_domain_operator_controls(project, monkeypatch, capsys):
     assert cli("confirm", removal["ticket"])["revision"] == 2
     assert (repo.worktree / ".harness/team.toml").read_bytes() == raw
     assert send("list-domains", **fields)["result"]["domains"] == []
+
+
+def test_copyable_domain_tickets_with_option_prefix(project, monkeypatch, capsys):
+    tickets = iter(("-" + "a" * 42, "-" + "b" * 42))
+    monkeypatch.setattr(domains.secrets, "token_urlsafe", lambda _: next(tickets))
+    for verb in ("cancel", "confirm"):
+        assert main(["domains", "add", "github.com"]) == 0
+        line = next(
+            line
+            for line in capsys.readouterr().out.splitlines()
+            if f"harness domains {verb} -- -" in line
+        )
+        ticket = line.split()[-1]
+        assert main(["domains", verb, "--json", "--", ticket]) == 0
+        assert json.loads(capsys.readouterr().out)["ok"]
+        assert main(["domains", verb, "--json", "--", ticket]) == 3
+        capsys.readouterr()
 
 
 def test_linked_and_second_team(project, tmp_path, monkeypatch, capsys):

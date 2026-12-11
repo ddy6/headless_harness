@@ -801,7 +801,7 @@ def test_attachment_digest_is_private_and_checked_on_read(team):
 
 @pytest.mark.parametrize("lost", [True, False])
 def test_managed_graph_respects_wait_owner_and_dispatches_once(team, monkeypatch, lost):
-    from harness.managed_transport import ManagedTransportError
+    from harness.managed_transport import GraphPermissionPending, ManagedTransportError
 
     plan = {
         "schema": 1,
@@ -825,8 +825,11 @@ def test_managed_graph_respects_wait_owner_and_dispatches_once(team, monkeypatch
     )
     box.root, box.thread = team.engine, team.engine.thread
     calls = []
+    pending = True
 
     def start(boundary, params):
+        if pending:
+            raise GraphPermissionPending()
         calls.append(params["clientUserMessageId"])
         if lost:
             raise ManagedTransportError("fixture lost reply")
@@ -844,8 +847,18 @@ def test_managed_graph_respects_wait_owner_and_dispatches_once(team, monkeypatch
     box.graph.finished_turn({"id": "original", "status": "interrupted"})
     box.receive("@graph")
     assert not calls
+    original = graph.cursor(team.directory)["current"]
     box.graph.finished_turn({"id": "original", "status": "completed"})
+    held = graph.cursor(team.directory)
+    assert held["current"]["occurrence"] == original["occurrence"]
+    assert held["current"]["phase"] == "queued" and held["blocked"] is None and not calls
+    assert (
+        graph.reserve(team.directory, seat="engine", lineage="foreign", epoch=2, boundary="other")
+        is None
+    )
+    pending = False
     box.receive("@graph")
+    assert graph.cursor(team.directory)["current"]["occurrence"] == original["occurrence"]
     assert len(calls) == 1
     if lost:
         assert graph.cursor(team.directory)["blocked"] == "delivery-unknown"

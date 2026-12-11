@@ -573,6 +573,11 @@ def reserve(
             return None
         if current["phase"] != "queued" or current["seat"] != seat:
             return None
+        if current["lineage"] is not None and (lineage, epoch) != (
+            current["lineage"],
+            current["epoch"],
+        ):
+            return None
         if (
             not operator
             and db.execute(
@@ -659,12 +664,21 @@ def delivery(directory, *, token, disposition, native_turn=None, compact=False):
         return (_cursor if compact else _report)(db, _state(db))
 
 
-def defer_unsubmitted(directory, *, token):
+def defer_unsubmitted(directory, *, token, permission_pending=False):
     """Yield a reserved graph step when competing native input won before any write."""
     with _write(directory) as (db, state):
         row = _claim(db, state, token)
         if row["phase"] != "reserved" or row["operator"]:
             raise GraphConflict("Only an unsubmitted managed reservation can yield its turn.")
+        if permission_pending:
+            # The worker proved that it sent nothing. Keep the same occurrence
+            # and generation, and invalidate the never-delivered token.
+            db.execute(
+                "UPDATE occurrences SET phase='queued',token=NULL,boundary=NULL WHERE id=?",
+                (row["id"],),
+            )
+            _event(db, row["id"], "permission-pending", {"boundary": row["boundary"]})
+            return
         db.execute("UPDATE occurrences SET phase='not-submitted' WHERE id=?", (row["id"],))
         _event(db, row["id"], "operator-turn-won", {})
         handoff = json.loads(row["handoff"]) if row["handoff"] is not None else None

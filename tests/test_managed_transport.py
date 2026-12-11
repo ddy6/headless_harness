@@ -771,6 +771,20 @@ def test_local_eligibility_ends_before_dispatch(graph_boundary):
     assert broker.idle_after(broker.thread, boundary)
 
 
+def test_pending_permission_defers_graph_before_native_submission(graph_boundary):
+    broker, boundary, params = graph_boundary
+    before = list(broker.native)
+    broker.permission_pending = broker.family_permissions
+    assert not broker.idle_after(broker.thread, boundary)
+    with pytest.raises(GraphTurnBusy):
+        broker.begin_idle_turn(boundary, params)
+    assert broker.native == before
+    broker.permission_pending = None
+    request, _ = broker.begin_idle_turn(boundary, params)
+    assert request.params["clientUserMessageId"] == params["clientUserMessageId"]
+    assert len(broker.native) == len(before) + 1
+
+
 def test_pending_terminal_start_fences_graph_and_other_starts(graph_boundary, monkeypatch):
     broker, boundary, params = graph_boundary
     turn_id = "competing-terminal-turn"
@@ -1087,7 +1101,11 @@ def test_changed_policy_refuses_input_and_invalidates_existing_grant(tmp_path):
             },
         },
     }
-    assert broker._turn_params("turn/start", params) == {"threadId": broker.thread, "input": []}
+    assert broker._turn_params("turn/start", params) == {
+        "threadId": broker.thread,
+        "input": [],
+        "serviceTier": "default",
+    }
     params["collaborationMode"]["settings"]["developer_instructions"] = "new instructions"
     before = list(broker.native)
     broker.terminal_request("turn/start", params)
@@ -1137,6 +1155,7 @@ def test_terminal_model_selection_follows_effective_native_settings(tmp_path, mo
     assert broker.native[-1]["params"] == {
         "threadId": broker.thread,
         "effort": "high",
+        "serviceTier": "default",
         **({"model": model} if model else {}),
     }
     broker.native_reply({})
@@ -1150,12 +1169,14 @@ def test_terminal_model_selection_follows_effective_native_settings(tmp_path, mo
         "model": selected,
         "effort": "high",
     }
+    settings["serviceTier"] = "default"
     broker.event("thread/settings/updated", threadId=str(uuid4()), threadSettings=settings)
     assert broker.root_settings(broker.thread) == ("fixture-model", "medium")
     broker.event("thread/settings/updated", threadSettings=settings)
     assert broker.root_settings(broker.thread) == (selected, "high")
     assert broker.writer_for(broker.thread, "owned") == "terminal"
     assert broker._turn_params("turn/start", params | {"input": []}) == {
+        "serviceTier": "default",
         "threadId": broker.thread,
         "input": [],
     }
@@ -1173,7 +1194,7 @@ def test_settings_command_can_only_change_permitted_root_pair(tmp_path):
         {"model": ["bad"]},
         {"cwd": "/tmp"},
         {"effort": {}},
-        {"serviceTier": "priority"},
+        {"serviceTier": "unrecognized"},
         {"modelProvider": "other"},
         {
             "collaborationMode": {
@@ -1611,3 +1632,256 @@ def test_first_writer_name_readback_allows_ordered_settings(tmp_path, monkeypatc
         assert [tuple(row) for row in observed] == [
             (reservation["lineage"], reservation["epoch"], "high")
         ]
+
+
+@pytest.mark.parametrize("tier", ["priority", "default", None])
+@pytest.mark.parametrize("save_ok", [True, False])
+@pytest.mark.parametrize("thread_ok", [True, False])
+def test_terminal_thread_and_user_default_are_independent(tmp_path, tier, save_ok, thread_ok):
+    config = tmp_path / "config.toml"
+    broker = Broker(tmp_path, env={"CODEX_HOME": str(tmp_path)})
+    receipts = []
+    broker.on_preference = lambda kind, detail: receipts.append((kind, detail))
+    broker.enroll()
+    broker.terminal_request(
+        "thread/settings/update", {"threadId": broker.thread, "serviceTier": tier}
+    )
+    if thread_ok:
+        broker.native_reply({})
+        reply = broker.start_result()
+        broker.event(
+            "thread/settings/updated",
+            threadSettings={
+                "cwd": str(tmp_path),
+                "approvalPolicy": "on-request",
+                "activePermissionProfile": reply["activePermissionProfile"],
+                "sandboxPolicy": reply["sandbox"],
+                "model": reply["model"],
+                "effort": reply["reasoningEffort"],
+                "serviceTier": tier,
+            },
+        )
+    else:
+        broker._handle_server({"id": broker.native[-1]["id"], "error": {"code": -32602}})
+    assert ("serviceTier" in broker.tier_choice()) == thread_ok
+    saved = "fast" if tier == "priority" else tier
+    edit = {"mergeStrategy": "replace", "keyPath": "service_tier", "value": saved}
+    broker.terminal_request("config/batchWrite", {"edits": [edit], "reloadUserConfig": True})
+    assert broker.native[-1]["method"] == "config/batchWrite"
+    if save_ok:
+        config.write_text("service_tier = " + json.dumps(saved) + "\n" if saved else "")
+        broker.native_reply({"status": "ok", "filePath": str(config), "version": "v2"})
+        user = {"name": {"type": "user", "file": str(config)}, "version": "v2"}
+        project = {
+            "name": {"type": "project", "dotCodexFolder": str(tmp_path / ".codex")},
+            "version": "p1",
+        }
+        broker._read_default_layers = lambda: {
+            "config": {"service_tier": "default"},
+            "origins": {"service_tier": project},
+            "layers": [
+                dict(project, config={"service_tier": "default"}),
+                dict(user, config={"service_tier": saved} if saved else {}),
+            ],
+        }
+        broker.drain_actions()
+        assert receipts[-1][1]["effective_layers"] == {"service_tier": "project"}
+        assert receipts[-1][1]["effective_default"] == {"service_tier": "default"}
+        assert receipts[-1][1]["saved"] == {"service_tier": saved}
+    else:
+        broker._handle_server({"id": broker.native[-1]["id"], "error": {"code": -32602}})
+        broker.drain_actions()
+        assert receipts[-1][1]["state"] == "refused"
+    assert receipts[-1][0] == "default" and receipts[-1][1]["scope"] == "user"
+    before = list(broker.native)
+    for body in (
+        {"edits": [edit, dict(edit, keyPath="sandbox_mode")]},
+        {"edits": [edit], "filePath": str(tmp_path / "project.toml")},
+    ):
+        broker.terminal_request("config/batchWrite", body)
+        assert broker.native == before and "error" in broker.front.messages[-1]
+    broker.turn_start("after-save")
+    assert broker.admitted_turn(broker.thread, "after-save")
+
+
+@pytest.mark.parametrize("reply_first", [False, True])
+def test_narrow_permission_requires_original_scope_and_native_event(tmp_path, reply_first):
+    broker, start = workspace_start(tmp_path)
+    start["approvalsReviewer"] = "auto_review"
+    receipts = []
+    broker.on_preference = lambda kind, detail: receipts.append((kind, detail))
+    broker.terminal_request("thread/start", {})
+    broker.native_reply(start)
+    broker.drain_actions()
+    broker.narrow_attested = True
+    broker.terminal_request("permissionProfile/list", {})
+    broker.native_reply(
+        {
+            "data": [
+                {"id": name, "allowed": True}
+                for name in (
+                    broker.narrow_policy.name,
+                    broker.family_permissions.name,
+                    ":danger-full-access",
+                )
+            ]
+        }
+    )
+    assert [r["id"] for r in broker.front.messages[-1]["result"]["data"]] == [
+        broker.narrow_policy.name,
+        broker.family_permissions.name,
+    ]
+    params = {
+        "threadId": broker.thread,
+        "permissions": broker.narrow_policy.name,
+        "approvalPolicy": None,
+        "approvalsReviewer": None,
+    }
+    before = list(broker.native)
+    for bad in (
+        dict(params, threadId=str(uuid4())),
+        dict(params, permissions=":danger-full-access"),
+        dict(params, permissions=":read-only"),
+        dict(params, approvalPolicy="never"),
+        dict(params, approvalsReviewer="untrusted"),
+    ):
+        broker.terminal_request("thread/settings/update", bad)
+        assert broker.native == before
+    # A pending Fast update competes with a stock picker request, even after
+    # the reply when its matching settings notification is still outstanding.
+    broker.terminal_request(
+        "thread/settings/update", {"threadId": broker.thread, "serviceTier": "priority"}
+    )
+    broker.native_reply({})
+    sent = len(broker.native)
+    broker.terminal_request("thread/settings/update", params)
+    assert len(broker.native) == sent and broker.permission_pending is None and broker._grants
+    assert receipts[-1][0] == "limitation" and receipts[-1][1]["state"] == "refused"
+    broker.event(
+        "thread/settings/updated",
+        threadSettings={
+            "cwd": str(tmp_path),
+            "model": "fixture-model",
+            "effort": "medium",
+            "serviceTier": "priority",
+            "approvalsReviewer": "auto_review",
+            "approvalPolicy": "on-request",
+            "activePermissionProfile": start["activePermissionProfile"],
+            "sandboxPolicy": start["sandbox"],
+        },
+    )
+    broker.terminal_request("thread/settings/update", params)
+    select_id = broker.native[-1]["id"]
+    if reply_first:
+        broker.native_reply({})
+    assert receipts[-1][1]["state"] == "pending"
+    assert receipts[-1][1]["requested"] == ":read-only"
+    assert broker.native[-1]["params"]["permissions"] == broker.narrow_policy.name
+    assert broker.native[-1]["params"]["approvalsReviewer"] == "auto_review"
+    assert set(broker.narrow_policy.narrow_declaration()["filesystem"].values()) == {"deny"}
+    broker.terminal_request("turn/start", {"threadId": broker.thread, "input": []})
+    assert broker.native[-1]["method"] == "thread/settings/update"
+    broker.event(
+        "thread/settings/updated",
+        threadSettings={
+            "cwd": str(tmp_path),
+            "model": "fixture-model",
+            "effort": "medium",
+            "approvalsReviewer": "auto_review",
+            "approvalPolicy": "on-request",
+            "activePermissionProfile": {"id": broker.narrow_policy.name, "extends": ":read-only"},
+            "sandboxPolicy": {"type": "readOnly", "networkAccess": False},
+        },
+    )
+    if not reply_first:
+        assert receipts[-1][1]["state"] == "pending"
+        broker._handle_server({"id": select_id, "result": {}})
+    assert receipts[-1][1]["state"] == "verified"
+    assert (
+        broker.root_permissions == broker.narrow_policy
+        and broker.family_permissions.name != ":read-only"
+    )
+    assert broker._turn_params("turn/start", params | {"input": []}) == {
+        "threadId": broker.thread,
+        "input": [],
+    }
+    broker.turn_start("after-reduction")
+    assert broker.admitted_turn(broker.thread, "after-reduction")
+    broker.event("turn/completed", turn={"id": "after-reduction", "status": "completed"})
+    broker.terminal_request(
+        "thread/settings/update", dict(params, permissions=broker.family_permissions.name)
+    )
+    assert receipts[-1][1]["state"] == "pending" and receipts[-1][1]["effective"] == ":read-only"
+    assert broker.permission_pending == broker.family_permissions
+
+
+@pytest.mark.parametrize("wrong", ["thread", "grant", "historical_model"])
+def test_substitution_rejects_unverified_original_before_settings_write(tmp_path, wrong):
+    broker = Broker(tmp_path)
+    broker.receiving_settings = ("fixture-model", "medium")
+    broker._resume_id = broker.thread
+    raw = broker.start_result() | {"serviceTier": None}
+    if wrong == "thread":
+        raw["thread"]["id"] = str(uuid4())
+    elif wrong == "grant":
+        raw["sandbox"]["networkAccess"] = True
+    else:
+        raw["model"] = "unverified"
+    with pytest.raises(ManagedTransportError):
+        broker._restore_terminal_choice(
+            raw, broker._start_params | {"model": "substitute", "serviceTier": "priority"}
+        )
+    assert not broker.native and not broker._started
+
+
+def test_default_override_metadata_distinguishes_absent_and_explicit_reset(tmp_path):
+    from harness import terminal_settings
+
+    path = tmp_path / "config.toml"
+    path.write_text('service_tier="fast"')
+    result = {
+        "filePath": str(path),
+        "status": "okOverridden",
+        "overriddenMetadata": {"overridingLayer": {"name": {"type": "project"}}},
+    }
+
+    def read():
+        return terminal_settings.default_receipt(path, {"result": result}, {"service_tier": "fast"})
+
+    assert "effective_default" not in read()
+    assert read()["overriding_layer"] == "project"
+    result["overriddenMetadata"]["effectiveValue"] = None
+    assert read()["effective_default"] == {"service_tier": None}
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["different user version", "different source version", "different value", "missing origin"],
+)
+def test_unmatched_layer_read_keeps_saved_default_without_inferred_winner(tmp_path, fault):
+    from harness import terminal_settings
+
+    path = tmp_path / "config.toml"
+    receipt = {"state": "ok", "version": "u1", "saved": {"service_tier": "fast"}}
+    origin = {"name": {"type": "project"}, "version": "p1"}
+    layer = {**origin, "config": {"service_tier": "default"}}
+    user = {
+        "name": {"type": "user", "file": str(path)},
+        "version": "u1",
+        "config": receipt["saved"],
+    }
+    read = {
+        "config": layer["config"].copy(),
+        "origins": {"service_tier": origin},
+        "layers": [layer, user],
+    }
+    if fault == "different user version":
+        user["version"] = "u2"
+    elif fault == "different source version":
+        layer["version"] = "p2"
+    elif fault == "different value":
+        read["config"]["service_tier"] = "fast"
+    else:
+        read["origins"].clear()
+    terminal_settings.observe_default(receipt, read, path)
+    assert receipt == {"state": "ok", "version": "u1", "saved": {"service_tier": "fast"}}

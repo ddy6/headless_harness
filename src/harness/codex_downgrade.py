@@ -20,25 +20,61 @@ def _read_db(path):
     return sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)
 
 
+def _schema_digest(db):
+    schema = db.execute(
+        "SELECT type,name,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type,name"
+    ).fetchall()
+    versions = []
+    if any(name == "_sqlx_migrations" for _, name, _ in schema):
+        versions = db.execute(
+            "SELECT version,success,hex(checksum) FROM _sqlx_migrations ORDER BY version"
+        ).fetchall()
+        if not all(success for _, success, _ in versions):
+            raise Incompatible("An unfinished native migration requires reconciliation.")
+    return hashlib.sha256(json.dumps([schema, versions]).encode()).hexdigest()
+
+
 def migrations(home):
     """Compare native database formats, including applied migration checksums."""
     result = {}
     for path in sorted(home.glob("*.sqlite")):
         with closing(_read_db(path)) as db:
-            schema = db.execute(
-                "SELECT type,name,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type,name"
-            ).fetchall()
-            versions = []
-            if any(name == "_sqlx_migrations" for _, name, _ in schema):
-                versions = db.execute(
-                    "SELECT version,success,hex(checksum) FROM _sqlx_migrations ORDER BY version"
-                ).fetchall()
-                if not all(success for _, success, _ in versions):
-                    raise Incompatible("An unfinished native migration requires reconciliation.")
-            result[path.name] = hashlib.sha256(json.dumps([schema, versions]).encode()).hexdigest()
+            result[path.name] = _schema_digest(db)
     if not result:
         raise Incompatible("Native store schema is unavailable for downgrade verification.")
     return result
+
+
+# Schema pairs qualified with a completed, indexed turn, independent cold read/list
+# and preservation of the older client-turn ID. Keys are schema digests, not CLI
+# versions. A new layout must demonstrate compatibility before receiving a writer.
+_COMPATIBLE_LAYOUTS = {
+    "state_5.sqlite": (
+        "8eba91b81f6137a4f9d6444b52bf6537bdd6fd5dcb63ad9afb8c4353a6cfc223",
+        "e68e547a489f9f4ffd39d18fb63498b9d4145f8fcd2ed47eea28d125649d721d",
+    ),  # SQLite's optional sqlite_sequence bookkeeping
+    "thread_history_1.sqlite": (
+        "23363d880b413f6093a1c2737dd3c0cddc0001e57a49142d20905e98fb46d872",
+        "0ecaf8f148931218a90e7a973cc52c7326210753f34974af9ab5c5968286dc74",
+    ),  # migration 10, nullable client_turn_id
+}
+_OPTIONAL_STORES = {
+    ".codex-global-state.sqlite": "2fefbc72620d9fe6798ec4763311e8618f8980022456e27e67b36b6a5cab1fd0",
+    "turn_metadata_1.sqlite": "dc87164a919925f66f688354dbc2bc0d9530349f6ed39d402c6317b613d37cb2",
+}
+
+
+def _verify_layout(current, initialized):
+    for name in sorted(current.keys() | initialized.keys()):
+        disk, fresh = current.get(name), initialized.get(name)
+        if disk == fresh:
+            continue
+        if fresh is None and disk is not None and disk == _OPTIONAL_STORES.get(name):
+            continue
+        if (fresh, disk) == _COMPATIBLE_LAYOUTS.get(name):
+            continue
+        raise Incompatible(f"Retained reader and current native store migrations differ: {name}.")
+    return current != initialized
 
 
 def _rollout_path(home, thread):
@@ -207,8 +243,13 @@ def verify(build, spec, mode, thread, *, directory):
             native_id, _, _ = _roundtrip(
                 work, host, host, spec["model"], spec["effort"], mode, ("child-inventory",), sample
             )
-            if native_id != thread or migrations(work / "home") != schema:
-                raise Incompatible("Retained reader and current native store migrations differ.")
+            if native_id != thread:
+                raise Incompatible("Retained reader did not reopen the copied original thread.")
+            fresh = migrations(work / "home")
+            if _verify_layout(schema, fresh):
+                from .codex_store_probe import qualify_layout
+
+                qualify_layout(directory, home, work / "home", build, schema, fresh)
         if (
             _stream_rollout(home, thread) != original
             or _rollout_path(home, thread) != original_path

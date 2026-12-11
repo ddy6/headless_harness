@@ -461,8 +461,17 @@ def resume_origin(deployment, original, spec):
                 and isinstance(opening.get("attempt"), str)
                 and type(refusal.get("selected_revision")) is int
                 and refusal["selected_revision"] == opening.get("domain_revision")
-                and type(refusal.get("desired_revision")) is int
-                and refusal["desired_revision"] > refusal["selected_revision"]
+                and (
+                    (
+                        type(refusal.get("desired_revision")) is int
+                        and refusal["desired_revision"] > refusal["selected_revision"]
+                    )
+                    or (
+                        refusal.get("preference_refusal") in {"model/list", "permissions"}
+                        and refusal["proof"] == "no-protected-write"
+                        and refusal.get("desired_revision") is None
+                    )
+                )
             ):
                 raise store.UnresolvedEffect(
                     "The previous writer opening is unconfirmed. Reconcile its original attempt."

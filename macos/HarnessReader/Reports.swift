@@ -24,6 +24,8 @@ struct SeatIdentity: Hashable {
 
 struct Seat: Decodable, Identifiable {
     struct ConnectedBuilds: Decodable { let summary: String }
+    struct Preferences: Decodable, Hashable { let summary: String }
+    var terminal_preferences: Preferences? = nil
     var connected_builds: ConnectedBuilds? = nil
     let alias, status: String
     let lineage, worktree, role: String?

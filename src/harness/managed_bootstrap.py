@@ -24,7 +24,7 @@ class FamilyTransport(ManagedTransport):
     def __init__(self, *args, root_permissions, **kwargs):
         super().__init__(*args, root_permissions=root_permissions, **kwargs)
         self.target = root_permissions
-        self.expect_transition = False
+        self.transition_target = None
         self.changed = threading.Event()
 
     def restore_readonly_root(self, root, spec, policy):
@@ -41,16 +41,23 @@ class FamilyTransport(ManagedTransport):
             resumed=True,
         )
 
-    def transition(self, root):
+    def transition(self, root, target=None):
         require(self._front is None and self._thread == root, "exclusive original bootstrap root")
-        self.expect_transition = True
+        target = target or self.target
+        self.transition_target = target
         self.changed.clear()
         self._request(
             "thread/settings/update",
             {
                 "threadId": root,
-                "permissions": self.target.name,
-                **({"approvalsReviewer": "auto_review"} if self.target.development else {}),
+                "permissions": target.name,
+                **(
+                    {"approvalsReviewer": "auto_review"}
+                    if target.development
+                    else {"approvalsReviewer": self._scope["approvalsReviewer"]}
+                    if self._scope.get("approvalsReviewer")
+                    else {}
+                ),
             },
         )
         require(
@@ -58,32 +65,37 @@ class FamilyTransport(ManagedTransport):
         )
 
     def _observe(self, method, params):
+        target = self.transition_target
         if (
-            self.expect_transition
+            target
             and method == "thread/settings/updated"
             and params.get("threadId") == self._thread
         ):
             fields = params.get("threadSettings") or {}
             require(
-                self.target.matches_profile(fields.get("activePermissionProfile"))
+                target.matches_profile(fields.get("activePermissionProfile"))
                 and fields.get("approvalPolicy") == "on-request"
-                and (fields.get("sandboxPolicy") or {}).get("type") == "workspaceWrite"
+                and (fields.get("sandboxPolicy") or {}).get("type")
+                == ("readOnly" if target.narrowed else "workspaceWrite")
+                and (
+                    not target.narrowed
+                    or target.matches_start({**fields, "sandbox": fields.get("sandboxPolicy")})
+                    and fields.get("approvalsReviewer") == self._scope.get("approvalsReviewer")
+                )
                 and fields.get("cwd") == str(self.worktree)
                 and fields.get("model") == self._scope.get("model")
                 and fields.get("effort") == self._scope.get("reasoningEffort")
                 and fields.get("modelProvider") == self._scope.get("modelProvider")
-                and (
-                    not self.target.development or fields.get("approvalsReviewer") == "auto_review"
-                ),
+                and (not target.development or fields.get("approvalsReviewer") == "auto_review"),
                 "root transition event",
             )
             with self._state:
-                self.root_permissions = self.target
+                self.root_permissions = target
                 self._scope.update(
                     sandbox=fields["sandboxPolicy"],
                     approvalsReviewer=fields.get("approvalsReviewer"),
                 )
-                self.expect_transition = False
+                self.transition_target = None
             super()._observe(method, params)
             self.changed.set()
             return
@@ -228,7 +240,15 @@ def turn(native, root, prompt, stage, record):
 
 
 def check_policy(
-    native, thread, parent, slot, policy, *, cold_readonly=False, select_revision=False
+    native,
+    thread,
+    parent,
+    slot,
+    policy,
+    *,
+    cold_readonly=False,
+    select_revision=False,
+    select_profile=False,
 ):
     # A read precedes resume so a live or ambiguous thread is never borrowed.
     item = native._request("thread/read", {"threadId": thread, "includeTurns": False})["thread"]
@@ -247,7 +267,7 @@ def check_policy(
             "unloaded original root for read-only restoration",
         )
         params["permissions"] = policy.name
-    elif select_revision and policy.domain_revision:
+    elif select_profile or (select_revision and policy.domain_revision):
         params["permissions"] = policy.name
     view = native._request("thread/resume", params)
     require(
@@ -474,7 +494,7 @@ def demand_policy(native, root, binding, slot, item, permissions, readonly):
     return original_child_policy(native, child, slot, permissions, readonly)
 
 
-def original_child_policy(native, child, slot, permissions, readonly):
+def original_child_policy(native, child, slot, permissions, readonly, *, narrow_root=None):
     from .codex_compat import Incompatible
     from .codex_downgrade import saved_context
 
@@ -501,6 +521,8 @@ def original_child_policy(native, child, slot, permissions, readonly):
         "original child turn and effective settings",
     )
     profile = context.get("active_permission_profile")
+    if narrow_root and narrow_root.matches_profile(profile):
+        return narrow_root
     if readonly.matches_profile(profile):
         return readonly
     require(
@@ -523,6 +545,7 @@ def verify(
     receiving=False,
     demand=(),
     verify_prior_revision=False,
+    selected_root=None,
 ):
     readonly = RootPermissions(permissions.worktree)
     direct = children(native, root)
@@ -560,8 +583,20 @@ def verify(
         )
 
     if verify_prior_revision:
-        root_policy = original_child_policy(native, root, spec, permissions, readonly)
-        require(root_policy == permissions, "original root grant before network revision")
+        root_policy = original_child_policy(
+            native,
+            root,
+            spec,
+            permissions,
+            readonly,
+            narrow_root=permissions.read_only_root() if selected_root else None,
+        )
+        require(
+            root_policy == permissions
+            or selected_root
+            and root_policy == permissions.read_only_root(),
+            "original root grant before network revision",
+        )
         for receipt in receipts:
             child, name = receipt["child"], receipt["slot"]
             previous = original_child_policy(
@@ -595,14 +630,51 @@ def verify(
         for r, policy in later:
             if policy == readonly:
                 check_policy(native, r["child"], root, spec["slots"][r["slot"]], policy)
+        # Cold children inherit the loaded parent. Restore the enrolled writable
+        # actors first, then narrow only the original root before exposing input.
         native.transition(root)
-    check_policy(native, root, None, spec, permissions)
+    check_policy(
+        native,
+        root,
+        None,
+        spec,
+        permissions if receiving else selected_root or permissions,
+        select_profile=selected_root is not None,
+    )
     for r in receipts:
         name = r["slot"]
         policy = readonly if name == "reviewer" else permissions
-        check_policy(native, r["child"], root, spec["slots"][name], policy)
+        check_policy(
+            native,
+            r["child"],
+            root,
+            spec["slots"][name],
+            policy,
+            select_profile=selected_root is not None,
+        )
     for r, policy in later:
-        check_policy(native, r["child"], root, spec["slots"][r["slot"]], policy)
+        check_policy(
+            native,
+            r["child"],
+            root,
+            spec["slots"][r["slot"]],
+            policy,
+            select_profile=selected_root is not None,
+        )
+    if receiving and selected_root is not None and selected_root.narrowed:
+        native.transition(root, selected_root)
+        check_policy(native, root, None, spec, selected_root, select_profile=True)
+        for row in receipts:
+            slot = row["slot"]
+            check_policy(
+                native,
+                row["child"],
+                root,
+                spec["slots"][slot],
+                readonly if slot == "reviewer" else permissions,
+            )
+        for row, policy in later:
+            check_policy(native, row["child"], root, spec["slots"][row["slot"]], policy)
 
 
 def journal(directory, deployment_id, reservation, stage, detail):
@@ -663,7 +735,15 @@ def _legacy_spawns(native, root, startup, direct):
 
 
 def verify_legacy_children(
-    native, original, spec, directory, deployment_id, permissions, *, root_settings
+    native,
+    original,
+    spec,
+    directory,
+    deployment_id,
+    permissions,
+    *,
+    root_settings,
+    selected_root=None,
 ):
     """Account for the whole family before the historical writer accepts operator work."""
     with store.connect(directory, deployment_id, readonly=True) as db:
@@ -733,12 +813,19 @@ def verify_legacy_children(
 
         prior = saved_context(root).get("active_permission_profile") or {}
         require(
-            permissions.original_profile(root, prior.get("id")),
+            permissions.original_profile(root, prior.get("id"))
+            or (selected_root is not None and permissions.read_only_root().matches_profile(prior)),
             "original root grant before network revision",
         )
     model, effort = root_settings
     check_policy(
-        native, root, None, {"model": model, "effort": effort}, permissions, select_revision=True
+        native,
+        root,
+        None,
+        {"model": model, "effort": effort},
+        selected_root or permissions,
+        select_revision=True,
+        select_profile=selected_root is not None,
     )
     observations = []
     for name, occupants in observed.items():
@@ -752,7 +839,15 @@ def verify_legacy_children(
             ready_kind = _historical_ready(first[0], guarded=guarded) if len(first) == 1 else None
             require(ready_kind, "original READY for " + name)
             policy = policies[ident]
-            view = check_policy(native, ident, root, slot, policy, select_revision=True)
+            view = check_policy(
+                native,
+                ident,
+                root,
+                slot,
+                policy,
+                select_revision=True,
+                select_profile=selected_root is not None,
+            )
             if guarded:
                 require(policy == readonly, "read-only enrolled WAIT reviewer")
                 require(
@@ -786,6 +881,14 @@ def verify_legacy_children(
             )
     for child, name in owners.items():
         if name not in startup:
-            check_policy(native, child, root, slots[name], policies[child], select_revision=True)
+            check_policy(
+                native,
+                child,
+                root,
+                slots[name],
+                policies[child],
+                select_revision=True,
+                select_profile=selected_root is not None,
+            )
     check_inventory(children(native, root))
     return observations

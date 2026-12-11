@@ -9,7 +9,7 @@ from functools import cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from . import host, maintenance, presence, store
+from . import host, maintenance, presence, store, terminal_settings
 from .actor import ACTOR_MODE
 from .config import (
     OPERATOR_ADAPTERS,
@@ -457,6 +457,7 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
     observed_children = {}
     family_progress = {}
     connected_builds = {}
+    preferences = {}
     installed_build = cache(host.installed_build)
     if deploy:
         with store.connect(deploy.directory, deploy.id, readonly=True) as db:
@@ -470,6 +471,9 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
             }
             rows = {r["alias"]: r for r in store.seats(db)}
             for row in rows.values():
+                preferences[row["alias"]] = terminal_settings.report(
+                    db, row["lineage"], row["epoch"], row["native_thread"]
+                )
                 admitted = store.writer_admission(db, row["lineage"], row["epoch"])
                 if (
                     recover_status
@@ -581,6 +585,7 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
             "role": requested.get("role"),
             "model": observed.get("model", requested.get("model")),
             "effort": observed.get("effort", requested.get("effort")),
+            **({"terminal_preferences": preferences[alias]} if preferences.get(alias) else {}),
             "settings_source": "observed" if observed else "launch-spec",
             "worktree": current["worktree"] if current else requested["worktree"],
             "role_revision": current["role_revision"]
@@ -647,6 +652,11 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
                 and (current.get("endpoint") or "").startswith("managed-mail:")
                 else "pending-native-verification"
             )
+        if (permission := preferences.get(alias, {}).get("permission")) and permission[
+            "effective"
+        ] == ":read-only":
+            roots[alias]["workspace_access"] = "read-only"
+            roots[alias]["workspace_policy"] = "last verified on original root"
         if current and (current.get("endpoint") or "").startswith("managed-mail:"):
             roots[alias]["actor_mode"] = "managed-root-mail"
             stage = family_progress.get(alias)
@@ -750,6 +760,7 @@ def resume_managed(
     repo,
     alias,
     *,
+    substitute=None,
     prompt=None,
     on_writer=None,
     expected_generation=None,
@@ -804,6 +815,8 @@ def resume_managed(
         or open_target(path) != expected_target
     ):
         raise store.StateConflict("The confirmed managed worktree changed before resume.")
+    if substitute and pending_fork:
+        raise ValueError("Preference substitution requires an existing original root.")
     if pending_fork:
         if prompt is not None:
             raise ValueError("First adopt the pending branch with its pinned startup instructions.")
@@ -847,6 +860,7 @@ def resume_managed(
             "_connection_build": build,
             "_fallback_build": fallback,
             "_retained_reason": reason,
+            **({"_substitute": substitute} if substitute else {}),
         },
         argv,
         previous=previous,

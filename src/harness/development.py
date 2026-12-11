@@ -3,7 +3,7 @@
 import json
 from contextlib import nullcontext
 
-from . import host, store
+from . import domains, host, mail, store, terminal_settings
 from .discovery import deployment_for
 from .managed_policy import RootPermissions, runtime_controls
 
@@ -75,7 +75,31 @@ def configure(repo, alias, mode):
             effective = "development" if policy.get("development") else "workspace-write"
             requested = latest(db, lineage, epoch)
             current = requested["mode"] if requested else effective
-            if not reading:
+            root = mail.Root(lineage, epoch, seat["native_thread"])
+            selection = terminal_settings.latest(db, lineage, epoch, root.thread, "permission")
+            family_mode = current
+            last_profile = selection.get("effective", policy.get("profile"))
+            if not reading and mode == "read-only":
+                if row["endpoint"] != DISCONNECTED:
+                    raise store.StateConflict(
+                        "Disconnect the original writer before saving permissions."
+                    )
+                if selection.get("mode") != "read-only":
+                    terminal_settings.record(
+                        db,
+                        root,
+                        "permission",
+                        {
+                            "mode": "read-only",
+                            "scope": "root",
+                            "state": "pending",
+                            "requested": ":read-only",
+                            "effective": last_profile,
+                            "domain_revision": domains.desired(db)["revision"],
+                        },
+                    )
+                selection = terminal_settings.latest(db, lineage, epoch, root.thread, "permission")
+            elif not reading:
                 if row["endpoint"] != DISCONNECTED or mode not in {
                     "workspace-write",
                     "development",
@@ -121,13 +145,39 @@ def configure(repo, alias, mode):
                 if current != mode or (not requested and not _includes(policy, target)):
                     store.event(db, EVENT, lineage, epoch, detail)
                 current = mode
+                if selection:
+                    terminal_settings.record(
+                        db,
+                        root,
+                        "permission",
+                        {
+                            "mode": "enrolled",
+                            "scope": "root",
+                            "state": "pending",
+                            "requested": target["profile"],
+                            "effective": last_profile,
+                            "domain_revision": domains.desired(db)["revision"],
+                        },
+                    )
+                    selection = terminal_settings.latest(
+                        db, lineage, epoch, root.thread, "permission"
+                    )
+            if selection:
+                if selection.get("effective") == ":read-only":
+                    effective = "read-only"
+                current = (
+                    "read-only"
+                    if selection["mode"] == "read-only"
+                    else (family_mode if reading else mode)
+                )
             return {
                 "alias": alias,
                 "lineage": lineage,
                 "epoch": epoch,
                 "effective": effective,
                 "requested": current,
-                "pending": effective != current,
+                "pending": effective != current or selection.get("state") == "pending",
+                **({"root_selection": selection} if selection else {}),
             }
 
 

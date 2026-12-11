@@ -51,9 +51,9 @@ confirming. From the same registered checkout:
 ```sh
 harness domains list
 harness domains add github.com
-harness domains confirm TICKET
+harness domains confirm -- TICKET
 harness domains remove github.com
-harness domains cancel TICKET
+harness domains cancel -- TICKET
 ```
 
 Each ticket expires after two minutes and can be used once. Confirmation checks
@@ -69,3 +69,11 @@ current or pending status, and prior verified observations. The built-in read-on
 profile keeps its network restriction. Trusted project rules can independently
 permit a hostname after a team grant is removed. The panel lists local project
 rule sources. Administrators can also restrict the native backend.
+
+### Enrolled Codex terminal settings
+
+Use the original root terminal's model, reasoning effort and Fast pickers to change that thread. The native save-default operation writes the selected preference to the Codex user configuration, which other teams using that configuration also read. A reset removes the user-layer value. After the native save, Harness reads the effective default and its source for the enrolled worktree. Status and Teams show the saved user value separately from an effective project or administrator setting. An unavailable readback is shown as unknown. The Harness seat keeps its launch settings for future generations.
+
+Use `harness status SEAT --json` or the seat in Teams to inspect the last native thread observation, user-default save, permission selection and worker identity. In the terminal permission picker, select the generated profile described as Read Only (enrolled root). Its native identifier also appears in the verified receipt. While a permission change is pending, queued graph work waits for the original root to become eligible. A reduction waits for native readback before another turn can start. Returning to the enrolled writable profile requires a cold reconnect so Harness can verify the worktree, original children and network revision. A disconnected operator can also use `harness permissions read-only SEAT` and `harness permissions status SEAT`.
+
+Reconnect through the saved opener or `harness resume SEAT --managed`. If the receiving catalog cannot honor the saved choice, inspect its limitation. To explicitly select a replacement use `harness resume SEAT --managed --model MODEL --effort EFFORT --tier default`. The tier also accepts `priority` or `inherit`. The original selection remains in the generation history.

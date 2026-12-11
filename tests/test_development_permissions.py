@@ -325,3 +325,21 @@ def test_resume_accepts_policy_after_native_reconnect_commits_it(tmp_path, monke
         ("gpt-6.2-astra", "high"),
         binding=grant["to"],
     ) == ("gpt-6.2-astra", "high")
+
+
+def test_explicit_root_narrowing_and_reselection_preserve_family(tmp_path, monkeypatch, host_0174):
+    repo, dep, reservation, policy, thread = make_root(tmp_path, monkeypatch)
+    first = development.configure(repo, "lead", "read-only")
+    assert (
+        first["pending"]
+        and first["effective"] == "workspace-write"
+        and first["requested"] == "read-only"
+    )
+    assert first["root_selection"]["thread"] == thread
+    again = development.configure(repo, "lead", "read-only")
+    assert again["root_selection"]["revision"] == first["root_selection"]["revision"]
+    restored = development.configure(repo, "lead", "workspace-write")
+    assert restored["root_selection"]["revision"] > first["root_selection"]["revision"]
+    assert restored["root_selection"]["mode"] == "enrolled"
+    with store.connect(dep.directory, dep.id, readonly=True) as db:
+        assert json.loads(db.execute("SELECT policy FROM generations").fetchone()[0]) == policy

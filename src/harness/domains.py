@@ -191,7 +191,13 @@ def observe_actor(mailbox, row):
                 and isinstance(sandbox, dict)
             ):
                 if (
-                    observed.get("id") == ":read-only"
+                    (
+                        observed.get("id") == ":read-only"
+                        or (
+                            actor == root.thread
+                            and mailbox.permissions.read_only_root().matches_profile(observed)
+                        )
+                    )
                     and sandbox.get("type") == "read-only"
                     and sandbox.get("network_access", False) is False
                 ):

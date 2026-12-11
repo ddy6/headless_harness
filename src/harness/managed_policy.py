@@ -164,6 +164,28 @@ class RootPermissions:
     base_name: str | None = None
     prior_actor_profiles: tuple[tuple[str, str], ...] = ()
 
+    def read_only_root(self):
+        if self.name == READ_ONLY or self.narrowed:
+            return self
+        return RootPermissions(
+            self.worktree, (self.base_name or self.name) + "_readonly", development=self.development
+        )
+
+    @property
+    def narrowed(self):
+        return self.name.endswith("_readonly")
+
+    def narrow_declaration(self):
+        return {
+            "extends": READ_ONLY,
+            "filesystem": {str(self.worktree / name): "deny" for name in (".env", ".aws")},
+            "network": {"enabled": False},
+        }
+
+    def narrow_config_matches(self, config):
+        actual = (config.get("config", {}).get("permissions") or {}).get(self.name)
+        return _declared_profile_matches(actual, self.narrow_declaration())
+
     def with_domains(self, revision, names, prior=()):
         if self.name == READ_ONLY or not revision:
             return self
@@ -210,6 +232,16 @@ class RootPermissions:
     def start_params(self, config):
         if self.name == READ_ONLY:
             return {"permissions": self.name, "config": config}
+        if self.narrowed:
+            return {
+                "permissions": self.name,
+                "config": {
+                    **config,
+                    "permissions": {self.name: self.narrow_declaration()},
+                    "default_permissions": self.name,
+                },
+                **({"approvalsReviewer": AUTO_REVIEW} if self.development else {}),
+            }
         scope = self._workspace_scope()
         # Codex reloads the retained config when routing a signed-in model request.
         # That reload sees the named profiles but not the typed thread selection.
@@ -345,9 +377,11 @@ class RootPermissions:
         sandbox = result.get("sandbox")
         if not isinstance(sandbox, dict):
             return False
-        if self.name == READ_ONLY:
+        if self.name == READ_ONLY or self.narrowed:
             return (
-                sandbox.get("type") == "readOnly" and sandbox.get("networkAccess", False) is False
+                (not self.development or result.get("approvalsReviewer") == AUTO_REVIEW)
+                and sandbox.get("type") == "readOnly"
+                and sandbox.get("networkAccess", False) is False
             )
         roots = sandbox.get("writableRoots")
         path = str(self.worktree)

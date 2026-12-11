@@ -144,6 +144,7 @@ struct TeamDetail: View {
                 DisclosureGroup("Selected seat details") {
                     VStack(alignment: .leading, spacing: 6) {
                         ReportField("Seat", value: seat.alias)
+                        if let preferences = seat.terminal_preferences { ReportField("Terminal settings", value: preferences.summary) }
                         if let builds = seat.connected_builds { ReportField("Codex", value: builds.summary) }
                         ReportField("Lineage", value: seat.lineage ?? "Unavailable")
                         ReportField("Worktree", value: seat.worktree ?? "Unavailable")

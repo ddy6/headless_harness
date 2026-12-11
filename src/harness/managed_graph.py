@@ -5,7 +5,7 @@ import sqlite3
 import threading
 
 from . import graph, mail, store, waits
-from .managed_transport import GraphTurnBusy, ManagedTransportError
+from .managed_transport import GraphPermissionPending, GraphTurnBusy, ManagedTransportError
 
 TOOL = "harness_graph"
 HINT = "@graph"
@@ -161,6 +161,9 @@ class ManagedGraph:
             receipt = (response.get("turn") or {}).get("id")
             turn = receipt if isinstance(receipt, str) and receipt else None
             disposition = "delivered" if turn else "unknown"
+        except GraphPermissionPending:
+            graph.defer_unsubmitted(self.directory, token=claim["token"], permission_pending=True)
+            return
         except GraphTurnBusy:
             graph.defer_unsubmitted(self.directory, token=claim["token"])
             return

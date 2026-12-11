@@ -14,7 +14,7 @@ import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from . import dispatch, domains, mail, store
+from . import dispatch, domains, mail, store, terminal_settings
 from .actor import ActorUnavailable
 from .managed_policy import RootPermissions, runtime_controls
 
@@ -142,8 +142,11 @@ class ManagedMailbox:
         self.start_settings = start_settings or (spec.get("model"), spec.get("effort"))
         self.endpoint = endpoint
         self.previous = previous
+        self.resolving_limitation = None
+        self.selected_root = self.permissions
         self.connection_receipt = None
         self.refused_domain_revision = None
+        self.preference_refusal = None
         self.startup_children = []
         self.on_writer = on_writer
         self.transport = None
@@ -219,7 +222,7 @@ class ManagedMailbox:
             or thread.get("parentThreadId")
             or thread.get("cwd") != str(self.worktree)
             or (result.get("model"), result.get("reasoningEffort")) != self.start_settings
-            or not self.permissions.matches_start(result)
+            or not self.selected_root.matches_start(result)
             or result.get("approvalPolicy") != "on-request"
         ):
             raise ActorUnavailable("Codex did not attest the requested managed root and policy.")
@@ -269,7 +272,9 @@ class ManagedMailbox:
                 if requested:
                     self.connection_receipt["domain_profiles"] = {
                         **self.transport.domain_profiles,
-                        thread: self.permissions.name,
+                        thread: ":read-only"
+                        if self.selected_root.narrowed
+                        else self.selected_root.name,
                     }
                 store.event(
                     db,
@@ -306,6 +311,42 @@ class ManagedMailbox:
                     "endpoint": self.endpoint,
                 }
                 self._record_root_settings(thread)
+                if self.resolving_limitation:
+                    self.preference(
+                        "limitation",
+                        {
+                            "state": "resolved",
+                            "operation": "model/list",
+                            "prior_revision": self.resolving_limitation["revision"],
+                            "requested": self.resolving_limitation["requested"],
+                            "confirmed": {
+                                "model": self.start_settings[0],
+                                "effort": self.start_settings[1],
+                                **self.transport.tier_choice(),
+                            },
+                            "reason": "Receiving root verified the effective choice on its first admitted turn.",
+                        },
+                    )
+                with self.connect() as db:
+                    permission = terminal_settings.latest(
+                        db, self.root.lineage, self.root.epoch, thread, "permission"
+                    )
+                if permission:
+                    self.preference(
+                        "permission",
+                        {
+                            **{k: permission[k] for k in ("mode", "scope")},
+                            "requested": ":read-only"
+                            if self.selected_root.narrowed
+                            else self.selected_root.name,
+                            "state": "verified",
+                            "effective": ":read-only"
+                            if self.selected_root.narrowed
+                            else self.selected_root.name,
+                            "native_profile": self.selected_root.name,
+                            "domain_revision": self.permissions.domain_revision,
+                        },
+                    )
                 from .managed_usage import ManagedUsage
 
                 try:
@@ -356,7 +397,25 @@ class ManagedMailbox:
             ).fetchone()
             if owned is None:
                 return
-            recorded = tuple(owned) if owned["model"] is not None else self.start_settings
+            if hasattr(self.transport, "tier_choice"):
+                value = {
+                    "scope": "thread",
+                    "launch_model": self.spec.get("model"),
+                    "launch_effort": self.spec.get("effort"),
+                    "state": "verified",
+                    "model": settings[0],
+                    "effort": settings[1],
+                    **self.transport.tier_choice(),
+                    **self.preference_origin(),
+                }
+                prior = terminal_settings.latest(db, root.lineage, root.epoch, thread, "thread")
+                if any(prior.get(k) != v or k not in prior for k, v in value.items()):
+                    terminal_settings.record(db, root, "thread", value)
+            recorded = (
+                tuple(owned)
+                if owned["model"] is not None
+                else (self.spec.get("model"), self.spec.get("effort"))
+            )
             if settings == recorded:
                 return
             db.execute(
@@ -371,6 +430,31 @@ class ManagedMailbox:
                 root.epoch,
                 {"model": settings[0], "effort": settings[1]},
             )
+
+    def preference(self, kind, detail):
+        # The original seat lock outlives this transport. A late callback must
+        # still match the bound endpoint before it can change a preference.
+        with self.lock:
+            root = self.root
+            if root is None or root.thread != self.thread:
+                raise ActorUnavailable(
+                    "Complete initial root enrollment before saving preferences."
+                )
+            with self.connect() as db, store.transaction(db):
+                owned = db.execute(
+                    "SELECT 1 FROM generations WHERE lineage=? AND epoch=? AND native_thread=? AND endpoint=? AND phase='active'",
+                    (root.lineage, root.epoch, root.thread, self.endpoint),
+                ).fetchone()
+                if not owned:
+                    raise ActorUnavailable("The preference belongs to a disconnected writer.")
+                terminal_settings.record(db, root, kind, {**detail, **self.preference_origin()})
+
+    def preference_origin(self):
+        receipt = self.connection_receipt or {}
+        return {
+            "attempt": receipt.get("attempt"),
+            "worker_sha256": (receipt.get("build") or {}).get("entry_sha256"),
+        }
 
     def _close_usage(self, stamp=None):
         with self.lock:
@@ -388,7 +472,11 @@ class ManagedMailbox:
     def disconnected(self):
         self._close_usage()
         if self.root is None:
-            if self.previous and self.refused_domain_revision is not None and self.transport:
+            if (
+                self.previous
+                and (self.refused_domain_revision is not None or self.preference_refusal)
+                and self.transport
+            ):
                 self._record_refused_opening()
             return
         with self.connect() as db, store.transaction(db):
@@ -402,7 +490,7 @@ class ManagedMailbox:
     def _record_refused_opening(self):
         # ExitStack has closed the transport and still holds the original lineage lock.
         proof = self.transport.stopped_opening_proof()
-        if proof is None:
+        if proof is None or (self.preference_refusal and proof != "no-protected-write"):
             return
         detail = {
             "attempt": self.connection_receipt["attempt"],
@@ -411,6 +499,8 @@ class ManagedMailbox:
             "selected_revision": self.connection_receipt["domain_revision"],
             "proof": proof,
         }
+        if self.preference_refusal:
+            detail["preference_refusal"] = self.preference_refusal
         if proof == "verified-family-restore":
             detail["domain_profiles"] = dict(self.transport.domain_profiles)
         with self.connect() as db, store.transaction(db):
@@ -454,7 +544,7 @@ class ManagedMailbox:
                 self._close_usage()
         if params.get("threadId") != self.thread:
             return
-        if row.get("method") == "thread/settings/updated":
+        if row.get("method") in ("thread/settings/updated", "harness/root-tier-confirmed"):
             with self.lock:
                 self._record_root_settings(self.thread)
         elif row.get("method") == "turn/completed":
@@ -801,8 +891,11 @@ def _run_session(
         if previous and spec.get("managed_workspace_write") is True:
             with store.connect(deployment.directory, deployment.id, readonly=True) as db:
                 grant = development.latest(db, previous.lineage, previous.epoch)
+                selection = terminal_settings.latest(
+                    db, previous.lineage, previous.epoch, previous.thread, "permission"
+                )
             if permission_pin is not None and permission_pin != store.fingerprint(
-                store.encoded(grant)
+                store.encoded([grant, selection["revision"]] if selection else grant)
             ):
                 raise store.StateConflict(
                     "The confirmed permission request changed before reconnect."
@@ -836,6 +929,11 @@ def _run_session(
                 raise store.StateConflict("The retained option changed after the terminal preview.")
         with store.connect(deployment.directory, deployment.id, readonly=True) as db:
             domain_policy = domains.desired(db)
+            prefs = (
+                terminal_settings.report(db, previous.lineage, previous.epoch, previous.thread)
+                if previous
+                else {}
+            )
         try:
             build, compatibility, fallback = codex_compat.choose(
                 deployment.directory,
@@ -896,6 +994,26 @@ def _run_session(
                 binding=permissions.binding(),
                 permission_grant=grant,
             )
+        restore_settings = settings
+        thread_choice = prefs.get("thread", {})
+        tier = thread_choice.get("serviceTier")
+        substitute = spec.get("_substitute")
+        if substitute:
+            if not previous or prefs.get("limitation", {}).get("state") != "unavailable":
+                raise store.StateConflict(
+                    "Use the root terminal picker unless a receiving worker reported an unavailable choice."
+                )
+            settings = substitute.get("model", settings[0]), substitute.get("effort", settings[1])
+            tier = substitute.get("serviceTier", tier)
+            if tier == "inherit":
+                tier = None
+            if (
+                not terminal_settings.model_id(settings[0])
+                or settings[1] not in terminal_settings.EFFORTS
+                or tier not in terminal_settings.TIERS
+            ):
+                raise ValueError("Invalid managed preference substitution.")
+        if previous:
             argv = [
                 *argv[:2],
                 "--model",
@@ -1008,6 +1126,30 @@ def _run_session(
                 **options,
             )
         )
+        mailbox.transport = transport
+        if previous:
+            try:
+                terminal_settings.verify_available(transport, settings, tier)
+            except terminal_settings.Unavailable as failure:
+                mailbox.preference_refusal = "model/list"
+                with mailbox.connect() as db, store.transaction(db):
+                    terminal_settings.record(
+                        db,
+                        previous,
+                        "limitation",
+                        {
+                            "state": "unavailable",
+                            "reason": str(failure),
+                            "operation": "model/list",
+                            "requested": {
+                                "model": settings[0],
+                                "effort": settings[1],
+                                "serviceTier": tier,
+                            },
+                            **mailbox.preference_origin(),
+                        },
+                    )
+                raise store.StateConflict(str(failure)) from failure
         if spec.get("fork") and previous is None:
             from . import fork_native
 
@@ -1020,7 +1162,27 @@ def _run_session(
                 raise store.UnresolvedEffect(
                     f"First adoption requires the unused fork at the saved cutoff. {error}"
                 ) from error
-        mailbox.transport = transport
+        if previous:
+            transport.receiving_settings = restore_settings
+            if prefs.get("limitation", {}).get("state") == "unavailable":
+                mailbox.resolving_limitation = prefs["limitation"]
+        transport.on_preference = mailbox.preference
+        transport.preference_ready = lambda: mailbox.root is not None
+        selection = prefs.get("permission", {})
+        selected_root = None
+        if selection:
+            if selection.get("mode") == "read-only":
+                selected_root = permissions.read_only_root()
+                if not transport.narrow_attested:
+                    mailbox.preference_refusal = "permissions"
+                    raise store.StateConflict(
+                        "The receiver cannot verify the read-only profile and its protected paths."
+                    )
+            elif selection.get("mode") == "enrolled":
+                selected_root = permissions
+            else:
+                raise store.StateConflict("Unverified previous permission selection.")
+            mailbox.selected_root = selected_root
         tools = [spec_tool]
         if mailbox.job_returns is not None:
             from .managed_wait import TOOL_SPEC as wait_tool
@@ -1038,6 +1200,12 @@ def _run_session(
             "approvalPolicy": "on-request",
             "dynamicTools": tools,
         }
+        if (
+            tier is not None
+            or "serviceTier" in thread_choice
+            or (substitute and "serviceTier" in substitute)
+        ):
+            start_params["serviceTier"] = tier
         if spec.get("managed_startup_roles"):
             demand = []
             if previous:
@@ -1085,11 +1253,12 @@ def _run_session(
             bootstrap.verify(
                 transport,
                 resume_id,
-                {**spec, "model": settings[0], "effort": settings[1]},
+                {**spec, "model": restore_settings[0], "effort": restore_settings[1]},
                 mailbox.startup_children,
                 permissions,
                 receiving=True,
                 demand=demand,
+                **({"selected_root": selected_root} if selected_root is not None else {}),
                 **(
                     {"verify_prior_revision": True}
                     if previous and permissions.domain_revision
@@ -1106,13 +1275,16 @@ def _run_session(
                 deployment.directory,
                 deployment.id,
                 permissions,
-                root_settings=settings,
+                root_settings=restore_settings,
+                **({"selected_root": selected_root} if selected_root is not None else {}),
             )
             attempt["observed_startup_children"] = observed
             if spec.get("managed_wait_reviewer"):
                 # The receiving transport reauthenticates this exact spawn and boot turn
                 # at WAIT preparation, before binding a child or reserving a return.
                 mailbox.startup_children = [row for row in observed if row["slot"] == "reviewer"]
+        if selected_root is not None:
+            transport.root_permissions = selected_root
         if previous:
             transport.family_restored()
         reader, closer = socket.socketpair()

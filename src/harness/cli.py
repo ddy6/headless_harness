@@ -17,6 +17,7 @@ from . import (
     retention,
     store,
     teams,
+    terminal_settings,
 )
 from .actor import ACTOR_MODE, ActorUnavailable, JobUnavailable, require_actor
 from .config import PROVIDERS, compile_portable, read_config
@@ -62,7 +63,7 @@ def parser() -> argparse.ArgumentParser:
         "permissions", help="inspect or select a managed seat's permission profile"
     )
     profiles = permission.add_subparsers(dest="action", required=True)
-    for mode in ("status", "development", "workspace-write"):
+    for mode in ("status", "development", "workspace-write", "read-only"):
         profile = profiles.add_parser(mode)
         profile.add_argument("alias")
         output_flag(profile)
@@ -272,6 +273,11 @@ def parser() -> argparse.ArgumentParser:
         lifecycle_command.add_argument("alias")
         if action == "resume":
             lifecycle_command.add_argument(
+                "--model", help="explicit replacement for an unavailable managed root model"
+            )
+            lifecycle_command.add_argument("--effort", choices=terminal_settings.EFFORTS)
+            lifecycle_command.add_argument("--tier", choices=("default", "priority", "inherit"))
+            lifecycle_command.add_argument(
                 "--managed", action="store_true", help="reconnect an opted-in managed terminal"
             )
             lifecycle_command.add_argument(
@@ -368,8 +374,25 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
     if args.command == "doctor" and not args.ledger and not args.migrate:
         adapter = launch.OPERATOR_ADAPTERS.get(args.provider, host)
         return {"host": adapter.host_report()}
-    if args.command == "resume" and getattr(args, "managed", False):
-        return launch.resume_managed(discover(Path.cwd()), args.alias, prompt=args.prompt)
+    if args.command == "resume":
+        choice = {
+            key: value
+            for key, value in (
+                ("model", args.model),
+                ("effort", args.effort),
+                ("serviceTier", args.tier),
+            )
+            if value is not None
+        }
+        if choice and not args.managed:
+            raise ValueError("Root preference substitutions require --managed.")
+        if args.managed:
+            return launch.resume_managed(
+                discover(Path.cwd()),
+                args.alias,
+                prompt=args.prompt,
+                **({"substitute": choice} if choice else {}),
+            )
     if args.command == "resume" and getattr(args, "prompt", None) is not None:
         raise ValueError("--prompt requires --managed.")
     if args.command == "usage":
@@ -689,7 +712,8 @@ def render(payload: dict, machine: bool) -> None:
             )
             if view["pending_actors"]:
                 print("Awaiting adoption after save:", ", ".join(view["pending_actors"]))
-            print("Confirm or cancel with: harness domains confirm|cancel", payload["ticket"])
+            print("Confirm with: harness domains confirm --", payload["ticket"])
+            print("Cancel with: harness domains cancel --", payload["ticket"])
         if "state" in payload:
             print(f"{payload['state']} · revision {payload['revision']}")
         return
@@ -720,6 +744,8 @@ def render(payload: dict, machine: bool) -> None:
                 print(
                     f"  {seat['alias']:<18} {seat['status']}  {seat['worktree'] or ''}", file=stream
                 )
+                if prefs := seat.get("terminal_preferences"):
+                    print(prefs["summary"], file=stream)
                 if builds := seat.get("connected_builds"):
                     print(f"    Codex: {builds['summary']}", file=stream)
     if "usage" in payload:
@@ -876,6 +902,8 @@ def render(payload: dict, machine: bool) -> None:
                 f"{name:<12} {root['role']}  {root['phase']}  binding {root['binding']}",
                 file=stream,
             )
+            if prefs := root.get("terminal_preferences"):
+                print(prefs["summary"], file=stream)
             if builds := root.get("connected_builds"):
                 print(f"  Codex: {builds['summary']}", file=stream)
             if "workspace_access" in root:
@@ -891,6 +919,8 @@ def render(payload: dict, machine: bool) -> None:
         )
         print(f"Worktree: {row['worktree']}", file=stream)
         print(f"Provider: {row['provider']} ({row['provider_source']})", file=stream)
+        if prefs := row.get("terminal_preferences"):
+            print(prefs["summary"], file=stream)
         if builds := row.get("connected_builds"):
             print(f"Codex: {builds['summary']}", file=stream)
         if row["epoch"] is not None:

@@ -816,6 +816,15 @@ def test_historical_session_admission(case, refusal, historical_family, tmp_path
     native._spawn_evidence = ManagedTransport._spawn_evidence
 
     def request(method, params):
+        if method == "model/list":
+            return {
+                "data": [
+                    {
+                        "model": family.settings[0],
+                        "supportedReasoningEfforts": [{"reasoningEffort": family.settings[1]}],
+                    }
+                ]
+            }
         if method == "thread/list":
             reads.append(method)
             if case == "new-child-during-check" and len(reads) == 2:
@@ -1156,3 +1165,68 @@ def test_first_reconnect_retired_pre_probe_host_checks_original(tmp_path, monkey
             == candidate
         )
     assert checked == [(candidate, original.thread)] * 2
+
+
+def test_known_mixed_store_requires_qualified_reader_and_exact_migrations():
+    mod = codex_downgrade
+    original = {k: values[0] for k, values in mod._COMPATIBLE_LAYOUTS.items()}
+    mixed = {k: values[1] for k, values in mod._COMPATIBLE_LAYOUTS.items()} | mod._OPTIONAL_STORES
+    assert mod._verify_layout(mixed, original)
+    with pytest.raises(compat.Incompatible, match="thread_history"):
+        mod._verify_layout(mixed | {"thread_history_1.sqlite": "required-extra-column"}, original)
+    assert not mod._verify_layout(original, original)
+
+
+def test_receiving_catalog_requires_selected_model_effort_and_tier():
+    from harness import terminal_settings
+
+    row = {
+        "id": "original",
+        "supportedReasoningEfforts": [{"reasoningEffort": "medium"}],
+        "serviceTiers": [{"id": "priority"}],
+    }
+    native = SimpleNamespace(
+        _request=lambda m, p: (
+            {"data": [row]} if p.get("cursor") else {"data": [], "nextCursor": "page2"}
+        )
+    )
+    terminal_settings.verify_available(native, ("original", "medium"), "priority")
+    for pair, tier, reason in [
+        (("missing", "medium"), None, "Model missing"),
+        (("original", "xhigh"), None, "effort xhigh"),
+    ]:
+        with pytest.raises(terminal_settings.Unavailable, match=reason):
+            terminal_settings.verify_available(native, pair, tier)
+    row["serviceTiers"] = []
+    with pytest.raises(terminal_settings.Unavailable, match="priority"):
+        terminal_settings.verify_available(native, ("original", "medium"), "priority")
+
+
+def test_mixed_store_receipt_tracks_unseen_reader_and_failed_probe(tmp_path, monkeypatch):
+    from harness import codex_store_probe as probe
+
+    calls = []
+
+    def measure(tmp, original, seed, host, expected, fresh):
+        calls.append((host["entry_sha256"], expected["state"]))
+        if expected["state"] == "incompatible":
+            raise compat.Incompatible("cold index unavailable")
+        return str(uuid4()), str(uuid4())
+
+    monkeypatch.setattr(probe, "_measure", measure)
+    host = build(tmp_path / "future", "9.0", b"first")
+
+    def check(shape):
+        return probe.qualify_layout(
+            tmp_path, tmp_path, tmp_path, host, {"state": shape}, {"state": "fresh"}
+        )
+
+    first = check("mixed")
+    assert check("mixed") == first and len(calls) == 1
+    host = build(tmp_path / "future", "9.0", b"changed")
+    assert check("mixed") != first and len(calls) == 2
+    assert check("another") != first and len(calls) == 3
+    for _ in range(2):
+        with pytest.raises(compat.Incompatible, match="cold index unavailable"):
+            check("incompatible")
+    assert len(calls) == 5

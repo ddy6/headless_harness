@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from . import host, store
+from . import host, store, terminal_settings
 from .discovery import deployment_for, discover
 from .launch import OPERATOR_ADAPTERS
 
@@ -235,6 +235,9 @@ def _opener_ledger(deployment, alias, *, history):
                 from .development import latest
 
                 row["permission_request"] = latest(db, row["lineage"], row["epoch"])
+                row["root_permission"] = terminal_settings.latest(
+                    db, row["lineage"], row["epoch"], row["native_thread"], "permission"
+                )
         if row and row["phase"] == "reserved" and (row["spec"] or {}).get("fork"):
             from . import forks
 
@@ -622,7 +625,11 @@ def _ticket(deployment, repo, alias, directory, kind, options, row, pin, *, deta
         )
         if action == "resume" and (row.get("spec") or {}).get("managed_workspace_write"):
             ticket["permission_pin"] = store.fingerprint(
-                store.encoded(row.get("permission_request"))
+                store.encoded(
+                    [row.get("permission_request"), row["root_permission"]["revision"]]
+                    if row.get("root_permission")
+                    else row.get("permission_request")
+                )
             )
     _write(directory / "current.json", ticket)
     return ticket
@@ -755,6 +762,9 @@ def _decision(
             settings["Workspace access"] = request["mode"]
         elif json.loads(row.get("policy") or "{}").get("development"):
             settings["Workspace access"] = "development"
+        if row.get("root_permission"):
+            selection = row["root_permission"]
+            settings["Root permission"] = f"{selection['requested']} ({selection['state']})"
     from . import domains
 
     domain_revision = 0
@@ -801,6 +811,7 @@ def _owner(row):
                 row.get("observed_settings"),
             ]
             + ([row["permission_request"]] if row.get("permission_request") else [])
+            + ([row["root_permission"]["revision"]] if row.get("root_permission") else [])
         )
     )
 

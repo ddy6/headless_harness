@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
 
-from . import archive, config, discovery, host, presence, store
+from . import archive, config, discovery, host, presence, store, terminal_settings
 
 # Project exactly the fields used for status. Messages, instructions, graph plans,
 # receipts and native history do not enter this view.
@@ -158,6 +158,12 @@ def _registered(state, row, *, archived, installed_build):
             ledger = db.execute(_ROSTER).fetchall()
             history = {r["lineage"]: r for r in archive.list_retired(db)}
             statuses = {r["lineage"]: _status(r, deployment, available) for r in ledger}
+            preferences = {
+                r["lineage"]: terminal_settings.report(
+                    db, r["lineage"], r["epoch"], r["native_thread"]
+                )
+                for r in ledger
+            }
             builds = {
                 r["lineage"]: host.connected_builds(
                     r, store.writer_admission(db, r["lineage"], r["epoch"]), installed_build()
@@ -179,6 +185,11 @@ def _registered(state, row, *, archived, installed_build):
                     "fork": bool(item["fork"]),
                     "bound": bool(item["native_thread"]) and not item["retired"],
                     "status": statuses[item["lineage"]],
+                    **(
+                        {"terminal_preferences": preferences[item["lineage"]]}
+                        if preferences[item["lineage"]]
+                        else {}
+                    ),
                     **(
                         {"connected_builds": builds[item["lineage"]]}
                         if item["lineage"] in builds
