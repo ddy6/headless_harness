@@ -184,10 +184,65 @@ def manage(repo, role=None):
 
     return page(
         team["team"],
-        where + graph_progress(view["deployment_directory"]) + roster + roles_panel + save + rename,
+        where
+        + '<p><a href="domains">Network domains</a></p>'
+        + graph_progress(view["deployment_directory"])
+        + roster
+        + roles_panel
+        + save
+        + rename,
         back="../../../",
         label="All teams",
     )
+
+
+def _domain_context(view):
+    actor_rows = "".join(
+        f"<li>{escape(row['role'])} · <code>{escape(row['actor'])}</code> · {escape(row['status'])}"
+        f" · effective revision {row['effective_revision'] if row['effective_revision'] is not None else 'unknown'}"
+        f" · last verified {row['last_verified_revision'] if row['last_verified_revision'] is not None else 'unknown'}"
+        f" · worker {escape((row['worker_build'] or {}).get('version') or 'unknown')} · removed grants still loaded: {escape(', '.join(row['retained_after_removal']) or 'none verified')}</li>"
+        for row in view["actors"]
+    )
+    return (
+        f"<p>{escape(view['team'])} · {escape(view['deployment'])}</p><p>{escape(view['worktree'])}</p>"
+        f"<p>Desired revision {view['revision']} · {escape(', '.join(view['domains']) or 'No team grants')}</p>"
+        f"<ul>{actor_rows}</ul><p>{escape(view['scope'])}</p>"
+        + "".join(f"<p>{escape(path)}</p>" for path in view["project_rule_files"])
+    )
+
+
+def domain_page(view, state=None):
+    content = _domain_context(view)
+    if state:
+        content += f"<p>Domain edit {escape(state)}.</p>"
+    content += (
+        '<form method="post" action="preview-domains">'
+        + _select("action", "Operation", ["add", "remove"])
+        + _input("hostname", "Exact hostname")
+        + "<button>Preview edit</button></form>"
+    )
+    return page("Network domains", content, back="./")
+
+
+def domain_review(review):
+    p = review["proposal"]
+    content = (
+        _domain_context(p)
+        + f"<p>Add: {escape(', '.join(p['add']) or 'none')} · Remove: {escape(', '.join(p['remove']) or 'none')}</p>"
+    )
+    content += (
+        "<p>Awaiting verified cold adoption after save: "
+        + escape(", ".join(p["pending_actors"]) or "no current eligible actors")
+        + "</p>"
+    )
+    for action in ("confirm", "cancel"):
+        content += (
+            f'<form method="post" action="{action}-domains">'
+            + _hidden("ticket", review["ticket"])
+            + f"<button>{action.capitalize()}</button></form>"
+        )
+    return page("Review domain edit", content, back="domains")
 
 
 def saved(repo):

@@ -145,7 +145,7 @@ def test_ready_requires_original_spawn_and_separate_policy(tmp_path):
             return {"data": [row]}
         if method == "thread/read":
             return {"thread": row}
-        assert method == "thread/resume" and params == {"threadId": child}
+        assert method == "thread/resume" and params == {"threadId": child, "excludeTurns": True}
         return result
 
     def completed_child_history(parent, ident, count):
@@ -407,7 +407,7 @@ def historical_family(tmp_path, monkeypatch):
                 return {"thread": root_row}
             assert params["threadId"] == child
             return {"thread": child_row}
-        if method == "thread/resume" and params == {"threadId": root}:
+        if method == "thread/resume" and params == {"threadId": root, "excludeTurns": True}:
             parent_loaded = True
             return {
                 **resumed,
@@ -424,7 +424,11 @@ def historical_family(tmp_path, monkeypatch):
                 return {"data": [opening]}
             assert params["threadId"] == child and params["limit"] == 1
             return {"data": [boot_turn]}
-        assert parent_loaded and method == "thread/resume" and params == {"threadId": child}
+        assert (
+            parent_loaded
+            and method == "thread/resume"
+            and params == {"threadId": child, "excludeTurns": True}
+        )
         return {**resumed, "thread": {**child_row, "status": {"type": "idle"}}}
 
     native = SimpleNamespace(_request=request, _spawn_evidence=ManagedTransport._spawn_evidence)
@@ -463,20 +467,113 @@ def historical_family(tmp_path, monkeypatch):
     )
 
 
-def test_grant_reader_requires_original_header_and_downgrade_keeps_copy_limit(historical_family):
+def test_grant_reader_requires_original_header(historical_family):
     family = historical_family
     path = family.rollout
-    home = path.parents[1]
     header, grant = path.read_bytes().splitlines()
     wrong_header = header.replace(family.child.encode(), str(uuid4()).encode())
     path.write_bytes(wrong_header + b"\n" + grant + b"\n")
     with pytest.raises(compat.Incompatible):
         codex_downgrade.saved_context(family.child)
+
+
+@pytest.mark.parametrize("size", [32 * 1024**2, 32 * 1024**2 + 1, 114621372])
+def test_complete_rollout_copy_at_historical_sizes(historical_family, tmp_path, size):
+    path = historical_family.rollout
+    home = path.parents[1]
+    record = b'{"type":"event_msg","payload":"fixture"}'
+    with path.open("ab") as stream:
+        while (remaining := size - stream.tell()) > 1024 * 1024:
+            stream.write(record.ljust(1023 * 1024) + b"\n")
+        stream.write(record.ljust(remaining - 1) + b"\n")
+    copied = tmp_path / "copy.jsonl"
+    with copied.open("wb") as out:
+        first = codex_downgrade._stream_rollout(home, historical_family.child, out)
+    assert first[1] == size
+    with path.open("rb") as stream:
+        assert first[2] == hashlib.file_digest(stream, "sha256").hexdigest()
+    header = codex_downgrade._verified_copy_header(copied, first[2])
+    assert json.loads(header)["payload"]["id"] == historical_family.child
+    assert codex_downgrade._stream_rollout(home, historical_family.child) == first
+
+
+@pytest.mark.parametrize("change", ["append", "truncate", "rewrite", "replace", "reindex", "space"])
+def test_reject_changed_history_or_short_scratch(historical_family, tmp_path, monkeypatch, change):
+    family = historical_family
+    path = family.rollout
+    binary = build(tmp_path / "codex", "0.175.0", b"fixture")
+    directory = tmp_path / "scratch"
+    directory.mkdir()
+
+    def read_copy(work, source, host, model, effort, mode, ops, sample):
+        assert sample["path"].read_bytes() == path.read_bytes()
+        if change == "reindex":
+            target = path.with_name("moved-" + path.name)
+            path.rename(target)
+            with closing(sqlite3.connect(path.parents[1] / "state_1.sqlite")) as db:
+                db.execute("UPDATE threads SET rollout_path=?", (str(target),))
+                db.commit()
+        elif change == "replace":
+            other = path.with_suffix(".tmp")
+            other.write_bytes(path.read_bytes())
+            other.replace(path)
+        elif change == "truncate":
+            path.write_bytes(path.read_bytes()[:-1])
+        elif change == "rewrite":
+            with path.open("r+b") as stream:
+                stream.seek(path.stat().st_size // 2)
+                stream.write(b"X")
+        else:
+            with path.open("ab") as stream:
+                stream.write(b" ")
+        return family.child, None, None
+
+    def no_space(*args):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(codex_downgrade, "_roundtrip", read_copy)
+    if change == "space":
+        monkeypatch.setattr(codex_downgrade, "_stream_rollout", no_space)
+    with pytest.raises(compat.Incompatible):
+        codex_downgrade.verify(
+            binary, {"model": "m", "effort": "high"}, "read-only", family.child, directory=directory
+        )
+    assert not list(directory.iterdir())
+
+
+def test_reject_invalid_private_copy_records(tmp_path, monkeypatch):
+    copied = tmp_path / "rollout"
+    monkeypatch.setattr(codex_downgrade, "_MAX_CONTEXT_RECORD", 256)
+    for data in (b"{}", b'{"type":"event_msg"}\nnot-json', b" " * 257):
+        copied.write_bytes(data)
+        with pytest.raises(ValueError):
+            codex_downgrade._verified_copy_header(copied, hashlib.sha256(data).hexdigest())
+
+
+def test_private_copy_rejects_substituted_uuid_before_native_resume(tmp_path):
+    thread = str(uuid4())
+    copied = tmp_path / "original.jsonl"
+    header = json.dumps({"type": "session_meta", "payload": {"id": str(uuid4())}}).encode()
+    copied.write_bytes(header)
+    with pytest.raises(compat.Incompatible, match="thread ID differ"):
+        compat._roundtrip(
+            tmp_path,
+            None,
+            None,
+            "model",
+            "high",
+            "read-only",
+            sample={"thread": thread, "path": copied, "header": header},
+        )
+    assert copied.read_bytes() == header
+
+
+def test_generated_canary_retains_its_separate_size_limit(tmp_path):
+    path = tmp_path / "canary.jsonl"
     with path.open("wb") as stream:
-        stream.write(header + b"\n")
-        stream.truncate(32 * 1024**2 + 1)
-    with pytest.raises(compat.Incompatible, match="rollback bounds"):
-        codex_downgrade._sample(home, family.child)
+        stream.truncate(1024**2 + 1)
+    with pytest.raises(compat.Incompatible, match="storage sample is invalid"):
+        compat._capsule(path)
 
 
 @pytest.mark.parametrize("change", ["append", "replace", "reindex"])

@@ -6,7 +6,15 @@ from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl
 
-from . import dashboard_config, dashboard_forms, dashboard_terminal, teams, usage, usage_dashboard
+from . import (
+    dashboard_config,
+    dashboard_forms,
+    dashboard_terminal,
+    domains,
+    teams,
+    usage,
+    usage_dashboard,
+)
 from .confirmations import Confirmations
 from .install import InstallConflict
 from .library import LibraryConflict
@@ -132,6 +140,10 @@ def server(*, controls=True):
                         "team",
                         navigation='<nav><a href="../">Back to Teams</a></nav>',
                     )
+                elif controls and len(parts) == 4 and parts[0] == "team" and parts[-1] == "domains":
+                    document = dashboard_forms.domain_page(
+                        domains.inspect(teams.selected_worktree(parts[1], parts[2]))
+                    )
                 elif controls and len(parts) == 4 and parts[0] == "team" and parts[-1] == "library":
                     document = dashboard_forms.saved(teams.selected_worktree(parts[1], parts[2]))
                 elif (
@@ -171,7 +183,14 @@ def server(*, controls=True):
                 not controls
                 or len(parts) != 4
                 or parts[0] != "team"
-                or parts[3] not in ("preview", "confirm")
+                or parts[3]
+                not in (
+                    "preview",
+                    "confirm",
+                    "preview-domains",
+                    "confirm-domains",
+                    "cancel-domains",
+                )
             ):
                 self.send_error(404)
                 return
@@ -221,7 +240,25 @@ def server(*, controls=True):
                 values = dict(pairs)
                 if len(values) != len(pairs):
                     raise ValueError("Duplicate form field.")
-                if parts[3] == "confirm":
+                if parts[3].endswith("-domains"):
+                    repo = teams.selected_worktree(*target)
+                    if parts[3] == "preview-domains" and set(values) == {"action", "hostname"}:
+                        document = dashboard_forms.domain_review(
+                            domains.preview(repo, values["action"], values["hostname"])
+                        )
+                    elif parts[3] in ("confirm-domains", "cancel-domains") and set(values) == {
+                        "ticket"
+                    }:
+                        outcome = domains.finish(
+                            repo, values["ticket"], cancel=parts[3] == "cancel-domains"
+                        )
+                        document = dashboard_forms.domain_page(
+                            domains.inspect(repo), outcome["state"]
+                        )
+                    else:
+                        raise ValueError("Invalid domain operation.")
+                    status = 200
+                elif parts[3] == "confirm":
                     if set(values) != {"ticket"}:
                         raise ValueError("Choose one reviewed confirmation.")
                     receipt = tickets.perform(values["ticket"], target=target)

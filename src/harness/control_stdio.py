@@ -3,13 +3,17 @@
 import json
 import re
 
-from . import __version__, dashboard_config, dashboard_terminal, store
+from . import __version__, dashboard_config, dashboard_terminal, domains, store, teams
 from .confirmations import Confirmations
 
 MAX_LINE = 64 * 1024
 _COMMON = {"schema", "id", "op"}
 _FIELDS = {
     "hello": (set(), set()),
+    "list-domains": ({"deployment", "worktree_key"}, set()),
+    "preview-domains": ({"deployment", "worktree_key", "action", "hostname"}, set()),
+    "confirm-domains": ({"deployment", "worktree_key", "ticket"}, set()),
+    "cancel-domains": ({"deployment", "worktree_key", "ticket"}, set()),
     "preview-terminal": ({"deployment", "worktree_key", "seat"}, {"access"}),
     "confirm": ({"ticket"}, set()),
 }
@@ -61,6 +65,7 @@ class Session:
             self.negotiated = True
             return {
                 "protocol": 1,
+                **({"network_domains": True} if not self.host_problem else {}),
                 "cli_version": __version__,
                 "terminal_actions": actions,
                 "reason": reason,
@@ -71,6 +76,15 @@ class Session:
             return self.tickets.perform(request["ticket"]).result()
         if not _short(request["deployment"], 128) or not _short(request["worktree_key"], 128):
             raise ValueError("Choose an exact deployment and configuration worktree from Teams.")
+        if operation.endswith("-domains"):
+            if self.host_problem:
+                raise dashboard_terminal.TerminalControlError("unavailable", self.host_problem)
+            repo = teams.selected_worktree(request["deployment"], request["worktree_key"])
+            if operation == "list-domains":
+                return domains.inspect(repo)
+            if operation == "preview-domains":
+                return domains.preview(repo, request["action"], request["hostname"])
+            return domains.finish(repo, request["ticket"], cancel=operation == "cancel-domains")
         if not isinstance(request["seat"], str) or not _SEAT.fullmatch(request["seat"]):
             raise ValueError("Choose a valid seat alias.")
         if "access" in request and request["access"] not in (

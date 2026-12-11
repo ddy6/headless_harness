@@ -311,7 +311,7 @@ def test_child_ready_checkpoint_then_only_native_read_or_ack(tmp_path, monkeypat
         "boot_turn": "boot",
     }
     assert [params for method, params in broker.calls if method == "thread/resume"] == [
-        {"threadId": broker.child}
+        {"threadId": broker.child, "excludeTurns": True}
     ]
     assert broker.ready_participants() == [participant]
     assert not broker.child_callback("boot", "replayed-boot", read)
@@ -560,7 +560,7 @@ def test_exact_cold_child_restores_receipt_without_user_input(cold_child):
             {"threadId": broker.child, "limit": 1, "sortDirection": "asc", "itemsView": "full"},
         ),
         ("thread/turns/list", {"threadId": broker.child, "limit": 1, "sortDirection": "desc"}),
-        ("thread/resume", {"threadId": broker.child}),
+        ("thread/resume", {"threadId": broker.child, "excludeTurns": True}),
     ]
     assert [row["method"] for row in broker.native] == ["thread/resume"]
     claim = {"action": "read", "claim_id": "prior-claim"}

@@ -161,8 +161,16 @@ def _roundtrip(directory, source, candidate, model, effort, mode, operations=(),
     resume_path = None
     saved_provider = None
     if sample:
-        header = json.loads(sample["data"].split(b"\n", 1)[0])
-        if header.get("type") != "session_meta" or header["payload"].get("id") != thread:
+        header = json.loads(
+            sample["header"] if "path" in sample else sample["data"].split(b"\n", 1)[0]
+        )
+        if (
+            not isinstance(header, dict)
+            or header.get("type") != "session_meta"
+            or not isinstance(header.get("payload"), dict)
+            or header["payload"].get("id") != thread
+            or not isinstance(header.get("timestamp"), str)
+        ):
             raise Incompatible("Native sample and stored thread ID differ.")
         saved_provider = header["payload"].get("model_provider")
         if saved_provider is not None and (
@@ -175,7 +183,10 @@ def _roundtrip(directory, source, candidate, model, effort, mode, operations=(),
         parent = Path(env["CODEX_HOME"]) / "sessions" / stamp.strftime("%Y/%m/%d")
         parent.mkdir(parents=True, mode=0o700)
         resume_path = parent / f"rollout-{stamp:%Y-%m-%dT%H-%M-%S}-{thread}.jsonl"
-        resume_path.write_bytes(sample["data"])
+        if "path" in sample:
+            sample["path"].replace(resume_path)
+        else:
+            resume_path.write_bytes(sample["data"])
     from .managed import TOOL_SPEC as mail_tool
     from .managed_graph import TOOL_SPEC as graph_tool
     from .managed_wait import TOOL_SPEC as wait_tool
@@ -225,6 +236,7 @@ def _roundtrip(directory, source, candidate, model, effort, mode, operations=(),
                     resume_params = {**fixed, "threadId": thread}
                     if resume_path:
                         resume_params["path"] = str(resume_path)
+                        resume_params["excludeTurns"] = True
                     result = _resume_sample(native, resume_params, saved_provider)
                     native._accept_start(result, fixed, resumed=True)
                     step = "thread/read original UUID"
@@ -430,14 +442,31 @@ def resume_origin(deployment, original, spec):
                 "Reattach the current writer or reconcile its original endpoint before cold resume."
             )
         latest = db.execute(
-            """SELECT kind,detail FROM events WHERE lineage=? AND epoch=?
+            """SELECT seq,kind,detail FROM events WHERE lineage=? AND epoch=?
             AND kind IN ('codex-writer-opening','codex-writer-admitted') ORDER BY seq DESC LIMIT 1""",
             identity,
         ).fetchone()
         if latest and latest["kind"] == "codex-writer-opening":
-            raise store.UnresolvedEffect(
-                "The previous writer opening is unconfirmed. Reconcile its original attempt."
-            )
+            opening = json.loads(latest["detail"])
+            row = db.execute(
+                """SELECT detail FROM events WHERE lineage=? AND epoch=? AND seq>?
+                AND kind='codex-writer-opening-refused' ORDER BY seq DESC LIMIT 1""",
+                (*identity, latest["seq"]),
+            ).fetchone()
+            refusal = json.loads(row["detail"]) if row else {}
+            if not (
+                refusal.get("proof") in {"no-protected-write", "verified-family-restore"}
+                and refusal.get("thread") == original.thread
+                and refusal.get("attempt") == opening.get("attempt")
+                and isinstance(opening.get("attempt"), str)
+                and type(refusal.get("selected_revision")) is int
+                and refusal["selected_revision"] == opening.get("domain_revision")
+                and type(refusal.get("desired_revision")) is int
+                and refusal["desired_revision"] > refusal["selected_revision"]
+            ):
+                raise store.UnresolvedEffect(
+                    "The previous writer opening is unconfirmed. Reconcile its original attempt."
+                )
         if db.execute(
             "SELECT 1 FROM jobs WHERE lineage=? AND epoch=? AND mode='session-local' AND (state IN ('running','unknown') OR needs_inspection=1)",
             identity,
@@ -523,10 +552,19 @@ def retained_writer(db, row, installed):
 
 
 def choose(
-    directory, build, spec, original, prior, *, development, allowed_fallback, retained_reason=None
+    directory,
+    build,
+    spec,
+    original,
+    prior,
+    *,
+    development,
+    allowed_fallback,
+    retained_reason=None,
+    network_domains=False,
 ):
     """Select once under the seat lock; real native data is still unopened."""
-    from . import codex_downgrade
+    from . import codex_downgrade, domains
 
     copied = False
     reason = retained_reason
@@ -537,6 +575,8 @@ def choose(
         else ("workspace-write" if spec.get("managed_workspace_write") else "read-only")
     )
     try:
+        if network_domains:
+            domains.verify_backend(build)
         try:
             receipt = qualify(directory, build, spec, previous=prior, development=development)
         except MissingStorageSample:
@@ -556,6 +596,8 @@ def choose(
         selected = allowed_fallback
         reason = str(error)
         try:
+            if network_domains:
+                domains.verify_backend(selected)
             receipt = qualify(directory, selected, spec, development=development)
         except Incompatible as retained_error:
             raise Incompatible(f"{reason}. Retained host: {retained_error}") from retained_error

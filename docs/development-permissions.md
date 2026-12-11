@@ -41,3 +41,31 @@ harness open lead
 ```
 
 After a normal terminal turn, use `harness permissions status lead --json` to confirm that `workspace-write` is effective and `pending` is false. Both changes remain in the private generation history.
+
+## Team network domains
+
+Open **Network domains** in the Teams dashboard or Swift team workspace. The form
+shows the deployment and checkout. Preview the exact additions or removals before
+confirming. From the same registered checkout:
+
+```sh
+harness domains list
+harness domains add github.com
+harness domains confirm TICKET
+harness domains remove github.com
+harness domains cancel TICKET
+```
+
+Each ticket expires after two minutes and can be used once. Confirmation checks
+the selected backend, worktree, policy sources and revision again. Linked
+worktrees share a deployment's desired list. Confirm the edit from the checkout
+where it was previewed. New deployments start with an empty grant list.
+
+A saved edit takes effect on an eligible Codex actor at verified fresh startup
+or cold reconnect. Active writers retain their current grant until that boundary,
+including after a removal. Collect outstanding work on its original owner before
+closing the writer. The domain view reports the desired revision, each actor's
+current or pending status, and prior verified observations. The built-in read-only
+profile keeps its network restriction. Trusted project rules can independently
+permit a hostname after a team grant is removed. The panel lists local project
+rule sources. Administrators can also restrict the native backend.

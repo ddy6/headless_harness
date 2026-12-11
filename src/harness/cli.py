@@ -47,6 +47,17 @@ def parser() -> argparse.ArgumentParser:
     cli.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     output_flag(cli)
     commands = cli.add_subparsers(dest="command", required=True)
+    domains_parser = commands.add_parser(
+        "domains", help="inspect or edit private team network domains"
+    )
+    domain_actions = domains_parser.add_subparsers(dest="action", required=True)
+    for operation in ("list", "add", "remove", "confirm", "cancel"):
+        entry = domain_actions.add_parser(operation)
+        if operation != "list":
+            entry.add_argument(
+                "value", metavar="HOST" if operation in ("add", "remove") else "TICKET"
+            )
+        output_flag(entry)
     permission = commands.add_parser(
         "permissions", help="inspect or select a managed seat's permission profile"
     )
@@ -300,6 +311,15 @@ def parser() -> argparse.ArgumentParser:
 
 
 def dispatch(args: argparse.Namespace, *, native=None) -> dict:
+    if args.command == "domains":
+        from . import domains
+
+        repo = discover(Path.cwd())
+        if args.action == "list":
+            return domains.inspect(repo)
+        if args.action in ("add", "remove"):
+            return domains.preview(repo, args.action, args.value)
+        return domains.finish(repo, args.value, cancel=args.action == "cancel")
     if args.command == "open":
         from . import terminal_open
 
@@ -641,6 +661,38 @@ def render(payload: dict, machine: bool) -> None:
         print(json.dumps(payload, sort_keys=True, ensure_ascii=False))
         return
     stream = sys.stdout if payload["ok"] else sys.stderr
+    if payload["ok"] and payload["command"].startswith("domains "):
+        view = payload.get("proposal", payload)
+        if "deployment" in view:
+            print(f"{view['team']} · {view['deployment']} · {view['worktree']}")
+            print(
+                f"Desired revision {view['revision']}: "
+                + (", ".join(view["domains"]) or "no team grants")
+            )
+            for actor in view["actors"]:
+                print(
+                    f"{actor['role']} {actor['actor']} · {actor['status']} · effective revision {actor['effective_revision']} · last verified {actor['last_verified_revision']} · worker {(actor['worker_build'] or {}).get('version', 'unknown')}"
+                )
+                if actor["retained_after_removal"]:
+                    print(
+                        "  Removed grants still loaded:", ", ".join(actor["retained_after_removal"])
+                    )
+            for source in view["project_rule_files"]:
+                print(source)
+            print(view["scope"])
+        if "ticket" in payload:
+            print(
+                "Add:",
+                ", ".join(view["add"]) or "none",
+                " Remove:",
+                ", ".join(view["remove"]) or "none",
+            )
+            if view["pending_actors"]:
+                print("Awaiting adoption after save:", ", ".join(view["pending_actors"]))
+            print("Confirm or cancel with: harness domains confirm|cancel", payload["ticket"])
+        if "state" in payload:
+            print(f"{payload['state']} · revision {payload['revision']}")
+        return
     if "message" in payload:
         print(payload["message"], file=stream)
     if "files" in payload:

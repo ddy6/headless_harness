@@ -16,7 +16,7 @@ import threading
 import time
 import tomllib
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
@@ -71,6 +71,7 @@ _THREAD_READS = {
     "thread/tokenUsage/read",
 }
 _TERMINAL_THREAD_METADATA = {"thread/name/set", "thread/readState/update"}
+_OPENING_READS = _GLOBAL_READS | _THREAD_READS | {"initialize", "thread/list"}
 _TURN_INPUT = {
     "input",
     "threadId",
@@ -343,6 +344,7 @@ class ManagedTransport:
         on_tool=None,
         on_event=None,
         on_admitted=None,
+        opening_dispatch=nullcontext,
         on_child_tool=None,
         role_files: Mapping[str, Path] | None = None,
         env: Mapping[str, str] | None = None,
@@ -370,7 +372,8 @@ class ManagedTransport:
         if self.root_permissions.worktree != self.worktree:
             raise ValueError("Managed root permissions must match the selected worktree")
         self.server_profile = None
-        if restore_profile:
+        self.domain_profiles = {}
+        if restore_profile or self.root_permissions.domain_revision:
             # Declare the saved grant on this process before any bare parent or child resume.
             # Selection remains per thread; a fresh or policy-less participant starts read-only.
             scope = self.root_permissions.start_params({})["config"].get("permissions", {})
@@ -378,6 +381,7 @@ class ManagedTransport:
         self.env = None if env is None else dict(env)
         self.settings = tuple(dict.fromkeys(settings))
         self.on_tool, self.on_event, self.on_admitted = on_tool, on_event, on_admitted
+        self.opening_dispatch = opening_dispatch
         self.on_child_tool = on_child_tool
         self._usage_enabled = usage_enabled
         self._startup_issue_handler = on_startup_issue
@@ -404,6 +408,7 @@ class ManagedTransport:
         self._starting = False
         self._started = False
         self._next_id = self._sequence = 0
+        self._opening_effect = "no-protected-write"
         self._requests = {}
         self._server_requests = {}
         self._turns = {}
@@ -436,7 +441,7 @@ class ManagedTransport:
 
     def _server_arguments(self):
         args = [self.codex, "app-server", "--strict-config", "--listen", "stdio://"]
-        if self.root_permissions.development:
+        if self.root_permissions.development or self.root_permissions.domain_names:
             args.extend(("--enable", "network_proxy"))
         if self.server_profile is not None:
             args.extend(
@@ -584,8 +589,62 @@ class ManagedTransport:
             self._fail("Managed Codex native write failed")
             raise ManagedTransportError(self._failure) from None
 
-    def _submit(self, request):
+    def _opening_write(self, request):
+        """Classify before writing, so a partial write or lost reply stays uncertain."""
+        if request.method in _OPENING_READS or self._opening_effect == "uncertain":
+            return
+        if (
+            request.writer == "controller"
+            and not self._launch_used
+            and request.method in {"thread/resume", "thread/settings/update"}
+            and self._opening_effect in {"no-protected-write", "restoring-family"}
+        ):
+            self._opening_effect = "restoring-family"
+        elif (
+            self._opening_effect == "verified-family-restore"
+            and request.writer == "terminal"
+            and request.method == "thread/resume"
+            and request.params.get("threadId") == self._resume_id
+        ):
+            self._opening_effect = "resuming-terminal"
+        else:
+            self._opening_effect = "uncertain"
+
+    def family_restored(self):
+        """Called only after synchronous native identity, idle and grant checks complete."""
         with self._state:
+            if self._opening_effect == "restoring-family" and not self._requests:
+                self._opening_effect = "verified-family-restore"
+
+    def stopped_opening_proof(self):
+        with self._state:
+            if (
+                self._closing.is_set()
+                and self._server is not None
+                and self._server.poll() is not None
+                and (self._tui is None or self._tui.poll() is not None)
+                and not any(
+                    t and t.is_alive() for t in (self._reader, self._worker, self._frontend)
+                )
+                and self._opening_effect in {"no-protected-write", "verified-family-restore"}
+            ):
+                return self._opening_effect
+        return None
+
+    def _submit(self, request):
+        guard = (
+            self.opening_dispatch()
+            if request.method
+            in {
+                "thread/start",
+                "thread/resume",
+                "thread/settings/update",
+                "turn/start",
+                "turn/steer",
+            }
+            else nullcontext()
+        )
+        with guard, self._state:
             self._check()
             if len(self._requests) >= 128:
                 raise ManagedTransportError("Managed Codex has too many in-flight requests")
@@ -602,6 +661,7 @@ class ManagedTransport:
             request.sequence = self._sequence
             self._requests[request_id] = request
             try:
+                self._opening_write(request)
                 self._send({"id": request_id, "method": request.method, "params": request.params})
             except ManagedTransportError:
                 self._requests.pop(request_id, None)
@@ -968,7 +1028,9 @@ class ManagedTransport:
             ):
                 return None
             child.resume_attempted = True
-            request = _Request("thread/resume", {"threadId": child_id}, "controller")
+            request = _Request(
+                "thread/resume", {"threadId": child_id, "excludeTurns": True}, "controller"
+            )
             request_id = self._submit(request)
         result = self._await_response(request, request_id, _RPC_TIMEOUT)
         if (
@@ -1164,7 +1226,10 @@ class ManagedTransport:
                     return
         except (EOFError, ConnectionResetError, BrokenPipeError):
             self._frontend_disconnected()
-        except (OSError, wire.WireError, ManagedTransportError):
+        except ManagedTransportError as error:
+            if not self._closing.is_set() and self._tui.poll() is None:
+                self._fail(str(error))
+        except (OSError, wire.WireError):
             if not self._closing.is_set() and self._tui.poll() is None:
                 self._fail("Managed Codex terminal connection failed")
         finally:
@@ -1577,6 +1642,9 @@ class ManagedTransport:
     def _handle_server(self, row):
         method, request_id = row.get("method"), row.get("id")
         params = row.get("params", {})
+        if method == "turn/started" or (method is not None and _request_id(request_id)):
+            with self._state:
+                self._opening_effect = "uncertain"
         if method is None and type(request_id) is int:
             self._reply_server(request_id, row)
         elif method == "item/tool/call" and _request_id(request_id):
@@ -1635,6 +1703,8 @@ class ManagedTransport:
                 request.ready.set()
                 raise wire.WireError("invalid native response")
             request.reply = reply
+            if "error" in reply and request.method not in _OPENING_READS:
+                self._opening_effect = "uncertain"
         delivered = True
         if request.front is not None:
             if request.method == "thread/start" and "error" in reply:
@@ -1673,6 +1743,9 @@ class ManagedTransport:
             self._refuse(request.front, request.frontend_id)
             return
         self._started = True
+        with self._state:
+            if self._opening_effect == "resuming-terminal" and request.method == "thread/resume":
+                self._opening_effect = "verified-family-restore"
         self._front_send(request.front, {"id": request.frontend_id, "result": result})
 
     def _join(self, turn_id):

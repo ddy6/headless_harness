@@ -14,7 +14,7 @@ import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from . import dispatch, mail, store
+from . import dispatch, domains, mail, store
 from .actor import ActorUnavailable
 from .managed_policy import RootPermissions, runtime_controls
 
@@ -143,6 +143,7 @@ class ManagedMailbox:
         self.endpoint = endpoint
         self.previous = previous
         self.connection_receipt = None
+        self.refused_domain_revision = None
         self.startup_children = []
         self.on_writer = on_writer
         self.transport = None
@@ -166,6 +167,31 @@ class ManagedMailbox:
 
     def connect(self):
         return store.connect(self.deployment.directory, self.deployment.id)
+
+    @contextmanager
+    def opening_dispatch(self):
+        """Order native work on an opening writer against operator domain confirmations."""
+        if self.root is not None:
+            yield
+            return
+        from .managed_transport import ManagedTransportError
+
+        # Operator saves take the exclusive deployment lock. Hold its shared side
+        # through the native write, never through the reply or a human input wait.
+        with ExitStack() as stack:
+            try:
+                db = stack.enter_context(
+                    store.connect(self.deployment.directory, self.deployment.id, readonly=True)
+                )
+                revision = domains.desired(db)["revision"]
+            except (OSError, sqlite3.Error, ValueError, store.UnresolvedEffect) as error:
+                raise ManagedTransportError(
+                    "Cannot verify team domains before native work."
+                ) from error
+            if self.root is None and revision != self.connection_receipt["domain_revision"]:
+                self.refused_domain_revision = revision
+                raise ManagedTransportError("Team domains changed before native work. Reconnect.")
+            yield
 
     def startup_issue(self, reason):
         lineage, epoch = self.reservation["lineage"], self.reservation["epoch"]
@@ -199,6 +225,65 @@ class ManagedMailbox:
             raise ActorUnavailable("Codex did not attest the requested managed root and policy.")
         self.thread = thread["id"]
 
+    def _bind_writer(self, db, thread, policy):
+        with store.transaction(db):
+            if self.previous:
+                mail._actor(db, self.previous)
+                changed = db.execute(
+                    """UPDATE generations SET endpoint=?,policy=? WHERE lineage=? AND epoch=?
+                    AND native_thread=? AND endpoint LIKE 'managed-mail:%'""",
+                    (
+                        self.endpoint,
+                        store.encoded(policy),
+                        self.previous.lineage,
+                        self.previous.epoch,
+                        thread,
+                    ),
+                ).rowcount
+                if changed != 1:
+                    raise store.StateConflict("This generation lost its managed enrollment.")
+                store.event(
+                    db,
+                    "managed-reconnected",
+                    self.previous.lineage,
+                    self.previous.epoch,
+                    {},
+                )
+                root = self.previous
+            else:
+                store.bind_in_transaction(
+                    db,
+                    self.reservation,
+                    parent=thread,
+                    endpoint=self.endpoint,
+                    policy=policy,
+                    children=self.startup_children,
+                )
+                root = mail.Root(self.reservation["lineage"], self.reservation["epoch"], thread)
+            if self.connection_receipt is not None:
+                requested = self.connection_receipt.get("domain_revision", 0)
+                if requested != domains.desired(db)["revision"]:
+                    raise store.StateConflict(
+                        "Team domains changed during writer admission. Reconnect."
+                    )
+                if requested:
+                    self.connection_receipt["domain_profiles"] = {
+                        **self.transport.domain_profiles,
+                        thread: self.permissions.name,
+                    }
+                store.event(
+                    db,
+                    "codex-writer-admitted",
+                    root.lineage,
+                    root.epoch,
+                    {
+                        **self.connection_receipt,
+                        "thread": thread,
+                        "endpoint": self.endpoint,
+                    },
+                )
+        return root
+
     def admitted(self, thread, turn):
         with self.lock:
             if thread != self.thread:
@@ -212,56 +297,8 @@ class ManagedMailbox:
                     "approval": "on-request",
                     "actor_mode": MODE,
                 }
-                with self.connect() as db, store.transaction(db):
-                    if self.previous:
-                        mail._actor(db, self.previous)
-                        changed = db.execute(
-                            """UPDATE generations SET endpoint=?,policy=? WHERE lineage=? AND epoch=?
-                            AND native_thread=? AND endpoint LIKE 'managed-mail:%'""",
-                            (
-                                self.endpoint,
-                                store.encoded(policy),
-                                self.previous.lineage,
-                                self.previous.epoch,
-                                thread,
-                            ),
-                        ).rowcount
-                        if changed != 1:
-                            raise store.StateConflict(
-                                "This generation lost its managed enrollment."
-                            )
-                        store.event(
-                            db,
-                            "managed-reconnected",
-                            self.previous.lineage,
-                            self.previous.epoch,
-                            {},
-                        )
-                        self.root = self.previous
-                    else:
-                        store.bind_in_transaction(
-                            db,
-                            self.reservation,
-                            parent=thread,
-                            endpoint=self.endpoint,
-                            policy=policy,
-                            children=self.startup_children,
-                        )
-                        self.root = mail.Root(
-                            self.reservation["lineage"], self.reservation["epoch"], thread
-                        )
-                    if self.connection_receipt is not None:
-                        store.event(
-                            db,
-                            "codex-writer-admitted",
-                            self.root.lineage,
-                            self.root.epoch,
-                            {
-                                **self.connection_receipt,
-                                "thread": thread,
-                                "endpoint": self.endpoint,
-                            },
-                        )
+                with self.connect() as db:
+                    self.root = self._bind_writer(db, thread, policy)
                 binding = {
                     "lineage": self.root.lineage,
                     "epoch": self.root.epoch,
@@ -351,6 +388,8 @@ class ManagedMailbox:
     def disconnected(self):
         self._close_usage()
         if self.root is None:
+            if self.previous and self.refused_domain_revision is not None and self.transport:
+                self._record_refused_opening()
             return
         with self.connect() as db, store.transaction(db):
             changed = db.execute(
@@ -360,7 +399,32 @@ class ManagedMailbox:
             if changed:
                 store.event(db, "managed-disconnected", self.root.lineage, self.root.epoch, {})
 
+    def _record_refused_opening(self):
+        # ExitStack has closed the transport and still holds the original lineage lock.
+        proof = self.transport.stopped_opening_proof()
+        if proof is None:
+            return
+        detail = {
+            "attempt": self.connection_receipt["attempt"],
+            "thread": self.previous.thread,
+            "desired_revision": self.refused_domain_revision,
+            "selected_revision": self.connection_receipt["domain_revision"],
+            "proof": proof,
+        }
+        if proof == "verified-family-restore":
+            detail["domain_profiles"] = dict(self.transport.domain_profiles)
+        with self.connect() as db, store.transaction(db):
+            store.event(
+                db,
+                "codex-writer-opening-refused",
+                self.previous.lineage,
+                self.previous.epoch,
+                detail,
+            )
+
     def event(self, row, stamp=None):
+        if self.root is not None and (self.connection_receipt or {}).get("domain_revision"):
+            domains.observe_actor(self, row)
         if self.job_returns is not None:
             self.job_returns.observe(row)
         params = row.get("params") or {}
@@ -770,6 +834,8 @@ def _run_session(
             prior = codex_compat.resume_origin(deployment, previous, spec)
             if "_fallback_build" in spec and spec["_fallback_build"] != retained:
                 raise store.StateConflict("The retained option changed after the terminal preview.")
+        with store.connect(deployment.directory, deployment.id, readonly=True) as db:
+            domain_policy = domains.desired(db)
         try:
             build, compatibility, fallback = codex_compat.choose(
                 deployment.directory,
@@ -780,6 +846,11 @@ def _run_session(
                 development=dev_mode,
                 allowed_fallback=retained,
                 retained_reason=reason,
+                **(
+                    {"network_domains": True}
+                    if domain_policy["domains"] and spec.get("managed_workspace_write")
+                    else {}
+                ),
             )
         except codex_compat.Incompatible as error:
             from .launch import LaunchUnavailable
@@ -798,6 +869,15 @@ def _run_session(
         permissions = RootPermissions.for_generation(
             worktree, reservation, spec, control_dirs=control_dirs, development=dev_mode
         )
+        if domain_policy["revision"]:
+            if deployment.directory.resolve().is_relative_to(worktree):
+                raise store.StateConflict("Team network state must be outside the writer worktree.")
+            if permissions.name != ":read-only":
+                with store.connect(deployment.directory, deployment.id, readonly=True) as db:
+                    prior_profiles = domains.prior_profiles(db, reservation)
+                permissions = permissions.with_domains(
+                    domain_policy["revision"], domain_policy["domains"], prior_profiles
+                )
         if grant and grant["to"] != permissions.binding():
             raise store.StateConflict("The authorized permission scope changed before reconnect.")
         resume_id = previous.thread if previous else None
@@ -897,6 +977,7 @@ def _run_session(
                 "the claim IDs. A child can only read or acknowledge its assigned claims."
             )
         attempt = {"attempt": store.new_id(), "build": build, "compatibility": compatibility}
+        attempt["domain_revision"] = domain_policy["revision"]
         if fallback:
             attempt["fallback_reason"] = fallback
         with store.connect(deployment.directory, deployment.id) as db, store.transaction(db):
@@ -916,6 +997,7 @@ def _run_session(
                 on_event=mailbox.event,
                 on_tool=mailbox.tool,
                 on_admitted=mailbox.admitted,
+                opening_dispatch=mailbox.opening_dispatch,
                 root_permissions=mailbox.permissions,
                 restore_profile=bool(previous or spec.get("managed_startup_roles")),
                 executable_digest=build["entry_sha256"],
@@ -992,6 +1074,7 @@ def _run_session(
                     argv[0],
                     worktree,
                     target=permissions,
+                    opening_dispatch=mailbox.opening_dispatch,
                     role_files=options["role_files"],
                     executable_digest=build["entry_sha256"],
                 ) as setup:
@@ -1007,6 +1090,11 @@ def _run_session(
                 permissions,
                 receiving=True,
                 demand=demand,
+                **(
+                    {"verify_prior_revision": True}
+                    if previous and permissions.domain_revision
+                    else {}
+                ),
             )
         elif previous:
             from .managed_bootstrap import verify_legacy_children
@@ -1025,6 +1113,8 @@ def _run_session(
                 # The receiving transport reauthenticates this exact spawn and boot turn
                 # at WAIT preparation, before binding a child or reserving a return.
                 mailbox.startup_children = [row for row in observed if row["slot"] == "reviewer"]
+        if previous:
+            transport.family_restored()
         reader, closer = socket.socketpair()
         stack.enter_context(reader)
         stack.enter_context(closer)

@@ -8,6 +8,7 @@ struct TeamDetail: View {
     @Binding var options: DetailOptions
     let onReceipt: (String) -> Void
 
+    @State private var showingDomains = false
     @State private var terminal: TerminalSelection?
     @State private var reviewedRoles: [SeatIdentity: String] = [:]
     @State private var observedAliases: [String] = []
@@ -55,6 +56,9 @@ struct TeamDetail: View {
             if !teams.contains(where: { $0.id == options.compare }) { options.compare = nil }
         }
         .onChange(of: options.configuration) { reviewedRoles.removeAll() }
+        .sheet(isPresented: $showingDomains) {
+            if let configuration { DomainPanel(cli: cli, version: version, deployment: team.id, configurationKey: configuration.key) }
+        }
         .sheet(item: $terminal, onDismiss: { seatsFocused = true }) { target in
             TerminalReview(cli: cli, version: version, target: target, reviewed: { proposal in
                 if proposal.worktree_key == options.configuration, let seat = selectedSeat,
@@ -102,6 +106,7 @@ struct TeamDetail: View {
             .accessibilityValue(Text(verbatim: configuration?.path ?? "Unavailable"))
             .help(configuration?.path ?? "Choose a configuration")
         }
+        if configuration != nil { Button("Network domains…") { showingDomains = true } }
         ReportField("Coverage", value: team.coverage)
         if let counts = team.counts {
             HStack(spacing: 16) {
@@ -266,4 +271,94 @@ struct TeamDetail: View {
 private struct ReportKey: Hashable {
     let deployment: String
     let seat: String?
+}
+
+private struct DomainPanel: View {
+    let cli: CLI
+    let version, deployment, configurationKey: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var backend: TerminalControl?
+    @State private var current: DomainView?
+    @State private var preview: DomainPreview?
+    @State private var hostname = ""
+    @State private var operation = "add"
+    @State private var message = ""
+    @State private var busy = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Network domains").font(.title2.bold())
+            if let view = preview?.proposal ?? current {
+                Text(view.team + " · " + view.deployment).textSelection(.enabled)
+                Text(view.worktree).textSelection(.enabled)
+                Text("Desired revision \(view.revision) · " + (view.domains.isEmpty ? "No team grants" : view.domains.joined(separator: ", ")))
+                ScrollView {
+                    VStack(alignment: .leading) {
+                        ForEach(view.actors, id: \.actor) { actor in
+                            Text("\(actor.role) · \(actor.actor) · \(actor.status)")
+                            Text("Effective revision \(actor.effective_revision.map(String.init) ?? "unknown") · last verified \(actor.last_verified_revision.map(String.init) ?? "unknown") · worker \(actor.worker_build?.version ?? "unknown")")
+                            if let removed = actor.retained_after_removal, !removed.isEmpty {
+                                Text("Removed grants still loaded: " + removed.joined(separator: ", "))
+                            }
+                        }
+                        Text(view.scope)
+                        ForEach(view.project_rule_files, id: \.self) { Text($0) }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if let preview {
+                    Text("Add: " + (preview.proposal.add ?? []).joined(separator: ", "))
+                    Text("Remove: " + (preview.proposal.remove ?? []).joined(separator: ", "))
+                    Text("Awaiting verified cold adoption after save: " + ((preview.proposal.pending_actors ?? []).isEmpty ? "no current eligible actors" : (preview.proposal.pending_actors ?? []).joined(separator: ", ")))
+                    HStack {
+                        Button("Cancel edit") { finish(preview, cancel: true) }
+                        Button("Confirm edit") { finish(preview, cancel: false) }
+                    }.disabled(busy)
+                } else {
+                    HStack {
+                        Picker("Operation", selection: $operation) { Text("Add").tag("add"); Text("Remove").tag("remove") }
+                        TextField("Exact hostname", text: $hostname)
+                        Button("Preview") {
+                            guard let backend else { return }
+                            busy = true
+                            Task {
+                                defer { busy = false }
+                                do {
+                                    preview = try await backend.domainPreview(deployment, configurationKey, operation, hostname)
+                                    message = ""
+                                } catch { message = error.localizedDescription }
+                            }
+                        }.disabled(hostname.isEmpty || busy)
+                    }
+                }
+            }
+            if !message.isEmpty { Text(message).textSelection(.enabled) }
+            Button("Close") { dismiss() }.disabled(busy || preview != nil)
+        }
+        .padding(20).frame(width: 560, height: 440)
+        .interactiveDismissDisabled(busy || preview != nil)
+        .task {
+            do {
+                let connection = try TerminalControl(cli: cli)
+                backend = connection
+                try await connection.connect(version: version, forDomains: true)
+                current = try await connection.domainList(deployment, configurationKey)
+            } catch { message = error.localizedDescription }
+        }
+        .onDisappear { backend?.close() }
+    }
+
+    private func finish(_ proposal: DomainPreview, cancel: Bool) {
+        guard let backend, !busy else { return }
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                let receipt = try await backend.finishDomains(proposal, cancel: cancel)
+                message = "\(receipt.state.capitalized) · revision \(receipt.revision)"
+                preview = nil
+                hostname = ""
+                current = try await backend.domainList(deployment, configurationKey)
+            } catch { preview = nil; message = error.localizedDescription }
+        }
+    }
 }

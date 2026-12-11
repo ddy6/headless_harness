@@ -5,7 +5,7 @@ import json
 import os
 import stat
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 READ_ONLY = ":read-only"
@@ -159,6 +159,31 @@ class RootPermissions:
     name: str = READ_ONLY
     control_dirs: tuple[Path, ...] = ()
     development: bool = False
+    domain_names: tuple[str, ...] = ()
+    domain_revision: int = 0
+    base_name: str | None = None
+    prior_actor_profiles: tuple[tuple[str, str], ...] = ()
+
+    def with_domains(self, revision, names, prior=()):
+        if self.name == READ_ONLY or not revision:
+            return self
+        # A persisted thread must attest a distinct native profile on removal too.
+        name = f"{self.name}_domains_{revision}"
+        return replace(
+            self,
+            name=name,
+            base_name=self.name,
+            domain_revision=revision,
+            domain_names=tuple(names),
+            prior_actor_profiles=tuple(prior),
+        )
+
+    def original_profile(self, actor, name):
+        if name == self.name:
+            return True
+        if self.base_name is None:
+            return False
+        return name == self.base_name or (actor, name) in self.prior_actor_profiles
 
     @property
     def scratch(self):
@@ -207,6 +232,20 @@ class RootPermissions:
         }
         if self.development:
             self._development_scope(scope, profile, files)
+        if self.domain_names:
+            if not self.development:
+                profile["network"] = {
+                    "enabled": True,
+                    "allow_local_binding": False,
+                    "allow_upstream_proxy": False,
+                    "enable_socks5": False,
+                    "enable_socks5_udp": False,
+                    "dangerously_allow_non_loopback_proxy": False,
+                    "dangerously_allow_all_unix_sockets": False,
+                    "domains": {},
+                }
+                scope["config"]["features"] = {"network_proxy": True}
+            profile["network"]["domains"].update(dict.fromkeys(self.domain_names, "allow"))
         return scope
 
     def _development_scope(self, scope, profile, files):
@@ -251,7 +290,7 @@ class RootPermissions:
         )
 
     def development_config_matches(self, config_reply, requirements_reply):
-        if not self.development:
+        if not self.development and not self.domain_names:
             return True
         # A pre-existing generated profile could be deep-merged with request
         # values. An administrator network envelope can override proxy values.
@@ -281,10 +320,20 @@ class RootPermissions:
         return self.name == READ_ONLY or profile.get("extends") == READ_ONLY
 
     def binding(self):
-        binding = {"profile": self.name}
+        binding = {"profile": self.base_name or self.name}
         if self.name != READ_ONLY:
             # Scope fingerprints are persisted across upgrades and cold resumes.
-            policy = json.dumps(self._workspace_scope(), sort_keys=True, separators=(",", ":"))
+            policy = json.dumps(
+                replace(
+                    self,
+                    name=self.base_name or self.name,
+                    base_name=None,
+                    domain_names=(),
+                    domain_revision=0,
+                )._workspace_scope(),
+                sort_keys=True,
+                separators=(",", ":"),
+            )
             binding["workspace_scope_sha256"] = hashlib.sha256(policy.encode()).hexdigest()
         if self.development:
             binding.update(development=True, approvals_reviewer=AUTO_REVIEW)
@@ -297,7 +346,9 @@ class RootPermissions:
         if not isinstance(sandbox, dict):
             return False
         if self.name == READ_ONLY:
-            return sandbox.get("type") == "readOnly"
+            return (
+                sandbox.get("type") == "readOnly" and sandbox.get("networkAccess", False) is False
+            )
         roots = sandbox.get("writableRoots")
         path = str(self.worktree)
         if self.development:
@@ -306,7 +357,7 @@ class RootPermissions:
             result.get("runtimeWorkspaceRoots") == [path]
             and sandbox.get("type") == "workspaceWrite"
             and roots in ([], [path])
-            and sandbox.get("networkAccess") is False
+            and sandbox.get("networkAccess") is bool(self.domain_names)
             and sandbox.get("excludeSlashTmp") is True
             and sandbox.get("excludeTmpdirEnvVar") is True
         )

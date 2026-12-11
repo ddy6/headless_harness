@@ -85,14 +85,42 @@ def _open_rollout(home, thread):
             raise Incompatible("The original rollout changed during verification.")
 
 
-def _sample(home, thread):
+def _stream_rollout(home, thread, destination=None):
+    """Fingerprint the entire indexed history; optionally copy the same bytes."""
+    digest = hashlib.sha256()
+    total = 0
     with _open_rollout(home, thread) as (stream, size):
-        if size > 32 * 1024 * 1024:
-            raise Incompatible("The original rollout cannot be sampled within the rollback bounds.")
-        data = stream.read(size + 1)
-        if len(data) != size:
+        identity = _fingerprint(os.fstat(stream.fileno()))
+        while total < size:
+            block = stream.read(min(1024 * 1024, size - total))
+            if not block:
+                break
+            digest.update(block)
+            if destination is not None:
+                destination.write(block)
+            total += len(block)
+        if total != size or stream.read(1):
             raise Incompatible("The original rollout changed during rollback verification.")
-    return {"thread": thread, "data": data}
+    return identity, total, digest.hexdigest()
+
+
+def _verified_copy_header(path, digest):
+    """Verify the scratch copy, including JSON framing, before native resume."""
+    actual = hashlib.sha256()
+    header = None
+    with path.open("rb") as stream:
+        while line := stream.readline(_MAX_CONTEXT_RECORD + 1):
+            if len(line) > _MAX_CONTEXT_RECORD:
+                raise Incompatible("The original rollout contains an oversized native record.")
+            event = json.loads(line)
+            if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+                raise Incompatible("The original rollout contains a malformed native record.")
+            if header is None:
+                header = line
+            actual.update(line)
+    if header is None or actual.hexdigest() != digest:
+        raise Incompatible("The private rollout copy differs from the original.")
+    return header
 
 
 # Bound parsing of an individual native JSON event independently of total history.
@@ -166,17 +194,28 @@ def verify(build, spec, mode, thread, *, directory):
     try:
         home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve(strict=True)
         schema = migrations(home)
-        sample = _sample(home, thread)
+        original_path = _rollout_path(home, thread)
         with tempfile.TemporaryDirectory(dir=directory, prefix=".rollback-") as tmp:
             work = Path(tmp).resolve()
+            copied = work / "original.jsonl"
+            with os.fdopen(
+                os.open(copied, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb"
+            ) as out:
+                original = _stream_rollout(home, thread, out)
+            header = _verified_copy_header(copied, original[2])
+            sample = {"thread": thread, "header": header, "path": copied}
             native_id, _, _ = _roundtrip(
                 work, host, host, spec["model"], spec["effort"], mode, ("child-inventory",), sample
             )
             if native_id != thread or migrations(work / "home") != schema:
                 raise Incompatible("Retained reader and current native store migrations differ.")
-        if migrations(home) != schema or _sample(home, thread) != sample:
+        if (
+            _stream_rollout(home, thread) != original
+            or _rollout_path(home, thread) != original_path
+            or migrations(home) != schema
+        ):
             raise Incompatible("Native state changed during downgrade verification.")
-    except (OSError, sqlite3.Error, ValueError) as error:
+    except (OSError, sqlite3.Error, ValueError, RecursionError) as error:
         if isinstance(error, Incompatible):
             raise
         raise Incompatible(

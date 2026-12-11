@@ -6,6 +6,7 @@ Every operation that can create work is journaled before submission.
 
 import re
 import threading
+from contextlib import nullcontext
 
 from . import store
 from .managed_policy import RootPermissions
@@ -92,11 +93,21 @@ class FamilyTransport(ManagedTransport):
 class SetupTransport(FamilyTransport):
     """One private controller connection. No terminal, mailbox, WAIT or graph callbacks."""
 
-    def __init__(self, codex, worktree, *, target, role_files, executable_digest):
+    def __init__(
+        self,
+        codex,
+        worktree,
+        *,
+        target,
+        role_files,
+        executable_digest,
+        opening_dispatch=nullcontext,
+    ):
         super().__init__(
             codex,
             worktree,
             root_permissions=target,
+            opening_dispatch=opening_dispatch,
             restore_profile=True,
             settings=("multi_agent_v2", "multi_agent_v2_dynamic_tools"),
             role_files=role_files,
@@ -216,7 +227,9 @@ def turn(native, root, prompt, stage, record):
     return native.completed_turn(root, turn_id, stage)
 
 
-def check_policy(native, thread, parent, slot, policy, *, cold_readonly=False):
+def check_policy(
+    native, thread, parent, slot, policy, *, cold_readonly=False, select_revision=False
+):
     # A read precedes resume so a live or ambiguous thread is never borrowed.
     item = native._request("thread/read", {"threadId": thread, "includeTurns": False})["thread"]
     require(
@@ -225,7 +238,7 @@ def check_policy(native, thread, parent, slot, policy, *, cold_readonly=False):
         and item.get("status", {}).get("type") in ("idle", "notLoaded"),
         "original idle thread and direct parent",
     )
-    params = {"threadId": thread}
+    params = {"threadId": thread, "excludeTurns": True}
     if cold_readonly:
         require(
             parent is None
@@ -233,6 +246,8 @@ def check_policy(native, thread, parent, slot, policy, *, cold_readonly=False):
             and policy == RootPermissions(policy.worktree),
             "unloaded original root for read-only restoration",
         )
+        params["permissions"] = policy.name
+    elif select_revision and policy.domain_revision:
         params["permissions"] = policy.name
     view = native._request("thread/resume", params)
     require(
@@ -246,6 +261,8 @@ def check_policy(native, thread, parent, slot, policy, *, cold_readonly=False):
         and policy.matches_start(view),
         "original model, effort, approval and effective permissions",
     )
+    if hasattr(native, "domain_profiles"):
+        native.domain_profiles[thread] = policy.name
     return view
 
 
@@ -487,14 +504,26 @@ def original_child_policy(native, child, slot, permissions, readonly):
     if readonly.matches_profile(profile):
         return readonly
     require(
-        permissions.matches_profile(profile)
+        isinstance(profile, dict)
+        and profile.get("extends") == ":read-only"
+        and permissions.original_profile(child, profile.get("id"))
         and (not permissions.development or context.get("approvals_reviewer") == "auto_review"),
         "original child permission grant",
     )
     return permissions
 
 
-def verify(native, root, spec, receipts, permissions, *, receiving=False, demand=()):
+def verify(
+    native,
+    root,
+    spec,
+    receipts,
+    permissions,
+    *,
+    receiving=False,
+    demand=(),
+    verify_prior_revision=False,
+):
     readonly = RootPermissions(permissions.worktree)
     direct = children(native, root)
     expected_slots = set(spec["managed_startup_roles"])
@@ -513,7 +542,7 @@ def verify(native, root, spec, receipts, permissions, *, receiving=False, demand
         reviewer = r["slot"] == "reviewer"
         policy = readonly if reviewer else permissions
         require(
-            r["permission_profile"] == policy.name
+            policy.original_profile(child, r["permission_profile"])
             and r["approval_policy"] == "on-request"
             and r["parent"] == root
             and direct[child].get("agentRole") == spec["managed_startup_roles"][r["slot"]]
@@ -529,6 +558,19 @@ def verify(native, root, spec, receipts, permissions, *, receiving=False, demand
             len(boot) == 1 and boot[0]["id"] == r["boot_turn"] and message(boot[0], "READY"),
             "original READY",
         )
+
+    if verify_prior_revision:
+        root_policy = original_child_policy(native, root, spec, permissions, readonly)
+        require(root_policy == permissions, "original root grant before network revision")
+        for receipt in receipts:
+            child, name = receipt["child"], receipt["slot"]
+            previous = original_child_policy(
+                native, child, spec["slots"][name], permissions, readonly
+            )
+            require(
+                previous == (readonly if name == "reviewer" else permissions),
+                "original startup grant before network revision",
+            )
 
     later = [
         (
@@ -686,8 +728,18 @@ def verify_legacy_children(
         child: original_child_policy(native, child, slots[name], permissions, readonly)
         for child, name in owners.items()
     }
+    if permissions.domain_revision:
+        from .codex_downgrade import saved_context
+
+        prior = saved_context(root).get("active_permission_profile") or {}
+        require(
+            permissions.original_profile(root, prior.get("id")),
+            "original root grant before network revision",
+        )
     model, effort = root_settings
-    check_policy(native, root, None, {"model": model, "effort": effort}, permissions)
+    check_policy(
+        native, root, None, {"model": model, "effort": effort}, permissions, select_revision=True
+    )
     observations = []
     for name, occupants in observed.items():
         slot = startup[name]
@@ -700,7 +752,7 @@ def verify_legacy_children(
             ready_kind = _historical_ready(first[0], guarded=guarded) if len(first) == 1 else None
             require(ready_kind, "original READY for " + name)
             policy = policies[ident]
-            view = check_policy(native, ident, root, slot, policy)
+            view = check_policy(native, ident, root, slot, policy, select_revision=True)
             if guarded:
                 require(policy == readonly, "read-only enrolled WAIT reviewer")
                 require(
@@ -734,6 +786,6 @@ def verify_legacy_children(
             )
     for child, name in owners.items():
         if name not in startup:
-            check_policy(native, child, root, slots[name], policies[child])
+            check_policy(native, child, root, slots[name], policies[child], select_revision=True)
     check_inventory(children(native, root))
     return observations

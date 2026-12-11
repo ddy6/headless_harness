@@ -52,12 +52,38 @@ struct TerminalReceipt: Decodable {
     let proposal: TerminalProposal
 }
 
+struct DomainActor: Decodable {
+    let actor, role, status: String
+    let effective_revision, last_verified_revision: Int?
+    let retained_after_removal: [String]?
+    let worker_build, observation_build: CodexBuild?
+}
+
+struct DomainView: Decodable {
+    let deployment, worktree_key, team, worktree, scope: String
+    let revision: Int
+    let domains, project_rule_files: [String]
+    let actors: [DomainActor]
+    let add, remove, pending_actors: [String]?
+}
+
+struct DomainPreview: Decodable {
+    let ticket: String
+    let proposal: DomainView
+}
+
+struct DomainReceipt: Decodable {
+    let state: String
+    let revision: Int
+}
+
 private struct Hello: Decodable {
     let proto: Int
     let cli_version: String
+    let network_domains: Bool?
     let terminal_actions: [String]
     let reason: String?
-    enum CodingKeys: String, CodingKey { case proto = "protocol", cli_version, terminal_actions, reason }
+    enum CodingKeys: String, CodingKey { case proto = "protocol", cli_version, terminal_actions, reason, network_domains }
 }
 
 private struct ControlReply<T: Decodable>: Decodable {
@@ -74,6 +100,7 @@ private struct ControlReply<T: Decodable>: Decodable {
 actor TerminalControl {
     private let input, output: FileHandle
     private let process: UUID
+    private var domainControl = false
     private var actions = Set<String>()
     private static let limit = 64 * 1024
 
@@ -157,14 +184,36 @@ actor TerminalControl {
         throw ReaderError("The selected CLI returned an invalid control reply.")
     }
 
-    func connect(version: String) throws {
+    func connect(version: String, forDomains: Bool = false) throws {
         let hello: Hello = try exchange("hello")
         guard hello.proto == 1, "harness " + hello.cli_version == version,
               Set(hello.terminal_actions).isSubset(of: ["launch", "reattach", "resume"]) else {
             throw ReaderError("This CLI does not support terminal control protocol 1.")
         }
+        domainControl = hello.network_domains == true
+        if forDomains {
+            guard domainControl else { throw ReaderError("Network domains are unavailable with this CLI.") }
+            return
+        }
         actions = Set(hello.terminal_actions)
         guard !actions.isEmpty else { throw ReaderError(hello.reason ?? "Terminal controls are unavailable on this host.") }
+    }
+
+    func domainList(_ deployment: String, _ key: String) throws -> DomainView {
+        guard domainControl else { throw ReaderError("The selected CLI does not support network domains.") }
+        let view: DomainView = try exchange("list-domains", ["deployment": deployment, "worktree_key": key])
+        guard view.deployment == deployment, view.worktree_key == key else { throw ReaderError("Domain target changed.") }
+        return view
+    }
+
+    func domainPreview(_ deployment: String, _ key: String, _ action: String, _ hostname: String) throws -> DomainPreview {
+        let preview: DomainPreview = try exchange("preview-domains", ["deployment": deployment, "worktree_key": key, "action": action, "hostname": hostname])
+        guard preview.proposal.deployment == deployment, preview.proposal.worktree_key == key else { throw ReaderError("Domain preview target changed.") }
+        return preview
+    }
+
+    func finishDomains(_ preview: DomainPreview, cancel: Bool) throws -> DomainReceipt {
+        try exchange(cancel ? "cancel-domains" : "confirm-domains", ["deployment": preview.proposal.deployment, "worktree_key": preview.proposal.worktree_key, "ticket": preview.ticket])
     }
 
     func preview(deployment: String, key: String, seat: String, access: LaunchAccess) throws -> TerminalPreview {

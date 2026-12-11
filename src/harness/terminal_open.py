@@ -755,7 +755,14 @@ def _decision(
             settings["Workspace access"] = request["mode"]
         elif json.loads(row.get("policy") or "{}").get("development"):
             settings["Workspace access"] = "development"
+    from . import domains
+
+    domain_revision = 0
+    if candidate:
+        with store.connect(deployment.directory, deployment.id, readonly=True) as db:
+            domain_revision = domains.desired(db)["revision"]
     return {
+        **({"domain_revision": domain_revision} if domain_revision else {}),
         "deployment": deployment.id,
         "config_worktree": launch.open_target(repo.worktree),
         "alias": alias,
