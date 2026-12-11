@@ -421,12 +421,9 @@ def test_foreign_generation_cannot_be_cold_resumed(installed):
         )
 
 
-def test_retained_resume_binds_preview_worker_and_direct_connection(
-    installed, monkeypatch, tmp_path
-):
-    repo, deployment, tmux = installed
-    monkeypatch.setattr(tmux, "title", lambda *args: None, raising=False)
-    monkeypatch.setattr(os, "ttyname", lambda _: "/dev/ttys010")
+@pytest.fixture
+def disconnected_retained_host(installed, monkeypatch, tmp_path):
+    repo, deployment, _ = installed
     exe = tmp_path / "retained"
     exe.write_bytes(b"retained fixture")
     exe.chmod(0o700)
@@ -459,6 +456,17 @@ def test_retained_resume_binds_preview_worker_and_direct_connection(
         host, "interface_report", lambda path: report if path == str(exe) else pytest.fail(path)
     )
     monkeypatch.setattr(os, "isatty", lambda _: True)
+    return exe, retained
+
+
+def test_retained_resume_binds_preview_worker_and_direct_connection(
+    installed, disconnected_retained_host, monkeypatch
+):
+    repo, deployment, tmux = installed
+    exe, retained = disconnected_retained_host
+    monkeypatch.setattr(managed.sys, "platform", "darwin")
+    monkeypatch.setattr(tmux, "title", lambda *args: None, raising=False)
+    monkeypatch.setattr(os, "ttyname", lambda _: "/dev/ttys010")
     runs = []
 
     def run(dep, reservation, alias, path, effective, argv, **kwargs):
@@ -485,3 +493,17 @@ def test_retained_resume_binds_preview_worker_and_direct_connection(
     ):
         opener.describe_terminal(repo, "engine")
     assert len(runs) == 2
+
+
+def test_linux_refuses_retained_managed_resume(installed, disconnected_retained_host, monkeypatch):
+    repo, _, tmux = installed
+    monkeypatch.setattr(managed.sys, "platform", "linux")
+    monkeypatch.setattr(managed, "run", lambda *a, **kw: pytest.fail("unexpected managed writer"))
+    reason = (
+        r"interactive-options-unavailable\. Retained Codex .*requires macOS kernel peer identity"
+    )
+    with pytest.raises(launch.LaunchUnavailable, match=reason):
+        opener.describe_terminal(repo, "engine")
+    with pytest.raises(launch.LaunchUnavailable, match=reason):
+        launch.resume_managed(repo, "engine")
+    assert tmux.created == []
