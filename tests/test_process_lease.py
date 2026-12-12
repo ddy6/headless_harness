@@ -66,7 +66,7 @@ def test_observe_and_transfer_once(team, tmp_path, monkeypatch, channel):
         )
         monkeypatch.setattr(process_lease, "stat", SimpleNamespace(S_ISSOCK=lambda m: True))
 
-    home = tmp_path / "lease"
+    home = tmp_path.resolve() / "lease"
     home.mkdir(mode=0o700)
     key = os.urandom(32)
     file = home / "key"
@@ -78,8 +78,11 @@ def test_observe_and_transfer_once(team, tmp_path, monkeypatch, channel):
         import tempfile
         from pathlib import Path
 
-        with tempfile.TemporaryDirectory() as tmp:
-            run(team, Path(tmp) / "s", key, file)
+        # TMPDIR can itself be long, and /tmp is an alias on macOS.
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            path = Path(tmp).resolve(strict=True) / "s"
+            assert len(os.fsencode(path)) < 100
+            run(team, path, key, file)
     else:
         run(team, path, key, file)
 
@@ -133,6 +136,10 @@ def run(team, path, key, file):
             checkpoint="a" * 64,
         )
         _, node = process_lease._channel(g)
+        alias = file.parent.parent / "alias"
+        alias.symlink_to(path.parent, target_is_directory=True)
+        with pytest.raises(store.StateConflict, match="private local controller socket"):
+            process_lease._channel(dict(g, endpoint=str(alias / path.name)))
         pin = dict(scope=g, node=node)
         with team.connect() as db:
             db.execute("UPDATE generations SET endpoint=?", (endpoint,))
