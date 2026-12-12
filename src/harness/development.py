@@ -39,9 +39,13 @@ def target_identity(repo):
 
 
 def configure(repo, alias, mode):
+    from .discovery import for_seat, shared
     from .managed import DISCONNECTED, seat_lock
 
+    repo = for_seat(repo, alias)
     deployment = deployment_for(repo)
+    if mode == "development" and shared(deployment):
+        raise store.StateConflict("Shared registrations require protected Git metadata.")
     if deployment is None:
         raise store.StateConflict("Register the deployment first.")
     with store.connect(deployment.directory, deployment.id, readonly=True) as db:

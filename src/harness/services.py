@@ -61,15 +61,66 @@ def _target(g):
     return _socket(g["socket"])
 
 
-def history(db):
+def history(db, owner=None):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='service_events'").fetchone():
         return []
-    return [
-        dict(r) for r in db.execute("SELECT * FROM service_events ORDER BY rowid DESC LIMIT 100")
-    ]
+    query = "SELECT * FROM service_events"
+    params = ()
+    if owner is not None:
+        query += " WHERE lineage=? AND epoch=? AND actor=?"
+        params = (owner["lineage"], owner["epoch"], owner["thread"])
+    return [dict(r) for r in db.execute(query + " ORDER BY rowid DESC LIMIT 100", params)]
 
 
-def operator(db, args):
+def _selected(db, proof):
+    if proof is None:
+        return None
+    identity = proof["identity"]
+    owner = lanes._pin(db, identity["alias"])
+    require(
+        proof["generation"] == [owner["lineage"], owner["epoch"], owner["thread"]]
+        and identity["target"] == [owner["path"], owner["device"], owner["inode"]],
+        "Recheck the named service owner and worktree.",
+    )
+    return owner
+
+
+def _status(db, proof, owner):
+    scopes = []
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='service_grants'").fetchone():
+        for key, raw, revoked in db.execute("SELECT id,body,revoked FROM service_grants"):
+            body = json.loads(raw)
+            g = body["grant"]
+            if owner is not None and (
+                body["owner"] != owner or g["seat"] != proof["identity"]["alias"]
+            ):
+                continue
+            scopes.append(
+                dict(
+                    grant=key,
+                    kind=g["kind"],
+                    seat=g["seat"],
+                    expiry=g["expiry"],
+                    revoked=bool(revoked),
+                )
+            )
+    result = dict(scopes=scopes, events=history(db, owner))
+    if owner is not None:
+        result.update(
+            team=proof["name"],
+            deployment=proof["identity"]["deployment"],
+            seat=proof["identity"]["alias"],
+            generation=proof["generation"],
+        )
+    return dict(coordination=result, message=store.encoded(result))
+
+
+def operator(db, args, *, proof=None):
+    # The operator holds the catalog lock through resolution and the deployment
+    # lock through the native generation check and any service mutation.
+    owner = _selected(db, proof)
+    if args.action == "service-status":
+        return _status(db, proof, owner)
     with store.transaction(db):
         db.execute(
             "CREATE TABLE IF NOT EXISTS service_grants(id TEXT PRIMARY KEY,body TEXT,revoked INTEGER DEFAULT 0)"
@@ -80,12 +131,34 @@ def operator(db, args):
         if args.action == "service-grant":
             g = json.loads(batches._private(str(Path(args.file).absolute())))
             exact(g, "kind seat expiry", "profile path sha256 socket port identity known_hosts")
-            body = dict(grant=g, target=_target(g), owner=lanes._pin(db, token(g["seat"])))
+            seat = token(g["seat"])
+            if proof is not None:
+                require(seat == proof["identity"]["alias"], "Use the selected service seat.")
+            pin = owner or lanes._pin(db, seat)
+            body = dict(grant=g, target=_target(g), owner=pin)
             db.execute(
                 "INSERT OR IGNORE INTO service_grants(id,body) VALUES(?,?)",
                 (digest(body), store.encoded(body)),
             )
-        elif args.action == "service-revoke":
+        elif owner is not None:
+            key = args.grant if args.action == "service-revoke" else None
+            if args.action == "service-ack":
+                event = db.execute(
+                    "SELECT scope FROM service_events WHERE id=? AND lineage=? AND epoch=? AND actor=?",
+                    (args.event, owner["lineage"], owner["epoch"], owner["thread"]),
+                ).fetchone()
+                require(event, "Review this owner's notification.")
+                key = event[0]
+            row = db.execute("SELECT body FROM service_grants WHERE id=?", (key,)).fetchone()
+            require(row, "Missing scope.")
+            body = json.loads(row[0])
+            require(
+                digest(body) == key
+                and body["owner"] == owner
+                and body["grant"]["seat"] == proof["identity"]["alias"],
+                "Review this owner's service scope.",
+            )
+        if args.action == "service-revoke":
             require(
                 db.execute(
                     "UPDATE service_grants SET revoked=1 WHERE id=?", (args.grant,)
@@ -100,14 +173,7 @@ def operator(db, args):
                 ).rowcount,
                 "Review service acceptance first.",
             )
-        scopes = [
-            dict(grant=r[0], kind=r[1], seat=r[2], expiry=r[3], revoked=bool(r[4]))
-            for r in db.execute(
-                "SELECT id,json_extract(body,'$.grant.kind'),json_extract(body,'$.grant.seat'),json_extract(body,'$.grant.expiry'),revoked FROM service_grants"
-            )
-        ]
-        result = dict(scopes=scopes, events=history(db))
-        return dict(coordination=result, message=store.encoded(result))
+        return _status(db, proof, owner)
 
 
 def _invoke(g, args):
@@ -175,6 +241,7 @@ def operate(db, actor, args):
         digest(body) == args["grant"]
         and g["kind"] == args["kind"]
         and body["owner"] == lanes._pin(db, g["seat"])
+        and actor.epoch == body["owner"]["epoch"]
         and actor.thread == body["owner"]["thread"]
         and actor.lineage == body["owner"]["lineage"]
         and not mail.notice_blocked(db, actor),

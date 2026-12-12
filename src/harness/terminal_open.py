@@ -15,7 +15,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from . import config, host, store, terminal_settings
-from .discovery import deployment_for, discover
+from .discovery import deployment_for, discover, for_seat
 from .launch import OPERATOR_ADAPTERS
 
 _ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
@@ -567,6 +567,7 @@ def pending(repo, alias, *, dry_run, shortcut=None):
     """Return only to the same pre-admission pane. Never start another worker."""
     from .launch import LaunchUnavailable
 
+    repo = for_seat(repo, alias)
     dep = deployment_for(repo)
     if dep is None or not (directory := _paths(dep, alias, create=False)):
         raise store.StateConflict("No pending terminal for this seat.")
@@ -1044,6 +1045,7 @@ def describe_terminal(repo, alias, *, options=None, operator_preview=False, deta
     """Inspect a registered seat without creating an opener or launch receipt."""
     from .launch import LaunchUnavailable
 
+    repo = for_seat(repo, alias)
     deployment = deployment_for(repo)
     if deployment is None:
         raise LaunchUnavailable("Run harness init in this deployment before opening a seat.")
@@ -1094,6 +1096,7 @@ def open_terminal(
         )
     if not (foreground or detach) and os.environ.get("TMUX"):
         raise LaunchUnavailable("Attach from outside tmux, or use --detach here.")
+    repo = for_seat(repo, alias)
     deployment = deployment_for(repo)
     if deployment is None:
         raise LaunchUnavailable("Run harness init in this deployment before opening a seat.")
@@ -1320,6 +1323,7 @@ def _worker_main():
         window = sys.argv[1:2] == ["--attach-window"]
         alias, token = sys.argv[2:] if window else sys.argv[1:]
         repo = discover(Path.cwd())
+        repo = for_seat(repo, alias)
         deployment = deployment_for(repo)
         if deployment is None:
             raise store.StateConflict("The terminal deployment is unavailable.")

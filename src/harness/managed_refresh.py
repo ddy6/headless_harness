@@ -3,6 +3,7 @@
 import json
 import os
 import sqlite3
+import time
 from dataclasses import asdict
 
 from . import (
@@ -273,6 +274,18 @@ def reserve(box, op):
         validate_name(op)
         with box.connect() as db, store.transaction(db):
             check_owner(db, box, op)
+            from . import process_lease
+
+            for job in op["pin"]["resources"]["jobs"]:
+                controller = box.controllers.get(job["controller_id"])
+                if job["state"] == "running" and isinstance(controller, process_lease.Controller):
+                    require(
+                        controller.g["expiry"] > time.time() + 60
+                        and controller.g["epoch"] == box.root.epoch
+                        and controller.inspect(job["id"], expected_epoch=box.root.epoch).state
+                        == jobs.JobState.RUNNING,
+                        "Reconcile the original process before parking.",
+                    )
             answer = op["answer"]
             park_id = store.new_id()
             handoff_id = lifecycle.park(

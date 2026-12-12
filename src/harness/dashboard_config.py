@@ -54,6 +54,13 @@ def workspace(repo):
     with store.connect(dep.directory, dep.id, readonly=True) as db:
         from .repository_access import selected
 
+        row = discovery.membership(dep)
+        compiled["roots"] = {
+            k: v
+            for k, v in compiled["roots"].items()
+            if k not in row.get("excluded", ()) and row.get("independent", k) == k
+        }
+
         saved_seats = {
             seat for seat in compiled["roots"] if selected(db, repo.worktree, seat)["default"]
         }

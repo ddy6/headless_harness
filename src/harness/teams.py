@@ -91,6 +91,8 @@ def selected_worktree(identifier, key, *, require_manifest=True):
             except OSError:
                 continue
             repo = discovery.discover(path)
+            if "independent" in row:
+                repo = discovery.for_seat(repo, row["independent"])
             if (
                 repo.worktree == path
                 and repo.common_dir == common
@@ -147,7 +149,8 @@ def _registered(state, row, *, archived, installed_build):
         for path, name, roots in manifests:
             names.add(name)
             for alias, location in roots.items():
-                configured.setdefault(alias, set()).add(location)
+                if alias not in row.get("excluded", ()) and row.get("independent", alias) == alias:
+                    configured.setdefault(alias, set()).add(location)
         team.update(
             archive_worktree_key=worktree_key(Path(available[0])),
             configurations=[

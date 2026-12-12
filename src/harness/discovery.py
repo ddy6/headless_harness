@@ -6,7 +6,7 @@ import stat
 import subprocess
 import sys
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -50,6 +50,7 @@ class Repository:
     device: int | None = None
     inode: int | None = None
     worktrees: tuple[Path, ...] = ()
+    partition: str | None = None
 
 
 @dataclass(frozen=True)
@@ -222,7 +223,7 @@ def _create_registry_file(path: Path) -> None:
 
 def _schema_ready(connection: sqlite3.Connection, create: bool) -> bool:
     version = connection.execute("PRAGMA user_version").fetchone()[0]
-    if version == 1:
+    if version in (1, 2):
         return True
     if version != 0 or connection.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone():
         raise DiscoveryConflict("Unrecognized deployment registry schema")
@@ -285,6 +286,17 @@ def _resolve_deployment(
     if not _schema_ready(connection, create):
         return None
     deployment_id = _lookup(connection, repo, identity)
+    if repo.partition:
+        if not deployment_id or connection.execute("PRAGMA user_version").fetchone()[0] != 2:
+            raise DiscoveryConflict("Independent registration unavailable.")
+        match = connection.execute(
+            "SELECT checkout, device, inode FROM sidecars WHERE parent=? AND deployment_id=?",
+            (deployment_id, repo.partition),
+        ).fetchone()
+        st = repo.worktree.stat()
+        if match != (os.fsencode(repo.worktree), str(st.st_dev), str(st.st_ino)):
+            raise DiscoveryConflict("The independent registration changed checkout.")
+        return _registered_deployment(state, repo.partition)
     if deployment_id is not None:
         return _registered_deployment(state, deployment_id)
     if not create:
@@ -375,9 +387,28 @@ def registrations():
         db.execute("BEGIN")
         if not _schema_ready(db, create=False):
             return state, []
-        return state, [
-            dict(row) for row in db.execute("SELECT * FROM registrations ORDER BY common_dir")
-        ]
+        rows = [dict(row) for row in db.execute("SELECT * FROM registrations ORDER BY common_dir")]
+        if db.execute("PRAGMA user_version").fetchone()[0] == 2:
+            parents = {r["deployment_id"]: r for r in rows}
+            for side in db.execute("SELECT * FROM sidecars ORDER BY deployment_id"):
+                parent = parents.get(side["parent"])
+                if not parent or side["deployment_id"] in parents:
+                    raise DiscoveryConflict("Ambiguous independent registration.")
+                parent.setdefault("excluded", []).append(side["alias"])
+                rows.append(
+                    dict(
+                        deployment_id=side["deployment_id"],
+                        common_dir=parent["common_dir"],
+                        device=parent["device"],
+                        inode=parent["inode"],
+                        object_format=parent["object_format"],
+                        independent=side["alias"],
+                        checkout=side["checkout"],
+                        checkout_device=side["device"],
+                        checkout_inode=side["inode"],
+                    )
+                )
+        return state, rows
 
 
 def registered_worktrees(state, row):
@@ -400,6 +431,16 @@ def registered_worktrees(state, row):
     paths = [Path(os.fsdecode(record[9:])) for record in records if record.startswith(b"worktree ")]
     if any(state.is_relative_to(p.resolve()) for p in (common, *paths)):
         raise DiscoveryConflict("Private state must be outside every worktree.")
+    if "independent" in row:
+        checkout = Path(os.fsdecode(row["checkout"]))
+        st = checkout.stat()
+        if (
+            checkout not in paths
+            or checkout.resolve(strict=True) != checkout
+            or (str(st.st_dev), str(st.st_ino)) != (row["checkout_device"], row["checkout_inode"])
+        ):
+            raise DiscoveryConflict("The independent checkout is no longer registered.")
+        paths = [checkout]
     return dep, common, paths
 
 
@@ -458,6 +499,15 @@ def rebind_deployment(
                         "Destination does not match the previous filesystem identity and Git object format"
                     )
 
+                if (
+                    connection.execute("PRAGMA user_version").fetchone()[0] == 2
+                    and connection.execute(
+                        "SELECT 1 FROM sidecars WHERE parent=?", (expected_id,)
+                    ).fetchone()
+                ):
+                    raise DiscoveryConflict(
+                        "Reconcile independent registrations before moving this deployment."
+                    )
                 deployment = _registered_deployment(state, expected_id)
                 with (
                     store.connect(deployment.directory, deployment.id) as db,
@@ -491,3 +541,72 @@ def rebind_deployment(
         raise DiscoveryConflict(
             f"Could not reconcile private deployment state for rebind: {error}"
         ) from error
+
+
+def membership(deployment):
+    _, rows = registrations()
+    return next((r for r in rows if r["deployment_id"] == deployment.id), {})
+
+
+def shared(deployment):
+    if not deployment:
+        return False
+    row = membership(deployment)
+    return bool(row.get("independent") or row.get("excluded"))
+
+
+def for_seat(repo, alias):
+    """Select a registered seat partition. Never fall back from a stale independent binding."""
+    _, rows = registrations()
+    matches = [
+        r
+        for r in rows
+        if r.get("independent") == alias and os.fsdecode(r["common_dir"]) == str(repo.common_dir)
+    ]
+    if not matches and not repo.partition:
+        return repo
+    if len(matches) != 1 or repo.partition not in (None, matches[0]["deployment_id"]):
+        raise DiscoveryConflict("This seat belongs to another registration.")
+    selected = replace(repo, partition=matches[0]["deployment_id"])
+    if not deployment_for(selected):
+        raise DiscoveryConflict("Independent registration unavailable.")
+    return selected
+
+
+def register_independent(repo, parent, alias):
+    """Called under the names and original ledger locks, before first use only."""
+    state = _state_directory(repo)
+    path = state / "registry.sqlite3"
+    _check_registry_journal(path)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if not _schema_ready(db, False) or _lookup(db, repo, _common_identity(repo)) != parent.id:
+            raise DiscoveryConflict("Original deployment changed.")
+        if db.execute("PRAGMA user_version").fetchone()[0] == 1:
+            db.execute("""CREATE TABLE sidecars(
+                deployment_id TEXT PRIMARY KEY, parent TEXT NOT NULL REFERENCES registrations(deployment_id),
+                alias TEXT NOT NULL, checkout BLOB NOT NULL, device TEXT NOT NULL, inode TEXT NOT NULL,
+                UNIQUE(parent,alias))""")
+            # An old client must not open a moved seat in the primary ledger.
+            db.execute("PRAGMA user_version=2")
+        if db.execute(
+            "SELECT 1 FROM sidecars WHERE parent=? AND alias=?", (parent.id, alias)
+        ).fetchone():
+            raise DiscoveryConflict("Independent seat already registered.")
+        identifier = str(uuid4())
+        directory = parent.directory.parent / identifier
+        directory.mkdir(mode=0o700)
+        store.initialize(directory, identifier)
+        st = repo.worktree.stat()
+        db.execute(
+            "INSERT INTO sidecars VALUES(?,?,?,?,?,?)",
+            (
+                identifier,
+                parent.id,
+                alias,
+                os.fsencode(repo.worktree),
+                str(st.st_dev),
+                str(st.st_ino),
+            ),
+        )
+    return identifier

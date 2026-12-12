@@ -703,6 +703,13 @@ class ManagedMailbox:
             try:
                 context = self._peer_context(root)
                 request = json.loads(args["body"])
+                if isinstance(request, dict) and request.get("op") in (
+                    "process-register",
+                    "process-status",
+                ):
+                    from . import process_lease
+
+                    return process_lease.operate(self, context[1], request)
                 if isinstance(request, dict) and request.get("op") == "delegate":
                     return lanes.prepare_delegate(self, root, request)
                 return lanes.operate(*context, request)
@@ -802,7 +809,7 @@ class ManagedMailbox:
     def _peer_context(self, root):
         from . import discovery, peer_links
 
-        repo = discovery.discover(self.worktree)
+        repo = discovery.for_seat(discovery.discover(self.worktree), self.alias)
         if discovery.deployment_for(repo) != self.deployment:
             raise store.StateConflict("This worktree no longer belongs to the calling deployment.")
         return repo, peer_links.Actor(root.lineage, root.epoch, root.thread, self.endpoint)
@@ -1329,6 +1336,13 @@ def _run_session(
             and callable(getattr(v, "fence", None))
             and callable(getattr(v, "inspect", None))
         }
+        if previous and not controllers:
+            from . import process_lease
+
+            with store.connect(deployment.directory, deployment.id, readonly=True) as db:
+                lease = process_lease.load(db, previous.lineage)
+                if lease:
+                    mailbox.controllers[lease.controller_id] = lease
         stack.callback(mailbox.disconnected)
         options = {}
         spec_tool = TOOL_SPEC

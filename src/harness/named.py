@@ -118,6 +118,9 @@ def _identity(repo, compiled, alias, *, accept=False):
         raise store.StateConflict(
             "Native startup instructions may conflict. Review .codex/config.toml and use --accept-startup only if compatible, or use a separate checkout. No dispatcher is replaced."
         )
+    repo = discovery.for_seat(repo, alias)
+    if repo.partition and target != repo.worktree:
+        raise store.StateConflict("Keep an independent seat on its registered checkout.")
     dep = discovery.deployment_for(repo)
     return dict(
         deployment=dep.id if dep else None,
@@ -295,6 +298,13 @@ def _publish(view):
             )
             with store.connect(dep.directory, dep.id, readonly=True) as db:
                 row = next((r for r in store.seats(db) if r["alias"] == identity["alias"]), None)
+                from . import migration
+
+                receipt = migration.latest(db, identity["alias"])
+                if receipt and receipt["phase"] != "withdrawn" and not row:
+                    raise store.StateConflict(
+                        "Keep the original handoff shortcut. Withdraw preparation before changing it."
+                    )
                 refresh.guard_reconnect(db, row)
     if view["action"] != "unlink":
         entries[view["destination"]] = {**entry, "id": secrets.token_hex(16)}
@@ -392,6 +402,17 @@ def status(name):
             generation=proof["generation"],
             seat=launch.roster(repo, recover_status=True, seat=target["alias"])["seat"],
         )
+        from . import migration
+
+        dep = discovery.deployment_for(repo)
+        with store.connect(dep.directory, dep.id, readonly=True) as db:
+            if repo.partition:
+                from . import jobs
+
+                result["independent"] = True
+                result["jobs"] = jobs.list_jobs(db, target["alias"])
+            if mapping := migration.latest(db, target["alias"]):
+                result["migration"] = {"phase": mapping["phase"], "review": mapping["review"]}
         if proof["generation"]:
             from . import refresh
 
@@ -442,6 +463,12 @@ def describe(view):
     label = view.get("name", "")
     action = view["action"]
     lines = [f"{label} · {target['alias']} · {action}", f"  {target['target'][0]}"]
+    if view.get("independent"):
+        lines.append("  Independent registration, outside lane scheduling")
+    if "migration" in view:
+        lines.append(f"  Handoff {view['migration']['phase']} · {view['migration']['review']}")
+    for item in view.get("jobs", []):
+        lines.append(f"  {item['id']} · {item['state']} · {item['next_action']}")
     if target["checkout"] != target["target"][0]:
         lines.append(f"  Configured in {target['checkout']}")
     if target["route"]:
@@ -482,6 +509,10 @@ def describe(view):
 
 
 def render(payload):
+    for key in ("migration", "sidecar", "controller"):
+        if key in payload:
+            print(json.dumps(payload[key], indent=2))
+            return
     if "refresh" in payload:
         from . import refresh
 
@@ -514,6 +545,26 @@ def render(payload):
 def register(commands, output_flag):
     team = commands.add_parser("team", help="manage private launch names")
     actions = team.add_subparsers(dest="action", required=True)
+    controller = actions.add_parser(
+        "controller", help="Pin a private process controller for one managed handoff"
+    )
+    controller.add_argument("name")
+    controller.add_argument("--file", type=Path, required=True)
+    controller.add_argument("--confirm", metavar="REVIEW")
+    output_flag(controller)
+    side = actions.add_parser("sidecar", help="Register an unused seat independently")
+    side.add_argument("seat")
+    side.add_argument("--confirm", metavar="REVIEW")
+    output_flag(side)
+    migration = actions.add_parser(
+        "migration", help="Compare private handoff references or record a cutover decision"
+    )
+    migration.add_argument("name")
+    migration.add_argument("--file", type=Path)
+    choice = migration.add_mutually_exclusive_group()
+    for action in ("prepare", "activate", "withdraw", "reconcile"):
+        choice.add_argument("--" + action, metavar="TICKET")
+    output_flag(migration)
     for op in (
         "list",
         "status",
@@ -559,6 +610,28 @@ def register(commands, output_flag):
 
 
 def dispatch(args):
+    if args.action == "controller":
+        from . import process_lease
+
+        return {"controller": process_lease.configure(args.name, args.file, args.confirm)}
+    if args.action in ("sidecar", "migration"):
+        from . import migration
+
+        if args.action == "sidecar":
+            return {"sidecar": migration.sidecar(args.seat, args.confirm)}
+        action = next(
+            (
+                k
+                for k in ("prepare", "activate", "withdraw", "reconcile")
+                if getattr(args, k) is not None
+            ),
+            None,
+        )
+        return {
+            "migration": migration.inspect(
+                args.name, args.file, action, getattr(args, action) if action else None
+            )
+        }
     if args.action == "family":
         from . import family
 

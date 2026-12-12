@@ -39,9 +39,11 @@ def hostname(value):
     raise ValueError("IP addresses cannot be granted as hostnames.")
 
 
-def desired(db):
+def desired(db, *, before=None):
     row = db.execute(
-        "SELECT detail FROM events WHERE kind=? ORDER BY seq DESC LIMIT 1", (_POLICY,)
+        "SELECT detail FROM events WHERE kind=? AND (? IS NULL OR seq < ?) "
+        "ORDER BY seq DESC LIMIT 1",
+        (_POLICY, before, before),
     ).fetchone()
     if row is None:
         return {"revision": 0, "domains": []}

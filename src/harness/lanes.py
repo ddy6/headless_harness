@@ -85,7 +85,11 @@ def save(db, s):
 
 
 def review(db, repo, plan):
-    exact(plan, "schema coordinator lanes", "delegates git")
+    require(not repo.partition, "An independent seat stays outside lane scheduling.")
+    exact(plan, "schema coordinator lanes", "delegates git repeat_ten")
+    require(
+        type(plan.get("repeat_ten", False)) is bool, "Use a boolean ten-minute continuation choice."
+    )
     coord = token(plan["coordinator"])
     lanes = plan["lanes"]
     require(
@@ -732,12 +736,12 @@ def continuation(db, root, lane, cycle, turn, item, delay, cutoff):
         )
     chain = r.setdefault("cycles", {}).setdefault(seat, [])
     require(
-        len(chain) < 3
+        (len(chain) < 3 or s["plan"].get("repeat_ten") is True)
         and isinstance(item, str)
         and item
         and isinstance(turn, str)
         and turn
-        and delay == (120, 300, 600)[len(chain)]
+        and delay == (120, 300, 600)[min(len(chain), 2)]
         and cutoff is not None
         and delay < cutoff <= delay + 120,
         "Respect the original 2/5/10 minute return budget and cutoff.",
@@ -772,19 +776,30 @@ def continuation(db, root, lane, cycle, turn, item, delay, cutoff):
     save(db, s)
 
 
-def dispatch(repo, args):
+def dispatch(repo, args, *, proof=None):
     from . import graph
 
     dep, _ = peer_links._source(repo)
+    if getattr(args, "team", None) is not None:
+        from .named import normalize
+
+        require(proof and proof["name"] == normalize(args.team), "Verify the service name.")
+    if proof is not None:
+        require(
+            args.action.startswith("service-") and proof["identity"]["deployment"] == dep.id,
+            "Review the selected service deployment.",
+        )
     if args.action.startswith("batch-"):
         from . import batches
 
         return batches.operator(repo, args)
-    with store.connect(dep.directory, dep.id, readonly=args.action == "status") as db:
+    with store.connect(
+        dep.directory, dep.id, readonly=args.action in ("status", "service-status")
+    ) as db:
         if args.action.startswith("service-"):
             from . import services
 
-            return services.operator(db, args)
+            return services.operator(db, args, proof=proof)
         if args.action == "status":
             result = status(db)
             return {"coordination": result, "message": store.encoded(result)}
@@ -816,9 +831,9 @@ def dispatch(repo, args):
 
 
 def register(commands, output_flag):
-    sub = commands.add_parser(
-        "lanes", help="review private coordination and integration scope"
-    ).add_subparsers(dest="action", required=True)
+    parser = commands.add_parser("lanes", help="review private coordination and integration scope")
+    parser.add_argument("--team", help="select a named root for service administration only")
+    sub = parser.add_subparsers(dest="action", required=True)
     for action in (
         "preview",
         "apply",

@@ -19,7 +19,7 @@ from .config import (
     read_config,
     seat_provider,
 )
-from .discovery import Repository, deployment_for, discover
+from .discovery import Repository, deployment_for, discover, for_seat
 
 
 class LaunchUnavailable(RuntimeError):
@@ -108,10 +108,12 @@ def launch(
     adapter = OPERATOR_ADAPTERS.get(provider)
     if managed is None:  # Shared opener chooses the configured topology.
         managed = adapter is None
-    from . import repository_access
+    from . import discovery, repository_access
 
+    repo = for_seat(repo, alias)
     deployment = deployment_for(repo)
     access = None
+    migration_review = None
     family_policy = None
     if access_mode is not None:
         if (
@@ -122,6 +124,24 @@ def launch(
         ):
             raise ValueError("Choose one repository access mode on a Codex seat.")
         managed = True
+    if deployment:
+        from . import migration
+
+        with store.connect(deployment.directory, deployment.id, readonly=True) as db:
+            migration_review = migration.guard(db, alias, repo)
+        if migration_review and (
+            not managed
+            or adapter
+            or development
+            or workspace_write is not None
+            or access_mode
+            or delegate_mail
+            or model
+            or effort
+            or graph_mode
+            or graph_work
+        ):
+            raise store.StateConflict("Open the mapped managed seat with its saved settings.")
     if deployment and managed and adapter is None:
         with store.connect(deployment.directory, deployment.id, readonly=True) as db:
             from . import family
@@ -146,6 +166,19 @@ def launch(
         workspace_write = access_mode != "read-only"
         if access is None:
             access = {"mode": access_mode, "domains": [], "revision": 0}
+    if development and discovery.shared(deployment):
+        raise store.StateConflict("Shared registrations require protected Git metadata.")
+    if repo.partition and (
+        not managed
+        or adapter
+        or development
+        or graph_work
+        or graph_mode not in (None, "off")
+        or delegate_mail
+    ):
+        raise store.StateConflict(
+            "Independent seats require managed Codex outside graph and shared Git grants."
+        )
     if adapter and (
         managed
         or workspace_write is not None
@@ -190,6 +223,8 @@ def launch(
     )
     spec = resolved["roots"][alias]
     path = (repo.worktree / spec["worktree"]).resolve(strict=True)
+    if repo.partition and path != repo.worktree:
+        raise store.StateConflict("Keep an independent seat on its registered checkout.")
     selected = discover(path)
     if selected.worktree != path or (selected.common_dir, selected.device, selected.inode) != (
         repo.common_dir,
@@ -212,6 +247,8 @@ def launch(
             for name in names
         },
     }
+    if migration_review:
+        spec["handoff_review"] = migration_review
     if access:
         spec["repository_access"] = {**access, "configuration": str(repo.worktree)}
     spec["provider"] = provider
@@ -447,6 +484,12 @@ def launch(
             != access["revision"]
         ):
             raise store.StateConflict("The saved repository default changed before launch.")
+        if development and discovery.shared(deployment):
+            raise store.StateConflict("The checkout acquired another registration.")
+        if deployment_for(for_seat(repo, alias)) != deployment:
+            raise store.StateConflict("The seat changed deployments before reservation.")
+        if migration.guard(db, alias, repo) != migration_review:
+            raise store.StateConflict("The handoff changed. Review it again.")
         reservation = store.reserve_launch(
             db,
             alias,
@@ -492,6 +535,8 @@ def launch(
 
 
 def roster(repo: Repository, *, recover_status: bool = False, seat: str | None = None) -> dict:
+    if seat:
+        repo = for_seat(repo, seat)
     deploy = deployment_for(repo)
     config_error = None
     try:
@@ -592,6 +637,13 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
         lanes.include_batches(deploy, coordination)
     roots = {}
     aliases = compiled["roots"].keys() | rows.keys()
+    if deploy:
+        from .discovery import membership
+
+        row = membership(deploy)
+        aliases.difference_update(row.get("excluded", ()))
+        if "independent" in row:
+            aliases.intersection_update([row["independent"]])
     if seat is not None and seat not in aliases:
         if config_error:
             raise ConfigError(config_error)
@@ -825,6 +877,7 @@ def resume_managed(
 ):
     from . import mail, managed
 
+    repo = for_seat(repo, alias)
     deployment = deployment_for(repo)
     if deployment is None:
         raise store.StateConflict("Register this deployment before resuming a managed seat.")
@@ -926,6 +979,7 @@ def resume_managed(
 
 def child_instructions(repo, alias, slot_name):
     """Read only a configured slot's immutable launch-time assignment for its parent."""
+    repo = for_seat(repo, alias)
     deploy = deployment_for(repo)
     if not deploy:
         raise store.StateConflict(

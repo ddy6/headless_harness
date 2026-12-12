@@ -277,6 +277,7 @@ def parser(*, status_only: bool = False) -> argparse.ArgumentParser:
     peers.add_argument("--from", dest="source", help="show routes from a specific seat")
     peers.add_argument("--to", dest="target", help="inspect a recorded route with --from")
     output_flag(peers)
+    peers.add_argument("--team", help="Select a named source for link administration")
     peer_commands = peers.add_subparsers(dest="action")
     link = peer_commands.add_parser("link", help="grant one direction between two managed teams")
     link.add_argument("--source-lineage", required=True)
@@ -369,6 +370,9 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
         from . import repository_access as service
 
         repo = discover(Path.cwd())
+        from .discovery import for_seat
+
+        repo = for_seat(repo, args.alias)
         if args.action == "status":
             return service.inspect(repo, args.alias)
         if args.action in ("apply", "cancel"):
@@ -422,11 +426,16 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
     if args.command == "restore":
         return {"result": maintenance.restore(args.snapshot, args.to)}
     if args.command == "recovery" and args.action == "opening":
+        from .discovery import for_seat
         from .opening_recovery import reconcile
 
         return {
             "result": reconcile(
-                discover(Path.cwd()), args.alias, args.evidence, args.sha256, args.apply
+                for_seat(discover(Path.cwd()), args.alias),
+                args.alias,
+                args.evidence,
+                args.sha256,
+                args.apply,
             )
         }
     if args.command == "recovery" and args.action == "inspect":
@@ -469,11 +478,16 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
         raise ValueError("--prompt requires --managed.")
     if args.command == "usage":
         from . import usage as usage_api
+        from .discovery import for_seat
 
         repo = discover(Path.cwd())
+        action = getattr(args, "usage_action", None) or "report"
+        if args.seat:
+            if action not in ("report", "dashboard"):
+                raise ValueError("Use --seat only with a usage report.")
+            repo = for_seat(repo, args.seat)
         deployment = deployment_for(repo)
         directory = deployment.directory if deployment else None
-        action = getattr(args, "usage_action", None) or "report"
         if action == "enable":
             result = usage_api.configure(
                 directory,
@@ -534,7 +548,35 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
     runtime_mail = args.command == "mail" or (args.command == "inbox" and args.action != "list")
     if runtime_mail:
         actor = require_actor() if native is None else native.actor()
-    repo = discover(Path.cwd())
+    if args.command == "lanes" and args.team is not None:
+        from . import lanes
+
+        if not args.action.startswith("service-"):
+            raise ValueError("Use --team only for service administration.")
+        with named.lock():
+            repo, proof = named.resolve(args.team)
+            return lanes.dispatch(repo, args, proof=proof)
+    if args.command == "peers" and args.team:
+        if not args.action:
+            raise ValueError("Use --team only with link, links or unlink.")
+        repo, proof = named.resolve(args.team)
+        if args.action == "link" and (
+            not proof["generation"]
+            or proof["generation"][:2] != [args.source_lineage, args.source_epoch]
+        ):
+            raise store.StateConflict("Recheck the named source generation.")
+    else:
+        repo = discover(Path.cwd())
+    if (
+        args.command in {"jobs", "lineage"} or (args.command == "inbox" and args.action == "list")
+    ) and args.alias:
+        from .discovery import for_seat
+
+        repo = for_seat(repo, args.alias)
+    if args.command == "peers" and not args.action and args.source:
+        from .discovery import for_seat
+
+        repo = for_seat(repo, args.source)
     project = repo.worktree
     if args.command == "lanes":
         from . import lanes

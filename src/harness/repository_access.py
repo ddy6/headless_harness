@@ -17,11 +17,12 @@ PREVIEW = "repository-access-preview"
 USED = "repository-access-consumed"
 
 
-def selected(db, tree, alias):
+def selected(db, tree, alias, *, before=None):
     row = db.execute(
         "SELECT detail FROM events WHERE kind=? AND json_extract(detail,'$.seat')=? "
-        "AND json_extract(detail,'$.worktree')=? ORDER BY seq DESC LIMIT 1",
-        (SAVED, alias, str(tree)),
+        "AND json_extract(detail,'$.worktree')=? AND (? IS NULL OR seq < ?) "
+        "ORDER BY seq DESC LIMIT 1",
+        (SAVED, alias, str(tree), before, before),
     ).fetchone()
     return json.loads(row[0]) if row else {"revision": 0, "default": None}
 
@@ -90,6 +91,7 @@ def _identity(repo, seat):
 
 
 def inspect(repo, seat):
+    repo = discovery.for_seat(repo, seat)
     dep, key = domains.target(repo)
     target, identity = _identity(repo, seat)
     with store.connect(dep.directory, dep.id, readonly=True) as db:
@@ -221,6 +223,9 @@ def _backend(target, setting):
 
 
 def preview(repo, seat, mode, hosts=()):
+    repo = discovery.for_seat(repo, seat)
+    if mode in ("development", "git-sync") and discovery.shared(discovery.deployment_for(repo)):
+        raise store.StateConflict("Independent seats cannot request shared Git permissions.")
     view = inspect(repo, seat)
     if (
         mode not in (*MODES, "reset", "adopt")
@@ -259,6 +264,7 @@ def preview(repo, seat, mode, hosts=()):
 def finish(repo, seat, ticket, *, cancel=False):
     if not isinstance(ticket, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", ticket):
         raise ValueError("Use the ticket from a repository-access preview.")
+    repo = discovery.for_seat(repo, seat)
     dep, key = domains.target(repo)
     token = store.fingerprint(ticket)
     with store.connect(dep.directory, dep.id) as db, store.transaction(db):
@@ -293,6 +299,10 @@ def finish(repo, seat, ticket, *, cancel=False):
         seat_lock(dep.directory, before["active"]["generation"][0]) if adopting else nullcontext()
     )
     with lock, store.connect(dep.directory, dep.id) as db, store.transaction(db):
+        if discovery.deployment_for(discovery.for_seat(repo, seat)) != dep or (
+            after and after["mode"] in ("development", "git-sync") and discovery.shared(dep)
+        ):
+            raise store.StateConflict("Registration changed. Review the seat again.")
         current = selected(db, repo.worktree, seat)
         if (
             current["revision"] != before["revision"]

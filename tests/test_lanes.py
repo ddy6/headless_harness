@@ -788,3 +788,18 @@ def test_staged_change_is_held(fleet, monkeypatch, tmp_path):
     assert git(dest, "rev-parse", "HEAD") == base
     assert git(dest, "show", ":source") == "another draft"
     assert len(f.command("status")["unresolved"]) == 1
+
+
+def test_explicit_repeat_requires_fresh_original_running_poll(producer):
+    p = producer
+    state = lanes.load(p.db)
+    state["plan"]["repeat_ten"] = True
+    lanes.save(p.db, state)
+    for delay in (120, 300, 600, 600):
+        p.close(p.prepare(delay))
+    with pytest.raises(store.StateConflict):
+        p.prepare(300)
+    p.close(p.prepare(600), "terminal")
+    with pytest.raises(store.StateConflict):
+        p.prepare(600)
+    assert p.calls == ["check", "send"] * 5

@@ -237,6 +237,13 @@ def branch(repo, args):
                             "The source generation changed before reservation."
                         )
                     launch._materialize(directory, {directory / k: v for k, v in assets.items()})
+                    from .discovery import for_seat
+
+                    if deployment_for(for_seat(repo, alias)) != deployment:
+                        raise store.StateConflict("Cannot fork across independent registrations.")
+                    from . import migration
+
+                    migration.guard(db, alias)
                     reservation = store.reserve_launch(
                         db,
                         alias,
