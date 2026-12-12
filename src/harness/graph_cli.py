@@ -154,7 +154,7 @@ def _template(directory, repo):
         return current
     from .config import compile_portable, read_config
 
-    config, _ = compile_portable(read_config(repo.worktree / ".harness"))
+    config, _ = compile_portable(read_config(repo.worktree / ".harness"), project=repo.worktree)
     seats = sorted(config["roots"])
     if not seats:
         raise ValueError("Configure at least one seat before drafting a graph.")
@@ -188,7 +188,7 @@ def _template(directory, repo):
 def _configured_seats(repo):
     from .config import compile_portable, read_config
 
-    config, _ = compile_portable(read_config(repo.worktree / ".harness"))
+    config, _ = compile_portable(read_config(repo.worktree / ".harness"), project=repo.worktree)
     return set(config["roots"])
 
 

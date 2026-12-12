@@ -144,7 +144,9 @@ def run(repo, args, *, native=None):
         if args.action == "edit":
             return edits.edit_instructions(project, args)
         if args.action == "slot" and args.slot_action == "list":
-            role = compile_portable(read_config(project / ".harness"))[0]["roles"].get(args.name)
+            role = compile_portable(read_config(project / ".harness"), project=project)[0][
+                "roles"
+            ].get(args.name)
             if not role or role["kind"] != "root":
                 raise ValueError("Choose a configured root role.")
             return {"result": role["slots"]}

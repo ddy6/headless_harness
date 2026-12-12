@@ -10,6 +10,8 @@ MAX_LINE = 64 * 1024
 _COMMON = {"schema", "id", "op"}
 _FIELDS = {
     "hello": (set(), set()),
+    "preview-name": ({"deployment", "worktree_key", "seat", "action", "name"}, {"new"}),
+    "apply-name": ({"deployment", "worktree_key", "seat", "ticket"}, set()),
     "seat-access": ({"deployment", "worktree_key", "seat"}, set()),
     "preview-access": (
         {"deployment", "worktree_key", "seat", "mode", "github_git", "github_api"},
@@ -50,6 +52,7 @@ def _nonfinite(_):
 class Session:
     def __init__(self, *, tickets=None, host_problem=None):
         self.tickets = Confirmations() if tickets is None else tickets
+        self.names = Confirmations()
         self.host_problem = host_problem
         self.negotiated = False
         self.seen = set()
@@ -83,6 +86,32 @@ class Session:
             return self.tickets.perform(request["ticket"]).result()
         if not _short(request["deployment"], 128) or not _short(request["worktree_key"], 128):
             raise ValueError("Choose an exact deployment and configuration worktree from Teams.")
+        if operation.endswith("-name"):
+            from . import named
+
+            target = (request["deployment"], request["worktree_key"], request["seat"])
+            if not _short(target[2], 128) or not _SEAT.fullmatch(target[2]):
+                raise ValueError("Choose a seat from Teams.")
+            if operation == "apply-name":
+                if not _short(request["ticket"], 128):
+                    raise ValueError("Missing shortcut ticket.")
+                result = self.names.perform(request["ticket"], target=target)
+                if result is None:
+                    raise store.StateConflict("Review the shortcut again.")
+                return result
+            repo = teams.selected_worktree(*target[:2])
+            view = named.proposal(
+                repo, target[2], request["action"], request["name"], request.get("new")
+            )
+
+            def save():
+                receipt = named.apply(teams.selected_worktree(*target[:2]), view)
+                return {
+                    "state": "saved" if view["action"] != "unlink" else "unlinked",
+                    "revision": receipt["revision"],
+                }
+
+            return {"ticket": self.names.offer(target, save, expires_in=120), "proposal": view}
         if operation.endswith("-access"):
             from . import repository_access as access
 

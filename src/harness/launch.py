@@ -14,7 +14,7 @@ from .actor import ACTOR_MODE
 from .config import (
     OPERATOR_ADAPTERS,
     ConfigError,
-    compile_config,
+    compile_installed,
     compile_portable,
     read_config,
     seat_provider,
@@ -177,10 +177,12 @@ def launch(
     overrides = {
         key: value for key, value in {"model": model, "effort": effort}.items() if value is not None
     }
-    models = report.get("models")
-    catalog = {"source": "codex-bundled", "models": models} if models else None
-    resolved = compile_config(
-        files, overrides={alias: overrides}, catalog=catalog, validate_codex=adapter is None
+    resolved, _ = compile_installed(
+        files,
+        report,
+        project=repo.worktree,
+        overrides={alias: overrides},
+        validate_codex=adapter is None,
     )
     spec = resolved["roots"][alias]
     path = (repo.worktree / spec["worktree"]).resolve(strict=True)
@@ -443,6 +445,7 @@ def launch(
             worktree=str(path),
             spec=spec,
             cli_version=report.get("cli_version"),
+            **({"expected_history": expected_config["history"]} if expected_config else {}),
         )
         store.launch_attempt(db, reservation)
     if managed:
@@ -481,7 +484,9 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
     deploy = deployment_for(repo)
     config_error = None
     try:
-        compiled = compile_portable(read_config(repo.worktree / ".harness"))[0]
+        compiled = compile_portable(read_config(repo.worktree / ".harness"), project=repo.worktree)[
+            0
+        ]
     except ConfigError as error:
         if not recover_status or deploy is None:
             raise
@@ -561,12 +566,7 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
                     "SELECT lineage,receipt FROM effects WHERE kind='native-fork' AND status='confirmed'"
                 )
             }
-            for child in db.execute(
-                "SELECT * FROM child_bindings ORDER BY lineage,epoch,slot,ordinal"
-            ):
-                children.setdefault((child["lineage"], child["epoch"], child["slot"]), []).append(
-                    dict(child)
-                )
+            children = store.startup_bindings(db)
             for effect in db.execute(
                 "SELECT lineage,COUNT(*) AS n FROM effects WHERE status='unknown' GROUP BY lineage"
             ):
@@ -581,24 +581,7 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
     for alias in selected:
         current = rows.get(alias)
         requested = (current["spec"] or {}) if current else compiled["roots"][alias]
-        slots = requested.get("slots", {})
-        startup = {}
-        for name, slot in slots.items():
-            if slot["activation"] != "startup":
-                continue
-            actual = (
-                children.get((current["lineage"], current["epoch"], name), []) if current else []
-            )
-            verified = len(actual) == slot["count"] and all(
-                all(child[key] == slot[key] for key in ("role", "model", "effort"))
-                for child in actual
-            )
-            startup[name] = {
-                "role": slot["role"],
-                "count": slot["count"],
-                "ready": "verified" if verified else "unverified",
-                "observed": len(actual),
-            }
+        startup = store.startup_slots(requested, current, children)
         state = current["launch_state"] if current else None
         next_action = {
             "reserved": "Inspect the original launch reservation before starting another generation.",
@@ -949,7 +932,7 @@ def child_instructions(repo, alias, slot_name):
         # Earlier launch records retain the role revision. Corroborate the bytes against
         # the matching portable role before supplying them as an existing child's assignment.
         files = read_config(repo.worktree / ".harness")
-        compiled = compile_portable(files)[0]
+        compiled = compile_portable(files, project=repo.worktree)[0]
         if compiled["role_revisions"].get(role) != revision:
             raise store.StateConflict(
                 "Restore the original portable role revision to verify this legacy snapshot."

@@ -104,12 +104,29 @@ def manage(repo, role=None):
                 )
                 + '<option value="workspace-write">Workspace write</option></select></label>'
             )
+        shortcuts = ""
+        if spec:
+            seat = _hidden("alias", alias)
+            if key := view["launch_names"].get(alias):
+                seat += _hidden("name", key)
+                shortcuts = (
+                    f"<p>Launch name <strong>{escape(key)}</strong></p>"
+                    + _form(
+                        "rename", base, seat + _input("new", "New launch name"), "Review rename"
+                    )
+                    + _form("unlink", base, seat, "Review unlink")
+                )
+            else:
+                shortcuts = _form(
+                    "name", base, seat + _input("name", "Launch name"), "Review launch name"
+                )
         seat_forms.append(
             '<div class="item"><div><strong>'
             + escape(alias)
             + "</strong>"
             + f'<div class="meta">{escape(spec["role"]) if spec else "Deployment-local seat"}</div></div>'
             + _form("terminal", base, inputs, "Review terminal action")
+            + shortcuts
             + "</div>"
         )
     roles_html = "".join(
@@ -331,7 +348,18 @@ def confirmation(repo, values, proposal, ticket):
     op = values["op"]
     content = f'<p class="meta path">{escape(str(repo.worktree))}</p><article>'
     back, back_label = "./", "Back to team"
-    if op == "terminal":
+    if op in ("name", "rename", "unlink"):
+        title = {
+            "name": "Save launch name",
+            "rename": "Rename shortcut",
+            "unlink": "Unlink shortcut",
+        }[op]
+        content += f"<h2>{escape(values['name'])} · {escape(values['alias'])}</h2><p>{escape(proposal['identity']['target'][0])}</p>"
+        if op != "unlink":
+            content += f"<p>{escape(str(proposal['settings']))}</p><code>{escape(proposal['command_line'])}</code>"
+        else:
+            content += "<p>The seat and its history will remain available.</p>"
+    elif op == "terminal":
         label = {"launch": "Launch", "reattach": "Reattach", "resume": "Resume"}[proposal["action"]]
         title = f"{label} {values['alias']}"
         content += "<h2>Terminal action</h2><dl>"

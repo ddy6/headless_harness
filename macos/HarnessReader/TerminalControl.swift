@@ -40,9 +40,21 @@ struct TerminalProposal: Decodable, Equatable {
     var installed_build: CodexBuild? = nil
     var upgrade_deferred: Bool? = nil
     var running_build: CodexBuild? = nil
+    var launch_name: String? = nil
     var seat_https_hosts: String? = nil
     var root_permission: String? = nil
     var saved_launch_default: String? = nil
+}
+
+struct NamePreview: Decodable {
+    struct Proposal: Decodable {
+        struct Identity: Decodable { let deployment, worktree_key, alias, checkout, provider: String }
+        let identity: Identity
+        let name, destination, action: String
+        let settings: [String:String?]
+    }
+    let ticket: String
+    let proposal: Proposal
 }
 
 struct TerminalPreview: Decodable {
@@ -222,6 +234,27 @@ actor TerminalControl {
         }
         actions = Set(hello.terminal_actions)
         guard !actions.isEmpty else { throw ReaderError(hello.reason ?? "Terminal controls are unavailable on this host.") }
+    }
+
+    func previewName(_ target: [String:String], action: String, name: String, new: String) throws -> NamePreview {
+        var fields = target
+        fields["action"] = action
+        fields["name"] = name
+        if action == "rename" { fields["new"] = new }
+        let result: NamePreview = try exchange("preview-name", fields)
+        let p = result.proposal, i = p.identity
+        guard i.deployment == target["deployment"], i.worktree_key == target["worktree_key"],
+              i.alias == target["seat"], p.name == name.lowercased(), p.action == action,
+              p.destination == (action == "rename" ? new : name).lowercased(), !result.ticket.isEmpty else {
+            throw ReaderError("The shortcut preview changed. Refresh Teams.")
+        }
+        return result
+    }
+
+    func applyName(_ target: [String:String], ticket: String) throws -> DomainReceipt {
+        var fields = target
+        fields["ticket"] = ticket
+        return try exchange("apply-name", fields)
     }
 
     func seatAccess(_ target: [String:String]) throws -> RepositoryAccessView {

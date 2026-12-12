@@ -8,6 +8,7 @@ struct TeamDetail: View {
     @Binding var options: DetailOptions
     let onReceipt: (String) -> Void
 
+    @State private var showingNames = false
     @State private var showingDomains = false
     @State private var showingRepository = false
     @State private var terminal: TerminalSelection?
@@ -57,6 +58,14 @@ struct TeamDetail: View {
             if !teams.contains(where: { $0.id == options.compare }) { options.compare = nil }
         }
         .onChange(of: options.configuration) { reviewedRoles.removeAll() }
+        .sheet(isPresented: $showingNames) {
+            if let configuration, let seat = selectedSeat {
+                NamePanel(cli: cli, version: version,
+                          target: ["deployment":team.id, "worktree_key":configuration.key, "seat":seat.alias],
+                          current: team.launch_names?.first { $0.worktree_key == configuration.key && $0.alias == seat.alias }?.name,
+                          report: onReceipt)
+            }
+        }
         .sheet(isPresented: $showingRepository) {
             if let configuration, let seat = selectedSeat {
                 RepositoryPanel(cli: cli, version: version, target: ["deployment":team.id, "worktree_key":configuration.key, "seat":seat.alias])
@@ -156,6 +165,10 @@ struct TeamDetail: View {
                         if let preferences = seat.terminal_preferences { ReportField("Terminal settings", value: preferences.summary) }
                         if let builds = seat.connected_builds { ReportField("Codex", value: builds.summary) }
                         ReportField("Lineage", value: seat.lineage ?? "Unavailable")
+                        ReportField("Role", value: seat.role ?? reviewedRoles[seat.id] ?? "Unavailable")
+                        if seat.archived == nil && seat.lineage != nil {
+                            ReportField("Startup", value: seat.startupSummary)
+                        }
                         ReportField("Worktree", value: seat.worktree ?? "Unavailable")
                         ReportField("Bound", value: seat.bound ? "Yes" : "No")
                         ReportField("Fork", value: seat.fork ? "Yes" : "No")
@@ -177,6 +190,9 @@ struct TeamDetail: View {
                         Label("Review terminal for \(seat.alias)…", systemImage: "terminal")
                     }
                     .buttonStyle(.borderedProminent)
+                    Button { showingNames = true } label: {
+                        Text(team.launch_names?.first { $0.worktree_key == options.configuration && $0.alias == seat.alias }?.name ?? "Name seat…")
+                    }.help("Manage launch name")
                     Spacer()
                 }.padding(10).background(.bar)
             }
@@ -459,6 +475,80 @@ private struct DomainPanel: View {
                 hostname = ""
                 current = try await backend.domainList(deployment, configurationKey)
             } catch { preview = nil; message = error.localizedDescription }
+        }
+    }
+}
+
+
+private struct NamePanel: View {
+    let cli: CLI
+    let version: String
+    let target: [String:String]
+    let current: String?
+    let report: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var control: TerminalControl?
+    @State private var text = ""
+    @State private var preview: NamePreview?
+    @State private var busy = false
+    @State private var errorMessage = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Launch name").font(.title2.bold())
+            if let preview {
+                let p = preview.proposal
+                Text("\(p.identity.alias) · \(p.identity.provider) · \(p.identity.checkout)").textSelection(.enabled)
+                Text(p.settings.keys.sorted().compactMap { p.settings[$0] ?? nil }.joined(separator: " · "))
+                if p.action == "unlink" {
+                    Text("Remove \(p.name) from this Mac’s shortcuts. Keep the seat and its history.")
+                } else {
+                    Text("harness team launch \(p.destination)").font(.body.monospaced()).textSelection(.enabled)
+                }
+                Button("Confirm " + p.action) { apply(preview) }.buttonStyle(.borderedProminent)
+            } else {
+                if let current { Text("Current name · \(current)") }
+                TextField("Unique launch name", text: $text)
+                HStack {
+                    Button("Preview") { review(current == nil ? "name" : "rename") }.disabled(text.isEmpty)
+                    if current != nil { Button("Review unlink") { review("unlink") } }
+                }
+            }
+            if !errorMessage.isEmpty { Text(errorMessage).foregroundStyle(.secondary) }
+            Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+        }.padding(20).frame(width: 490).disabled(busy)
+        .interactiveDismissDisabled(busy)
+        .onDisappear { control?.close() }
+    }
+
+    private func review(_ action: String) {
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                control?.close()
+                let c = try TerminalControl(cli: cli)
+                control = c
+                try await c.connect(version: version, forDomains: true)
+                preview = try await c.previewName(target, action: action, name: current ?? text, new: text)
+                errorMessage = ""
+            } catch { errorMessage = error.localizedDescription }
+        }
+    }
+
+    private func apply(_ value: NamePreview) {
+        guard let control else { return }
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                let receipt = try await control.applyName(target, ticket: value.ticket)
+                report("Launch shortcut \(receipt.state) · revision \(receipt.revision)")
+                dismiss()
+            } catch {
+                preview = nil
+                errorMessage = error.localizedDescription
+            }
         }
     }
 }

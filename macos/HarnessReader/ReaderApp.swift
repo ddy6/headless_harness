@@ -45,6 +45,9 @@ private struct ReaderWindow: View {
                         List(teams, selection: teamSelection) { team in
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(team.repository).font(.headline)
+                                if let links = team.launch_names, !links.isEmpty {
+                                    Text(links.map(\.name).joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
+                                }
                                 if team.title != team.repository {
                                     Text(team.title).font(.subheadline).foregroundStyle(.secondary)
                                 }

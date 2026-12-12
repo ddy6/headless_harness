@@ -32,6 +32,7 @@ struct TerminalReview: View {
             } else if let p = preview?.proposal {
                 Text("\(p.action.capitalized) \(p.seat)").font(.title2.bold())
                     .accessibilityAddTraits(.isHeader)
+                if let name = p.launch_name { ReportField("Launch name", value: name) }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
                         ReportField("Team", value: p.team)

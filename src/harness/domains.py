@@ -422,7 +422,7 @@ def preview(repo, action, value):
     from .dashboard_config import _current
 
     files, base = _current(repo)
-    manifest = config.compile_portable(files)[0]
+    manifest = config.compile_portable(files, project=repo.worktree)[0]
     if not any(root.get("provider", "codex") == "codex" for root in manifest["roots"].values()):
         raise ValueError("This team has no managed Codex seat.")
     proposal = dict(

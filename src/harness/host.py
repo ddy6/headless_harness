@@ -20,10 +20,11 @@ _ROLE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 _PROBE_TIMEOUT = 2
 
 
-def _probe(cli: str, *arguments: str) -> str | None:
+def _probe(cli: str, *arguments: str, cwd: Path | None = None) -> str | None:
     try:
         result = subprocess.run(
             [cli, *arguments],
+            cwd=cwd,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -36,7 +37,28 @@ def _probe(cli: str, *arguments: str) -> str | None:
 
 
 def _bundled_models(cli: str) -> dict[str, list[str]] | None:
-    raw = _probe(cli, "debug", "models", "--bundled")
+    return _models(_probe(cli, "debug", "models", "--bundled"))
+
+
+def effective_models(report, *, worktree: Path):
+    """Ask the selected native CLI for its configured catalog without starting a thread."""
+    build = report.get("codex_build")
+    if not build or not report.get("native_launch_available"):
+        return None
+    try:
+        entry = Path(report["cli_path"]).resolve(strict=True)
+        actual = {"cli_path": report["cli_path"], "cli_version": report["cli_version"]}
+        if codex_build(actual) != build:
+            return None
+        models = _models(_probe(str(entry), "debug", "models", cwd=worktree))
+        if codex_build(actual) == build and Path(report["cli_path"]).resolve(strict=True) == entry:
+            return models
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
+def _models(raw):
     if raw is None:
         return None
     try:

@@ -14,6 +14,7 @@ from . import (
     launch,
     library,
     maintenance,
+    named,
     retention,
     store,
     teams,
@@ -86,6 +87,10 @@ def parser() -> argparse.ArgumentParser:
     init.add_argument(
         "--dry-run", action="store_true", help="show planned changes without writing files"
     )
+    init.add_argument("--name")
+    init.add_argument("--seat")
+    init.add_argument("--accept-startup", action="store_true")
+    named.register(commands, output_flag)
     output_flag(init)
     rebind = commands.add_parser("rebind", help="verify a moved Git common directory")
     rebind.add_argument("--from", dest="previous_common_dir", type=Path, required=True)
@@ -360,6 +365,8 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
         if args.action in ("add", "remove"):
             return domains.preview(repo, args.action, args.value)
         return domains.finish(repo, args.value, cancel=args.action == "cancel")
+    if args.command == "team":
+        return named.dispatch(args)
     if args.command == "open":
         from . import terminal_open
 
@@ -676,7 +683,6 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
     if args.command == "init":
         from . import mail
 
-        deploy = deployment_for(repo)
         lock = read_lock(project / ".harness")
         template = args.template or lock.get("template", "small-team")
         files = None
@@ -686,20 +692,38 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
                 if lock.get("template") == template
                 else library.template_files(repo, template)
             )
-        result = install(project, template, dry_run=args.dry_run, files=files)
-        routes = result.pop("approved_routes")
-        if not args.dry_run:
-            deploy = deployment_for(repo, create=True)
-            store.initialize(deploy.directory, deploy.id)
-            with store.connect(deploy.directory, deploy.id) as db:
-                mail.approve_roles(db, routes)
-        return {
-            **result,
-            "deployment": deploy.id if deploy else None,
-            "revision": {"algorithm": repo.object_format, "commit": repo.commit},
-            "actor_mode": ACTOR_MODE,
-        }
-    compiled = compile_portable(read_config(project / ".harness"))[0]
+
+        def perform():
+            deploy = deployment_for(repo)
+            result = install(project, template, dry_run=args.dry_run, files=files)
+            routes = result.pop("approved_routes")
+            if not args.dry_run:
+                deploy = deployment_for(repo, create=True)
+                store.initialize(deploy.directory, deploy.id)
+                with store.connect(deploy.directory, deploy.id) as db:
+                    mail.approve_roles(db, routes)
+            return {
+                **result,
+                "deployment": deploy.id if deploy else None,
+                "revision": {"algorithm": repo.object_format, "commit": repo.commit},
+                "actor_mode": ACTOR_MODE,
+            }
+
+        if args.name is not None:
+            from .config import preset_files
+
+            desired = (
+                {k: v["text"] for k, v in lock["files"].items()}
+                if lock.get("customized") and lock.get("template") == template
+                else files
+                if files is not None
+                else preset_files(template)
+            )
+            return named.setup(repo, args, desired, perform)
+        if args.seat or args.accept_startup:
+            raise ValueError("Use --name to select a launch shortcut.")
+        return perform()
+    compiled = compile_portable(read_config(project / ".harness"), project=project)[0]
     return {
         "team": compiled["team"],
         "digest": compiled["digest"],
@@ -726,6 +750,9 @@ def render(payload: dict, machine: bool) -> None:
         print(json.dumps(payload, sort_keys=True, ensure_ascii=False))
         return
     stream = sys.stdout if payload["ok"] else sys.stderr
+    if payload["ok"] and ("shortcut" in payload or payload["command"].split()[0] == "team"):
+        named.render(payload)
+        return
     if payload["ok"] and payload["command"].split()[0] == "access":
         print(
             json.dumps(
@@ -1120,7 +1147,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         data = dispatch(args)
         category = "ok"
-        if args.command == "open" and args.foreground and data.get("exit_code"):
+        if (
+            args.command in ("open", "team")
+            and getattr(args, "foreground", False)
+            and data.get("exit_code")
+        ):
             category = "unavailable"
     except InstallConflict as error:
         category, data = "conflict", {"message": str(error), "files": error.files}

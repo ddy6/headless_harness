@@ -70,7 +70,7 @@ def topology(repo):
 
 def _identity(repo, seat):
     files, _ = _current(repo)
-    manifest = config.compile_portable(files)[0]
+    manifest = config.compile_portable(files, project=repo.worktree)[0]
     if seat not in manifest["roots"]:
         raise store.StateConflict("Choose a configured root in this worktree.")
     root = manifest["roots"][seat]

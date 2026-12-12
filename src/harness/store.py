@@ -316,6 +316,7 @@ def reserve_launch(
     worktree: str,
     spec: dict | None = None,
     cli_version: str | None = None,
+    expected_history=...,
 ) -> dict:
     if not all(
         isinstance(value, str) and value.strip()
@@ -323,6 +324,13 @@ def reserve_launch(
     ):
         raise ValueError("A reservation needs a seat, worktree and resolved revisions.")
     with transaction(db):
+        if expected_history is not ...:
+            last = db.execute(
+                "SELECT id,epoch,retired FROM lineages WHERE alias=? ORDER BY rowid DESC LIMIT 1",
+                (alias,),
+            ).fetchone()
+            if (list(last) if last else None) != expected_history:
+                raise StateConflict("The reviewed seat changed before reservation.")
         current = db.execute(
             "SELECT * FROM lineages WHERE alias=? AND retired=0", (alias,)
         ).fetchone()
@@ -546,6 +554,38 @@ def bind_child_in_transaction(db, lineage, epoch, parent, child):
     ):
         raise StateConflict("Invalid effective child duty receipt.")
     db.executemany("INSERT INTO child_duties VALUES(?,?)", [(child["child"], d) for d in duties])
+
+
+def startup_bindings(db):
+    """Index only the binding fields used for startup readiness."""
+    children = {}
+    for child in db.execute(
+        """SELECT b.lineage,b.epoch,b.slot,b.role,b.model,b.effort
+           FROM child_bindings b JOIN lineages l ON l.id=b.lineage AND l.epoch=b.epoch
+           WHERE NOT l.retired"""
+    ):
+        children.setdefault((child["lineage"], child["epoch"], child["slot"]), []).append(child)
+    return children
+
+
+def startup_slots(requested, current, children):
+    """Compare original slot requirements with the same generation's verified bindings."""
+    slots = requested.get("slots", {})
+    startup = {}
+    for name, slot in slots.items():
+        if slot["activation"] != "startup":
+            continue
+        actual = children.get((current["lineage"], current["epoch"], name), []) if current else []
+        verified = len(actual) == slot["count"] and all(
+            all(child[key] == slot[key] for key in ("role", "model", "effort")) for child in actual
+        )
+        startup[name] = {
+            "role": slot["role"],
+            "count": slot["count"],
+            "ready": "verified" if verified else "unverified",
+            "observed": len(actual),
+        }
+    return startup
 
 
 def writer_admission(db, lineage, epoch):

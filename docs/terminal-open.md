@@ -61,3 +61,32 @@ The disposable reader preserves the recorded model provider identity. If a custo
 Fresh writable teams with a reviewer start read-only. The broker records the original reviewer and verifies its read-only READY before transitioning the original root and checking its next turn. Writable copilot startup follows those checks. When a new writer takes over this family, it resumes the original root read-only and loads its original reviewer. It restores the saved writable root grant and verifies each actor’s effective access before opening the terminal. For a later demand child, the broker joins the original READY binding to the last completed native turn and its recorded permission profile, then checks the effective grant on the receiving writer. An unknown child or missing original grant holds the connection for inspection. Ordinary reviewer observation, writable work and guarded job return have separate requirements. Existing manual-return jobs keep their owner and handle.
 
 After a historical team reconnects, `harness status SEAT --json` shows the original startup children observed on that connection. Harness checks the native spawn items, original child IDs, first completed replies and effective access. A historical reply such as “Ready.” can establish ordinary reviewer presence. Guarded return requires its own enrollment and exact READY evidence.
+
+## Launch names
+
+In an existing checkout, select the preset and the root you want to open.
+
+```sh
+harness init --template small-team --name core --seat engine
+harness team name audit --seat review
+```
+
+Use the second command for an already registered seat. Check the worktree, role, model and effort before confirming. Use `--dry-run` for a preview, or `--json` for an unattended operation. If native startup instructions conflict, inspect the target checkout’s `.codex/config.toml`. Use a separate checkout or explicitly acknowledge a compatible route with `--accept-startup` during naming. Changing that file requires another review. Harness leaves separate dispatchers alone.
+
+From any directory with the same private state home, run these commands as needed.
+
+```sh
+harness team list
+harness team status core
+harness team preview core --json
+harness team launch core
+harness team resume core
+```
+
+Launch starts the first generation, attaches the existing terminal or reconnects its verified thread. Resume requires an existing native binding. Operator-controlled providers without exact resume support still require the original terminal. A successful detached request means a pane was requested. Check status for the binding, child readiness, settings and any outstanding recovery. The existing seat commands, saved repository access and policy limits still apply. Use `--foreground` for a direct interactive terminal or `--detach` for a managed tmux pane.
+
+An identified foreground Codex updater can wait for your choice. Skip once to keep the loaded build, or select the offered update. If the client exits, wait for the original worker to settle, then preview again and repeat the original command. Harness checks the installed executable again. Cancel through the original client. To recover a detached opening before admission use `harness team launch core --pending` or `harness open engine --pending` from its checkout. These commands can only attach the verified original pane. Leave uncertain attempts and pending work with their original owner.
+
+Names are private to the state home. Use 1–64 ASCII letters, digits, dots, hyphens or underscores, starting with a letter or digit. Case variants identify the same shortcut. Use `harness team rename core primary` and `harness team unlink primary` to change or remove the shortcut. Unlink preserves the seat, lineage and history. After a move or retirement, verify the registration and worktree first, then unlink the old shortcut and explicitly name the intended seat.
+
+In browser Teams, choose the configuration worktree and root in the team editor. Review the launch name, rename or unlink, then confirm. In the Mac app select the configuration worktree and seat, then choose **Name seat** or its current name. Refresh Teams after saving. Review the terminal action and verify the name, target directory and generation before opening it.

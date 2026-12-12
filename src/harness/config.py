@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import re
 import tomllib
 from collections.abc import Mapping
@@ -27,6 +28,10 @@ _FIXTURE_MODELS = {
 
 class ConfigError(ValueError):
     """A portable manifest, asset or chosen launch setting is invalid."""
+
+
+class _CatalogMiss(ConfigError):
+    """A model or effort needs a different catalog to validate it."""
 
 
 def _text(value, label: str) -> str:
@@ -220,12 +225,12 @@ def _validate_pair(
     model, effort = values["model"], values["effort"]
     allowed = models.get(model)
     if allowed is None:
-        raise ConfigError(
+        raise _CatalogMiss(
             f"model {model!r} from {provenance['model']} is absent in {catalog_source}"
         )
     if effort not in allowed:
         allowed_text = ", ".join(sorted(set(allowed))) or "none"
-        raise ConfigError(
+        raise _CatalogMiss(
             f"effort {effort!r} from {provenance['effort']} is not supported for model {model!r} "
             f"from {provenance['model']} in {catalog_source}. Available efforts: {allowed_text}"
         )
@@ -595,17 +600,91 @@ def compile_config(
     return {**compiled, "digest": _fingerprint(compiled)}
 
 
-def compile_portable(files):
+def compile_portable(files, *, project: Path):
     """Resolve editing defaults offline, consulting the installed catalog for additional choices."""
     try:
         return compile_config(files), None
-    except ConfigError as error:
-        if " is absent in " not in str(error) and " is not supported for model " not in str(error):
-            raise
+    except _CatalogMiss:
         from . import host
 
         report = host.host_report()
-        if not report.get("models"):
+        return compile_installed(files, report, project=project)
+
+
+def _effective_catalog(project, report, layout):
+    """Check each extra choice where it will run, even for shared child roles."""
+    from . import discovery, host
+
+    repo = discovery.discover(project)
+    if repo.worktree != project:
+        raise ConfigError("Choose the original configuration worktree.")
+    groups = {}
+    bound = set()
+    for root in layout["roots"].values():
+        if root.get("provider", "codex") != "codex":
+            continue
+        target = (project / root["worktree"]).resolve()
+        choices = groups.setdefault(target, [])
+        choices.append((root, root["provenance"]))
+        for slot in root["slots"].values():
+            role = slot["role"]
+            bound.add(role)
+            choices.append((slot, {k: f"roles.{role}.{k}" for k in _MODEL_FIELDS}))
+    # Roles exported without a seat use the configuration checkout. Preserve
+    # provider isolation for children used only by operator-controlled roles.
+    mixed = any(r.get("provider", "codex") != "codex" for r in layout["roles"].values())
+    codex_children = {
+        slot["role"]
+        for role in layout["roles"].values()
+        if role.get("provider", "codex") == "codex"
+        for slot in role.get("slots", {}).values()
+    }
+    for name, role in layout["roles"].items():
+        if role["kind"] == "child" and name not in bound and (not mixed or name in codex_children):
+            groups.setdefault(project, []).append(
+                (role, {k: f"roles.{name}.{k}" for k in _MODEL_FIELDS})
+            )
+
+    bundled = report.get("models") or _FIXTURE_MODELS
+    verified = {}
+    for target, choices in groups.items():
+        models = bundled
+        if any(c["effort"] not in bundled.get(c["model"], ()) for c, _ in choices):
+            if target not in repo.worktrees:
+                raise ConfigError(
+                    "Model discovery requires a registered worktree of this repository."
+                )
+            selected = discovery.discover(target)
+            if (selected.worktree, selected.common_dir, selected.device, selected.inode) != (
+                target,
+                repo.common_dir,
+                repo.device,
+                repo.inode,
+            ):
+                raise ConfigError("The model catalog target changed. Review the worktree.")
+            identity = target.stat()
+            models = host.effective_models(report, worktree=target)
+            if not os.path.samestat(target.stat(), identity) or target.resolve() != target:
+                raise ConfigError(f"Cannot verify the effective Codex catalog in {target}.")
+            if not models:
+                # A bundled-only host cannot attest additional choices.
+                return None
+        for choice, provenance in choices:
+            _validate_pair(choice, provenance, models, "codex-effective")
+            verified.setdefault(choice["model"], set()).add(choice["effort"])
+    # This portable record reproduces the configuration digest. Never consult it
+    # as evidence that another checkout supports the same pair.
+    return {"source": "codex-effective", "models": {k: sorted(v) for k, v in verified.items()}}
+
+
+def compile_installed(files, report, *, project: Path, **options):
+    models = report.get("models")
+    catalog = {"source": "codex-bundled", "models": models} if models else None
+    try:
+        return compile_config(files, catalog=catalog, **options), catalog
+    except _CatalogMiss:
+        layout = compile_config(files, overrides=options.get("overrides"), validate_codex=False)
+        catalog = _effective_catalog(project, report, layout)
+        if catalog is None:
             raise
-        catalog = {"source": "codex-bundled", "models": report["models"]}
-        return compile_config(files, catalog=catalog), catalog
+        return compile_config(files, catalog=catalog, **options), catalog

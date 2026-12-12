@@ -79,9 +79,9 @@ def _digest(payload: Mapping) -> str:
     return hashlib.sha256(_json(payload)).hexdigest()
 
 
-def _compile(files, catalog):
+def _compile(files, catalog, project):
     if catalog is None:
-        return compile_portable(files)
+        return compile_portable(files, project=project)
     return compile_config(files, catalog=catalog), catalog
 
 
@@ -253,7 +253,7 @@ def _read(repo, kind, ref, catalog):
         raise LibraryConflict(
             f"Library revision {ref!r} has unexpected files or noncanonical layout"
         )
-    compiled, catalog = _compile(files, catalog)
+    compiled, catalog = _compile(files, catalog, repo.worktree)
     if compiled["role_revisions"] != document["role_revisions"]:
         raise LibraryConflict(f"Library revision {ref!r} has mismatched pinned roles")
     if kind == "roles":
@@ -275,20 +275,20 @@ def _read(repo, kind, ref, catalog):
     return dict(files), compiled["role_revisions"], catalog
 
 
-def prepare_template(files: Mapping[str, str], name: str, *, catalog=None):
+def prepare_template(files: Mapping[str, str], name: str, *, project, catalog=None):
     """Save the template's roles and logical layout without local worktrees."""
     _name(name)
-    _, catalog = _compile(files, catalog)
+    _, catalog = _compile(files, catalog, project)
     manifest = _manifest(files["team.toml"])
     for root in manifest.get("roots", {}).values():
         root.pop("worktree", None)
     portable = _portable_files(manifest, files)
-    pinned = _compile(portable, catalog)[0]["role_revisions"]
+    pinned = _compile(portable, catalog, project)[0]["role_revisions"]
     return portable, pinned
 
 
 def save_template(repo, files, name, *, catalog=None, expected_latest=None) -> str:
-    portable, pinned = prepare_template(files, name, catalog=catalog)
+    portable, pinned = prepare_template(files, name, project=repo.worktree, catalog=catalog)
     return _save(repo, "templates", name, portable, pinned, expected_latest=expected_latest)
 
 
@@ -297,10 +297,10 @@ def template_files(repo, ref: str, *, catalog=None) -> dict[str, str]:
     return _read(repo, "templates", ref, catalog)[0]
 
 
-def prepare_role(files: Mapping[str, str], role: str, as_name: str, *, catalog=None):
+def prepare_role(files: Mapping[str, str], role: str, as_name: str, *, project, catalog=None):
     """Save the named role and the exact child roles it references."""
     _name(as_name)
-    compiled, catalog = _compile(files, catalog)
+    compiled, catalog = _compile(files, catalog, project)
     selected = compiled["roles"].get(role)
     if selected is None:
         raise LibraryConflict(f"Unknown role {role!r}")
@@ -330,14 +330,14 @@ def prepare_role(files: Mapping[str, str], role: str, as_name: str, *, catalog=N
     if selected["kind"] == "root" and selected.get("provider", "codex") == "codex":
         manifest["defaults"] = {"reviewer": compiled["defaults"]["reviewer"]}
     portable = _portable_files(manifest, assets)
-    pinned = _compile(portable, catalog)[0]["role_revisions"]
+    pinned = _compile(portable, catalog, project)[0]["role_revisions"]
     if any(pinned[child] != compiled["role_revisions"][child] for child in children):
         raise LibraryConflict("Export changed a pinned child role")
     return portable, pinned
 
 
 def save_role(repo, files, role, as_name, *, catalog=None, expected_latest=None) -> str:
-    portable, pinned = prepare_role(files, role, as_name, catalog=catalog)
+    portable, pinned = prepare_role(files, role, as_name, project=repo.worktree, catalog=catalog)
     return _save(repo, "roles", as_name, portable, pinned, expected_latest=expected_latest)
 
 
@@ -347,7 +347,7 @@ def import_role(repo, files: Mapping[str, str], ref: str, *, catalog=None) -> di
 
     bundle, pins, catalog = _read(repo, "roles", ref, catalog)
     incoming = _manifest(bundle["team.toml"])
-    current, catalog = _compile(files, catalog)
+    current, catalog = _compile(files, catalog, repo.worktree)
     before = _manifest(files["team.toml"])
     after = deepcopy(before)
     merged = dict(files)
@@ -373,7 +373,7 @@ def import_role(repo, files: Mapping[str, str], ref: str, *, catalog=None) -> di
         merged["team.toml"] = edit_manifest_text(files["team.toml"], before, after)
         if _manifest(merged["team.toml"]) != after:
             raise LibraryConflict("The edited manifest differs from the import preview")
-    result = _compile(merged, catalog)[0]["role_revisions"]
+    result = _compile(merged, catalog, repo.worktree)[0]["role_revisions"]
     if any(result.get(name) != pin for name, pin in pins.items()):
         raise LibraryConflict("The destination changes an imported role revision")
     return merged

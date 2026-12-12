@@ -116,10 +116,10 @@ def edit_manifest_text(source, before, after):
     )
 
 
-def _lock_text(template, files, pins):
+def _lock_text(template, files, pins, project):
     from .install import make_lock
 
-    value = make_lock(template, files)
+    value = make_lock(template, files, project=project)
     value["customized"] = True
     if pins:
         value["pins"] = pins
@@ -129,7 +129,7 @@ def _lock_text(template, files, pins):
 def _finish(directory, journal):
     before, after = journal["before"], journal["after"]
     for project_files in (before, after):
-        compile_portable(project_files)
+        compile_portable(project_files, project=directory.parent)
         if {PENDING, "lock.json"} & project_files.keys():
             raise InstallConflict("Portable assets cannot use internal state filenames.")
     changed = [k for k in before.keys() | after.keys() if before.get(k) != after.get(k)]
@@ -138,7 +138,7 @@ def _finish(directory, journal):
         if value not in (before.get(k), after.get(k)):
             raise InstallConflict(f"Resolve the concurrent edit to {k} before continuing.")
     lockpath = managed_path(directory, "lock.json")
-    target_lock = _lock_text(journal["template"], after, journal.get("pins", {}))
+    target_lock = _lock_text(journal["template"], after, journal.get("pins", {}), directory.parent)
     if read_text(lockpath) not in (journal["old_lock"], target_lock):
         raise InstallConflict("The recorded configuration base changed during the edit.")
     for k in sorted(changed, key=lambda k: (k == "team.toml", k)):
@@ -172,7 +172,10 @@ def apply(project, transform, *, dry_run=False, pin=None, guard=None):
         if guard is not None:
             guard(before)
         after = transform(dict(before))
-        old, new = compile_portable(before)[0], compile_portable(after)[0]
+        old, new = (
+            compile_portable(before, project=project)[0],
+            compile_portable(after, project=project)[0],
+        )
         paths = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
         for key in paths:
             found = read_text(managed_path(directory, key))
@@ -308,7 +311,7 @@ def modify(files, args):
 def edit_instructions(project, args):
     directory = project / ".harness"
     files = read_config(directory)
-    roles = compile_portable(files)[0]["roles"]
+    roles = compile_portable(files, project=project)[0]["roles"]
     if args.name not in roles:
         raise ValueError("Unknown role.")
     source = roles[args.name]["instructions"]

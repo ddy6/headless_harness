@@ -24,6 +24,18 @@ struct SeatIdentity: Hashable {
 
 struct Seat: Decodable, Identifiable {
     struct ConnectedBuilds: Decodable { let summary: String }
+    struct StartupSlot: Decodable {
+        let ready: String
+        let observed, count: Int
+    }
+    var startup_slots: [String: StartupSlot]? = nil
+    var startupSummary: String {
+        guard let slots = startup_slots else { return "Readiness unavailable" }
+        if slots.isEmpty { return "No required startup slots" }
+        return slots.sorted { $0.key < $1.key }.map { name, slot in
+            "\(name) · \(slot.observed)/\(slot.count) \(slot.ready)"
+        }.joined(separator: " · ")
+    }
     struct Preferences: Decodable, Hashable { let summary: String }
     var terminal_preferences: Preferences? = nil
     var connected_builds: ConnectedBuilds? = nil
@@ -38,12 +50,17 @@ struct Seat: Decodable, Identifiable {
     }
 }
 
+struct LaunchName: Decodable {
+    let name, alias, worktree_key, checkout: String
+}
+
 struct Team: Decodable, Identifiable {
     let deployment, repository, coverage: String
     let name, worktree: String?
     let counts: [String: Int?]?
     let configurations: [Configuration]?
     let seats: [Seat]
+    var launch_names: [LaunchName]? = nil
     var id: String { deployment }
     var title: String { name ?? repository }
 

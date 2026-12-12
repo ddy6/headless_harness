@@ -4,7 +4,18 @@ import copy
 import tomllib
 from types import SimpleNamespace
 
-from . import archive, config, dashboard_terminal, discovery, edits, install, library, store, teams
+from . import (
+    archive,
+    config,
+    dashboard_terminal,
+    discovery,
+    edits,
+    install,
+    library,
+    named,
+    store,
+    teams,
+)
 
 _FIELDS = {
     "team-name": {"name"},
@@ -16,6 +27,9 @@ _FIELDS = {
     "save-preset": {"name"},
     "import-role": {"reference"},
     "terminal": {"alias"},
+    "name": {"alias", "name"},
+    "rename": {"alias", "name", "new"},
+    "unlink": {"alias", "name"},
 }
 
 
@@ -33,7 +47,7 @@ def _current(repo, files=None):
 def workspace(repo):
     files, base = _current(repo)
     raw = tomllib.loads(files["team.toml"])
-    compiled, _ = config.compile_portable(files)
+    compiled, _ = config.compile_portable(files, project=repo.worktree)
     dep = discovery.deployment_for(repo)
     if dep is None:
         raise store.StateConflict("This worktree is no longer registered. Refresh Teams.")
@@ -62,6 +76,11 @@ def workspace(repo):
             if alias not in launch_states or launch_states[alias] == "failed"
         },
         "deployment_directory": dep.directory,
+        "launch_names": {
+            r["alias"]: r["name"]
+            for r in named.links(dep.id)
+            if r["worktree_key"] == teams.worktree_key(repo.worktree)
+        },
     }
 
 
@@ -212,6 +231,9 @@ def preview(repo, values, *, target):
         raise ValueError("The submitted form does not match this dashboard operation.")
     files = _check_base(repo, values)
     intent = {"values": values}
+    if op in ("name", "rename", "unlink"):
+        edit = named.proposal(repo, values["alias"], op, values["name"], values.get("new"))
+        return {**intent, "shortcut": edit}, edit
     if op == "terminal":
         review = _terminal_review(
             repo, target, values["alias"], files, values["base"], values.get("access")
@@ -220,10 +242,12 @@ def preview(repo, values, *, target):
     if op in ("save-role", "save-preset"):
         if op == "save-role":
             kind = "roles"
-            portable, pins = library.prepare_role(files, values["role"], values["name"])
+            portable, pins = library.prepare_role(
+                files, values["role"], values["name"], project=repo.worktree
+            )
         else:
             kind = "templates"
-            portable, pins = library.prepare_template(files, values["name"])
+            portable, pins = library.prepare_template(files, values["name"], project=repo.worktree)
         head = library.latest(repo, kind, values["name"])
         intent["head"] = head
         return intent, {
@@ -293,6 +317,15 @@ def apply(identifier, key, intent):
                 return f"Saved role {ref} to your private library."
             ref = library.save_template(repo, files, values["name"], expected_latest=intent["head"])
             return f"Saved team preset {ref} to your private library. Use harness init --template {ref} in another worktree."
+    if "shortcut" in intent:
+        check_target()
+        _check_base(repo, values)
+        view = named.apply(repo, intent["shortcut"])
+        return (
+            view.get("command_line")
+            if op != "unlink"
+            else "Shortcut removed. The team and its history are unchanged."
+        )
     result = _edit(repo, values, False, check_target)
     if op == "import-role":
         return f"Imported {values['reference']}. The role is available for the next launch."

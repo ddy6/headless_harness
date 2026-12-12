@@ -102,7 +102,12 @@ def test_connected_codex_builds_are_passive_and_generation_scoped(tmp_path, monk
         "role": "engineer",
         "provider": "codex",
         "provider_build": old,
-        "slots": {},
+        "slots": {
+            name: dict(
+                activation="startup", count=1, role="helper", model="child-model", effort="medium"
+            )
+            for name in ("reviewer", "copilot")
+        },
     }
     with store.connect(dep.directory, dep.id) as db:
         seat = store.reserve_launch(
@@ -121,7 +126,17 @@ def test_connected_codex_builds_are_passive_and_generation_scoped(tmp_path, monk
             parent="thread",
             endpoint=endpoint,
             policy={"profile": ":read-only"},
-            children=[],
+            children=[
+                dict(
+                    parent="thread",
+                    child="private-child-id",
+                    slot="reviewer",
+                    ordinal=0,
+                    role="helper",
+                    model="child-model",
+                    effort="medium",
+                )
+            ],
         )
     answered = True
     monkeypatch.setattr(
@@ -134,6 +149,16 @@ def test_connected_codex_builds_are_passive_and_generation_scoped(tmp_path, monk
         status = json.loads(capsys.readouterr().out)["seat"]
         (team,) = teams.inventory()["teams"]
         (entry,) = [item for item in team["seats"] if item["alias"] == "engine"]
+        for key in ("lineage", "epoch", "role"):
+            assert entry[key] == status[key]
+        assert entry["startup_slots"] == {
+            name: {key: slot[key] for key in ("ready", "observed", "count")}
+            for name, slot in status["startup_slots"].items()
+        }
+        row = teams_dashboard._seat_row(entry, "/preview")
+        assert "reviewer · 1/1 verified" in row and "copilot · 0/1 unverified" in row
+        assert "Review archive" not in row and "archived" not in entry
+        assert "private-child-id" not in json.dumps(entry) and "child-model" not in row
         assert entry.get("connected_builds") == status.get("connected_builds")
         return entry.get("connected_builds")
 

@@ -389,6 +389,9 @@ class ManagedTransport:
         self._requested_tier = {}
         self._tier_observation = False
         self._tier_ack = False
+        self._terminal_tier = False
+        self._tier_attempt = 0
+        self._verified_default = None
         if self.root_permissions.worktree != self.worktree:
             raise ValueError("Managed root permissions must match the selected worktree")
         self.server_profile = None
@@ -743,6 +746,8 @@ class ManagedTransport:
                     raise ManagedRPCError(request.method, {"code": -32000})
                 self._turn_opening = request
             if request.method == "thread/settings/update" and "serviceTier" in request.params:
+                self._tier_attempt += 1
+                self._terminal_tier = request.front is not None
                 self._requested_tier = {"serviceTier": request.params["serviceTier"]}
                 self._tier_ack = self._tier_observation = False
             self._next_id += 1
@@ -1534,12 +1539,27 @@ class ManagedTransport:
             params = {**params, "cwd": str(self.worktree)}
         elif method in {"config/batchWrite", "config/value/write"}:
             values = preferences.default_edit(method, params, preferences.user_config(self.env))
-            if (
-                not self._started
-                or not self._grants
-                or not self.preference_ready()
-                or values is None
-            ):
+            if not self._started or not self._grants or values is None:
+                self._refuse(front, request_id)
+                return
+            if not self.preference_ready():
+                if (
+                    method == "config/batchWrite"
+                    and values == {"service_tier": "default"}
+                    and self._resume_id
+                    and self._resume_id == self._thread
+                    and self._terminal_tier
+                    and (self._requested_tier or self._selected_tier) == {"serviceTier": "default"}
+                ):
+                    self._schedule(
+                        self._verify_default,
+                        front,
+                        request_id,
+                        params,
+                        self._tier_attempt,
+                        self._thread,
+                    )
+                    return
                 self._refuse(front, request_id)
                 return
             request = _Request(method, params, "terminal", request_id, front, default_values=values)
@@ -2139,6 +2159,61 @@ class ManagedTransport:
                         self._join(turn_id)
             request.ready.set()
 
+    def _resumed_default(self, front, thread):
+        with self._state:
+            return bool(
+                self._grants
+                and self._started
+                and self._thread
+                and self._resume_id == self._thread == thread
+                and self._front is front
+                and not self._closing.is_set()
+                and self._terminal_tier
+                and self._tier_ack
+                and self._tier_observation
+                and not self._requested_tier
+                and self._selected_tier == {"serviceTier": "default"}
+                and self._scope.get("serviceTier") == "default"
+            )
+
+    def _verify_default(self, front, request_id, params, attempt, thread):
+        # Stock clients can submit the save between the update reply and its
+        # settings notification. Join only that same acknowledged selection.
+        with self._state:
+            self._state.wait_for(
+                lambda: (
+                    not self._grants or self._tier_attempt != attempt or not self._requested_tier
+                ),
+                timeout=_PROOF_TIMEOUT,
+            )
+            valid = self._tier_attempt == attempt and self._resumed_default(front, thread)
+        if not valid:
+            self._refuse(front, request_id)
+            return
+        # Before the first joined turn, only acknowledge an existing value.
+        # No config mutation, reload, or speculative writer admission.
+        try:
+            layers = self._read_default_layers()
+        except (ManagedTransportError, OSError):
+            layers = None
+        result = preferences.verified_standard(
+            preferences.user_config(self.env), layers, params.get("expectedVersion")
+        )
+        with self._state:
+            if (
+                result
+                and attempt == self._tier_attempt
+                and self._resumed_default(front, thread)
+                and not self.preference_ready()
+            ):
+                reply, self._verified_default = result
+            else:
+                reply = None
+        if reply:
+            self._front_send(front, {"id": request_id, **reply})
+        else:
+            self._refuse(front, request_id)
+
     def _read_default_layers(self):
         read = _Request(
             "config/read", {"cwd": str(self.worktree), "includeLayers": True}, "controller"
@@ -2441,6 +2516,10 @@ class ManagedTransport:
             thread_id = self._thread
         if self.on_admitted is not None:
             self.on_admitted(thread_id, turn_id)
+        with self._state:
+            verified, self._verified_default = self._verified_default, None
+        if verified and self.on_preference and self.preference_ready():
+            self.on_preference("default", verified)
         if self.on_preference and self.preference_ready() and turn.submitted_tier:
             self.on_preference(
                 "turn",

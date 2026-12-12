@@ -1,5 +1,6 @@
 """A request-time inventory of repositories explicitly registered with this install."""
 
+import json
 import os
 import sqlite3
 import stat
@@ -15,6 +16,7 @@ from . import archive, config, discovery, host, presence, store, terminal_settin
 # receipts and native history do not enter this view.
 _ROSTER = """SELECT l.alias,l.id AS lineage,l.epoch,l.retired,g.phase,g.native_thread,g.worktree,
     g.endpoint,i.phase AS intent,json_type(s.spec,'$.fork')='object' AS fork,
+    json_extract(s.spec,'$.role') AS role,json_extract(s.spec,'$.slots') AS slots,
     COALESCE(json_extract(s.spec,'$.provider'),'codex') AS provider
     FROM lineages l LEFT JOIN generations g ON g.lineage=l.id AND g.epoch=l.epoch
     LEFT JOIN launch_intents i ON i.lineage=l.id AND i.epoch=l.epoch
@@ -156,6 +158,7 @@ def _registered(state, row, *, archived, installed_build):
         )
         with store.connect(dep.directory, deployment, readonly=True) as db:
             ledger = db.execute(_ROSTER).fetchall()
+            children = store.startup_bindings(db)
             history = {r["lineage"]: r for r in archive.list_retired(db)}
             statuses = {r["lineage"]: _status(r, deployment, available) for r in ledger}
             preferences = {
@@ -174,11 +177,21 @@ def _registered(state, row, *, archived, installed_build):
         seats = []
         live_aliases = set()
         for item in ledger:
+            identity = history.get(item["lineage"], {})
             if not item["retired"]:
                 live_aliases.add(item["alias"])
+                identity = {key: item[key] for key in ("lineage", "epoch", "role")}
+                if item["slots"] is not None:
+                    startup = store.startup_slots(
+                        {"slots": json.loads(item["slots"])}, item, children
+                    )
+                    identity["startup_slots"] = {
+                        name: {key: slot[key] for key in ("ready", "count", "observed")}
+                        for name, slot in startup.items()
+                    }
             seats.append(
                 {
-                    **history.get(item["lineage"], {}),
+                    **identity,
                     "alias": item["alias"],
                     "worktree": item["worktree"],
                     "configured": item["alias"] in configured and not item["retired"],
@@ -265,6 +278,10 @@ def snapshot(*, archived=False, deployment=None):
         team, directory = _registered(
             state, row, archived=archived, installed_build=installed_build
         )
+        from . import named
+
+        if shortcuts := named.links(team["deployment"]):
+            team["launch_names"] = shortcuts
         teams.append(team)
         if directory is not None:
             directories[team["deployment"]] = directory

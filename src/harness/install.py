@@ -163,8 +163,8 @@ def replace_file(path: Path, contents: str) -> None:
         tmp_path.unlink(missing_ok=True)
 
 
-def make_lock(template, desired):
-    resolved, catalog = compile_portable(desired)
+def make_lock(template, desired, *, project):
+    resolved, catalog = compile_portable(desired, project=project)
     return {
         **({"catalog": catalog} if catalog else {}),
         "schema": 1,
@@ -190,7 +190,7 @@ def install(project: Path, template: str, *, dry_run: bool = False, files=None) 
             if name in {LOCK, ".pending-edit.json"}:
                 raise ValueError("A preset cannot supply internal state files.")
             managed_path(directory, name)
-        lock = current if customized else make_lock(template, desired)
+        lock = current if customized else make_lock(template, desired, project=project)
         lock_text = json.dumps(lock, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
         changes = plan_files(directory, desired, lock_text, current)
         if any(row["action"] == "conflict" for row in changes):
@@ -216,7 +216,7 @@ def install(project: Path, template: str, *, dry_run: bool = False, files=None) 
             raise InstallConflict("Complete the recorded configuration edit with harness init.")
         return plan()[0]
     # Resolve unknown templates before creating a worktree directory.
-    compile_portable(incoming)
+    compile_portable(incoming, project=project)
     with locked_directory(directory):
         from .edits import recover
 

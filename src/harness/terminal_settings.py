@@ -168,6 +168,35 @@ def observe_default(receipt, readback, user_path):
                 break
 
 
+def verified_standard(path, readback, expected):
+    """Prove the explicit user value, file and scoped native observation agree."""
+    layers = readback.get("layers") if isinstance(readback, dict) else None
+    if not isinstance(layers, list):
+        return None
+    users = [
+        item
+        for item in layers
+        if isinstance(item, dict)
+        and isinstance(item.get("name"), dict)
+        and item["name"].get("type") == "user"
+        and item["name"].get("profile") is None
+    ]
+    if len(users) != 1 or users[0].get("disabledReason"):
+        return None
+    version = users[0].get("version")
+    if not isinstance(version, str) or not version or expected not in (None, version):
+        return None
+    reply = {"result": {"status": "ok", "filePath": str(path), "version": version}}
+    receipt = default_receipt(path, reply, {"service_tier": "default"})
+    if "saved" not in receipt:
+        return None
+    observe_default(receipt, readback, path)
+    if receipt.get("effective_default") != {"service_tier": "default"}:
+        return None
+    receipt["unchanged"] = True
+    return reply, receipt
+
+
 def latest(db, lineage, epoch, thread, kind):
     row = db.execute(
         """SELECT seq,detail FROM events WHERE lineage=? AND epoch=? AND kind=?

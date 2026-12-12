@@ -94,6 +94,20 @@ def _seat_row(seat, preview):
         status += f"<small>{escape(builds['summary'])}</small>"
     if "lineage" in seat:
         alias += f"<small><code>{escape(seat['lineage'])}</code> · epoch {escape(str(seat['epoch']))}</small>"
+        alias += f"<small>Role · {escape(seat.get('role') or 'Unavailable')}</small>"
+        if "archived" not in seat:
+            slots = seat.get("startup_slots")
+            if slots is None:
+                status += "<small>Startup readiness unavailable</small>"
+            elif not slots:
+                status += "<small>No required startup slots</small>"
+            else:
+                for name, slot in sorted(slots.items()):
+                    status += (
+                        f"<small>Startup · {escape(name)} · {slot['observed']}/{slot['count']} "
+                        f"{escape(slot['ready'])}</small>"
+                    )
+    if "archived" in seat:
         if seat["archived"]:
             status = "Retired · Archived"
         if not seat["eligible"]:
@@ -140,6 +154,10 @@ def render(report, *, controls=True, directories=None, archived=False):
             f'<article><div class="row"><h2>{title}</h2><span class="pill">{escape(team["coverage"].capitalize())}</span></div>',
             f'<p class="meta path">{escape(team["worktree"] or "Registered worktree unavailable")}</p>',
         ]
+        for shortcut in team.get("launch_names", []):
+            parts.append(
+                f"<p>Launch name <strong>{escape(shortcut['name'])}</strong> · {escape(shortcut['alias'])} · {escape(shortcut['checkout'])}</p>"
+            )
         if counters is None:
             parts.append('<p class="summary">Root counts unavailable on this refresh.</p>')
         else:

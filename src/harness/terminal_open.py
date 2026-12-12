@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from . import host, store, terminal_settings
+from . import config, host, store, terminal_settings
 from .discovery import deployment_for, discover
 from .launch import OPERATOR_ADAPTERS
 
@@ -32,6 +32,11 @@ def register(commands, output_flag):
         "--dry-run", action="store_true", help="inspect the saved or configured terminal action"
     )
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--pending",
+        action="store_true",
+        help="return to the original detached pane before admission",
+    )
     mode.add_argument("--foreground", action="store_true", help="use this interactive terminal")
     mode.add_argument("--detach", action="store_true", help="open without attaching this shell")
     parser.add_argument("--managed", action="store_true", help="use the managed Codex launcher")
@@ -74,6 +79,10 @@ def _options(args):
 
 
 def dispatch(args):
+    if args.pending:
+        if _options(args):
+            raise ValueError("Continue the original opening without new settings.")
+        return pending(discover(Path.cwd()), args.alias, dry_run=args.dry_run)
     if args.dry_run:
         repo = discover(Path.cwd())
         pin = describe_terminal(
@@ -533,7 +542,7 @@ def _prior(deployment, directory, ticket, row, tmux, requested):
             ):
                 raise store.StateConflict(
                     f"Admission pending in the original seat pane {actual['pane_id']} "
-                    f"(worker {proof['pid']}, session {ticket['session']}). Continue in that terminal."
+                    f"(worker {proof['pid']}, session {ticket['session']}). Continue in that terminal or run harness open {ticket['alias']} --pending in its checkout if detached."
                 )
             raise store.UnresolvedEffect(
                 "The seat pane is starting or its owner is unverified. Inspect the original terminal."
@@ -547,6 +556,64 @@ def _prior(deployment, directory, ticket, row, tmux, requested):
         )
     _selection(deployment, row)
     return tmux, None
+
+
+def pending(repo, alias, *, dry_run, shortcut=None):
+    """Return only to the same pre-admission pane. Never start another worker."""
+    from .launch import LaunchUnavailable
+
+    dep = deployment_for(repo)
+    if dep is None or not (directory := _paths(dep, alias, create=False)):
+        raise store.StateConflict("No pending terminal for this seat.")
+    tmux = _Tmux(dep)
+    with _operation(directory / "operation.lock"):
+        ticket = _read(directory / "current.json")
+        if (
+            not ticket
+            or ticket["kind"] != "tmux"
+            or ticket["worktree"] != str(repo.worktree)
+            or ticket.get("provider", "codex") != "codex"
+        ):
+            raise store.StateConflict("Inspect the original operator terminal.")
+        _check_ticket(ticket, dep, alias)
+        proof, held = _worker_proof(directory, ticket)
+        pane = tmux.find(ticket["session"])
+        if (
+            not _verified_pane(pane, proof, held)
+            or pane != ticket.get("pane")
+            or proof.get("writer")
+            or proof.get("finished")
+            or tmux.attached(pane)
+        ):
+            raise store.StateConflict(
+                "No verified detached opening. Inspect the original terminal or use the normal opener."
+            )
+        row = _ledger(dep, alias)
+        if ticket["action"] == "resume" and _generation(row) != ticket["generation"]:
+            raise store.StateConflict("Original resume changed.")
+        if ticket["action"] == "launch" and row and row["phase"] != "reserved":
+            raise store.StateConflict("Inspect the original launch owner.")
+        if shortcut:
+            from .named import resolve
+
+            if (
+                not ticket.get("shortcut")
+                or ticket["shortcut"]["id"] != shortcut["id"]
+                or resolve(shortcut["name"])[1] != shortcut
+            ):
+                raise store.StateConflict("The original opening has a different shortcut.")
+        result = {
+            "action": "pending",
+            "alias": alias,
+            "worker": proof["pid"],
+            "generation": _generation(row),
+            "dry_run": dry_run,
+        }
+    if not dry_run:
+        if not os.isatty(0) or not os.isatty(1) or os.environ.get("TMUX"):
+            raise LaunchUnavailable("Continue from an interactive terminal outside tmux.")
+        tmux.attach(pane, ticket["session"], unattached=True)
+    return {"result": result, "message": f"{alias} · original opening, admission pending."}
 
 
 def _wait_boot(directory, ticket, pane):
@@ -637,6 +704,8 @@ def _ticket(deployment, repo, alias, directory, kind, options, row, pin, *, deta
         "options": options,
     }
     if pin is not None:
+        if "shortcut" in pin:
+            ticket["shortcut"] = pin["shortcut"]
         ticket.update(
             target=pin["target"], expected_config=pin["configuration"], owner=pin["owner"]
         )
@@ -983,7 +1052,15 @@ def describe_terminal(repo, alias, *, options=None, operator_preview=False, deta
 
 
 def open_terminal(
-    repo, alias, *, foreground=False, detach=False, options=None, expected=None, show=None
+    repo,
+    alias,
+    *,
+    foreground=False,
+    detach=False,
+    options=None,
+    expected=None,
+    show=None,
+    named=None,
 ):
     """Open an interactive operator endpoint using the current deployment ledger."""
     from .launch import LaunchUnavailable
@@ -1001,6 +1078,8 @@ def open_terminal(
     deployment = deployment_for(repo)
     if deployment is None:
         raise LaunchUnavailable("Run harness init in this deployment before opening a seat.")
+    if named:
+        expected = named[1]
     if expected is not None and (
         deployment.id != expected.get("deployment") or alias != expected.get("alias")
     ):
@@ -1019,12 +1098,31 @@ def open_terminal(
             history=expected is not None,
         )
         previous, row, _, tmux, pane = current
-        if expected is not None and expected != _decision(
-            repo, deployment, alias, directory, current, options
-        ):
+        # Only this preflight is known to precede ticket creation and native effects.
+        try:
+            if named or (expected and "shortcut" in expected):
+                from .named import guard
+
+                guard(repo, alias, named[0] if named else expected["shortcut"], expected)
+            if expected is not None and {
+                k: v for k, v in expected.items() if k != "shortcut"
+            } != _decision(
+                repo,
+                deployment,
+                alias,
+                directory,
+                current,
+                options,
+                operator_preview=bool(named),
+                detached_only=detach and show is None,
+            ):
+                raise store.StateConflict(
+                    "The confirmed terminal action changed. Review the seat again."
+                )
+        except config.ConfigError as error:
             raise store.StateConflict(
-                "The confirmed terminal action changed. Review the seat again."
-            )
+                f"Terminal settings changed. Review the original worktree again. {error}"
+            ) from error
         if pane is None:
             ticket = _ticket(
                 deployment,
@@ -1034,7 +1132,7 @@ def open_terminal(
                 "foreground" if foreground else "tmux",
                 options,
                 row,
-                expected,
+                {**expected, "shortcut": named[0]} if named else expected,
                 detached_only=detach and show is None,
             )
             if not foreground:
@@ -1116,12 +1214,20 @@ def _run_worker(repo, deployment, alias, directory, token):
             or (row.get("pending_fork_thread") if row else None) != ticket["fork_thread"]
         ):
             raise store.StateConflict("The recorded seat changed before terminal startup.")
+        if ticket.get("shortcut"):
+            from .named import guard
+
+            guard(repo, alias, ticket["shortcut"], ticket)
         proof = {"token": token, "pid": str(os.getpid()), "tty": os.ttyname(0)}
         _write(receipt, proof)
 
         def on_writer(binding):
             proof["writer"] = binding
             _write(receipt, proof)
+            if ticket.get("shortcut"):
+                from .named import adopted
+
+                adopted(repo, ticket["shortcut"], binding)
             if ticket["kind"] == "foreground":
                 return None
             try:

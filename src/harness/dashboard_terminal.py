@@ -193,6 +193,14 @@ def review(repo, target, alias, *, base, team, access=None):
         "generation": generation,
         "previous_generation": previous,
     }
+    from . import named
+
+    for shortcut in named.links(target[0]):
+        if shortcut["alias"] == alias and shortcut["worktree_key"] == target[1]:
+            _, proof = named.resolve(shortcut["name"])
+            named.guard(repo, alias, proof, pin)
+            projection["launch_name"] = shortcut["name"]
+            pin = {**pin, "shortcut": proof}
     if pin.get("candidate_build"):
         projection["candidate_build"] = pin["candidate_build"]
     if pin.get("retained_reason"):
@@ -233,6 +241,8 @@ def browser_preview(review):
         "Worktree": proposal["target_worktree"],
         "Generation": generation(proposal["generation"]),
     }
+    if "launch_name" in proposal:
+        details["Launch name"] = proposal["launch_name"]
     if build := proposal.get("candidate_build"):
         details["Codex executable"] = f"{build.get('version')} · {build.get('entry')}"
     if reason := proposal.get("retained_reason"):
