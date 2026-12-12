@@ -9,6 +9,7 @@ struct TeamDetail: View {
     let onReceipt: (String) -> Void
 
     @State private var showingDomains = false
+    @State private var showingRepository = false
     @State private var terminal: TerminalSelection?
     @State private var reviewedRoles: [SeatIdentity: String] = [:]
     @State private var observedAliases: [String] = []
@@ -56,6 +57,11 @@ struct TeamDetail: View {
             if !teams.contains(where: { $0.id == options.compare }) { options.compare = nil }
         }
         .onChange(of: options.configuration) { reviewedRoles.removeAll() }
+        .sheet(isPresented: $showingRepository) {
+            if let configuration, let seat = selectedSeat {
+                RepositoryPanel(cli: cli, version: version, target: ["deployment":team.id, "worktree_key":configuration.key, "seat":seat.alias])
+            }
+        }
         .sheet(isPresented: $showingDomains) {
             if let configuration { DomainPanel(cli: cli, version: version, deployment: team.id, configurationKey: configuration.key) }
         }
@@ -107,6 +113,9 @@ struct TeamDetail: View {
             .help(configuration?.path ?? "Choose a configuration")
         }
         if configuration != nil { Button("Network domains…") { showingDomains = true } }
+        if configuration != nil, selectedSeat?.configured == true {
+            Button("Repository access…") { showingRepository = true }
+        }
         ReportField("Coverage", value: team.coverage)
         if let counts = team.counts {
             HStack(spacing: 16) {
@@ -272,6 +281,96 @@ struct TeamDetail: View {
 private struct ReportKey: Hashable {
     let deployment: String
     let seat: String?
+}
+
+private struct RepositoryPanel: View {
+    let cli: CLI
+    let version: String
+    let target: [String:String]
+    @Environment(\.dismiss) private var dismiss
+    @State private var control: TerminalControl?
+    @State private var view: RepositoryAccessView?
+    @State private var review: RepositoryAccessPreview?
+    @State private var mode = "read-only"
+    @State private var git = false
+    @State private var api = false
+    @State private var busy = false
+    @State private var message = ""
+
+    private func update(_ value: RepositoryAccessView) {
+        view = value
+        mode = value.next_launch?.mode ?? "read-only"
+        git = value.next_launch?.domains.contains("github.com") == true
+        api = value.next_launch?.domains.contains("api.github.com") == true
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Repository access").font(.title2.bold())
+            if let view {
+                Text("\(view.seat) · \(view.worktree) · revision \(view.revision)").textSelection(.enabled)
+                Text(view.operator_summary).textSelection(.enabled)
+                DisclosureGroup("Git and authentication limits") {
+                    ForEach(view.operator_details, id: \.self) { Text($0).textSelection(.enabled) }
+                    Text(view.git_limits)
+                    Text(view.authentication + " " + view.remote_authorization)
+                    Text(view.scope)
+                }
+                if let review {
+                    Text((mode == "adopt" ? "Request on next reconnect: " : "Proposed default: ") + (review.proposal.after?.mode ?? "reset to inherited"))
+                    Text("Seat HTTPS hosts: " + (review.proposal.after?.domains.joined(separator: ", ") ?? "none"))
+                    HStack {
+                        Button("Cancel edit") { finish(review, cancel: true) }
+                        Button("Apply") { finish(review, cancel: false) }
+                    }
+                } else {
+                    Picker("Future repository access", selection: $mode) {
+                        ForEach(["read-only","workspace-write","development","git-sync","reset","adopt"], id: \.self) { Text($0) }
+                    }
+                    Toggle("HTTPS Git · github.com", isOn: $git)
+                    Toggle("GitHub API · api.github.com", isOn: $api)
+                    Button("Preview") {
+                        guard let control else { return }
+                        busy = true
+                        Task {
+                            defer { busy = false }
+                            do {
+                                let writable = mode != "reset" && mode != "read-only"
+                                review = try await control.previewAccess(target, mode: mode, git: writable && git, api: writable && api)
+                                message = ""
+                            } catch { message = error.localizedDescription }
+                        }
+                    }
+                }
+            }
+            if !message.isEmpty { Text(message) }
+            Button("Close") { dismiss() }.disabled(review != nil)
+        }
+        .padding(20).frame(width: 560).disabled(busy)
+        .interactiveDismissDisabled(busy || review != nil)
+        .task {
+            do {
+                let backend = try TerminalControl(cli: cli)
+                control = backend
+                try await backend.connect(version: version, forDomains: true)
+                update(try await backend.seatAccess(target))
+            } catch { message = error.localizedDescription }
+        }
+        .onDisappear { control?.close() }
+    }
+
+    private func finish(_ proposal: RepositoryAccessPreview, cancel: Bool) {
+        guard let control else { return }
+        busy = true
+        Task {
+            defer { busy = false; review = nil }
+            do {
+                let receipt = try await control.finishAccess(target, ticket: proposal.ticket, cancel: cancel)
+                message = "\(receipt.state.capitalized) · revision \(receipt.revision)"
+                update(try await control.seatAccess(target))
+            } catch { message = error.localizedDescription }
+        }
+    }
 }
 
 private struct DomainPanel: View {

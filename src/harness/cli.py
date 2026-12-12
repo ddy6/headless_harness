@@ -48,6 +48,20 @@ def parser() -> argparse.ArgumentParser:
     cli.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     output_flag(cli)
     commands = cli.add_subparsers(dest="command", required=True)
+    access = commands.add_parser("access", help="review and save repository access for a seat")
+    access_actions = access.add_subparsers(dest="action", required=True)
+    for op in ("status", "preview", "reset", "apply", "cancel"):
+        p = access_actions.add_parser(op)
+        p.add_argument("alias")
+        if op == "preview":
+            from .repository_access import MODES
+
+            p.add_argument("mode", choices=(*MODES, "adopt"))
+            p.add_argument("--github-git", action="store_true")
+            p.add_argument("--github-api", action="store_true")
+        if op in ("apply", "cancel"):
+            p.add_argument("ticket")
+        output_flag(p)
     domains_parser = commands.add_parser(
         "domains", help="inspect or edit private team network domains"
     )
@@ -222,6 +236,12 @@ def parser() -> argparse.ArgumentParser:
     restore.add_argument("--to", type=Path, required=True)
     output_flag(restore)
     recovery = commands.add_parser("recovery").add_subparsers(dest="action", required=True)
+    opening = recovery.add_parser("opening", help="reconcile a settled historical frontend attempt")
+    opening.add_argument("alias")
+    opening.add_argument("--evidence", type=Path, required=True)
+    opening.add_argument("--sha256", required=True)
+    opening.add_argument("--apply", action="store_true")
+    output_flag(opening)
     for name in ("inspect", "compare"):
         check = recovery.add_parser(name)
         check.add_argument("snapshot", type=Path)
@@ -317,6 +337,20 @@ def parser() -> argparse.ArgumentParser:
 
 
 def dispatch(args: argparse.Namespace, *, native=None) -> dict:
+    if args.command == "access":
+        from . import repository_access as service
+
+        repo = discover(Path.cwd())
+        if args.action == "status":
+            return service.inspect(repo, args.alias)
+        if args.action in ("apply", "cancel"):
+            return service.finish(repo, args.alias, args.ticket, cancel=args.action == "cancel")
+        names = [
+            h
+            for h, k in zip(service.HOSTS, ("github_git", "github_api"))
+            if getattr(args, k, False)
+        ]
+        return service.preview(repo, args.alias, getattr(args, "mode", "reset"), names)
     if args.command == "domains":
         from . import domains
 
@@ -357,6 +391,14 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
         return {"self_test": self_test.run()}
     if args.command == "restore":
         return {"result": maintenance.restore(args.snapshot, args.to)}
+    if args.command == "recovery" and args.action == "opening":
+        from .opening_recovery import reconcile
+
+        return {
+            "result": reconcile(
+                discover(Path.cwd()), args.alias, args.evidence, args.sha256, args.apply
+            )
+        }
     if args.command == "recovery" and args.action == "inspect":
         meta = maintenance.inspect_snapshot(args.snapshot)
         return {
@@ -684,6 +726,19 @@ def render(payload: dict, machine: bool) -> None:
         print(json.dumps(payload, sort_keys=True, ensure_ascii=False))
         return
     stream = sys.stdout if payload["ok"] else sys.stderr
+    if payload["ok"] and payload["command"].split()[0] == "access":
+        print(
+            json.dumps(
+                {
+                    k: v
+                    for k, v in payload.items()
+                    if k not in ("schema", "ok", "category", "command")
+                },
+                indent=2,
+            ),
+            file=stream,
+        )
+        return
     if payload["ok"] and payload["command"].startswith("domains "):
         view = payload.get("proposal", payload)
         if "deployment" in view:

@@ -37,6 +37,9 @@ def register(commands, output_flag):
     parser.add_argument("--managed", action="store_true", help="use the managed Codex launcher")
     parser.add_argument("--model")
     parser.add_argument("--effort")
+    parser.add_argument(
+        "--access", choices=("read-only", "workspace-write", "development", "git-sync")
+    )
     parser.add_argument("--workspace-write", action="store_true")
     parser.add_argument(
         "--development",
@@ -54,6 +57,7 @@ def register(commands, output_flag):
 def _options(args):
     options = {
         "managed": args.managed,
+        "access_mode": args.access,
         "model": args.model,
         "effort": args.effort,
         "workspace_write": args.workspace_write,
@@ -520,6 +524,17 @@ def _prior(deployment, directory, ticket, row, tmux, requested):
                 if requested and requested != ticket["options"]:
                     raise store.StateConflict("Use the original seat settings when reattaching.")
                 return tmux, actual
+            if (
+                (saved is None or saved == actual)
+                and _verified_pane(actual, proof, held)
+                and not proof.get("writer")
+                and not proof.get("finished")
+                and ticket.get("provider", "codex") == "codex"
+            ):
+                raise store.StateConflict(
+                    f"Admission pending in the original seat pane {actual['pane_id']} "
+                    f"(worker {proof['pid']}, session {ticket['session']}). Continue in that terminal."
+                )
             raise store.UnresolvedEffect(
                 "The seat pane is starting or its owner is unverified. Inspect the original terminal."
             )
@@ -572,7 +587,9 @@ def _ticket(deployment, repo, alias, directory, kind, options, row, pin, *, deta
             provider = preview.get("resolved", {}).get("provider", "codex")
             if provider == "codex":
                 candidate = preview.get("resolved", {}).get("provider_build")
-            if provider in OPERATOR_ADAPTERS:
+            if provider in OPERATOR_ADAPTERS or preview.get("resolved", {}).get(
+                "repository_access"
+            ):
                 from . import launch
 
                 with store.connect(deployment.directory, deployment.id, readonly=True) as db:
@@ -680,6 +697,47 @@ def _display_settings(spec, observed=None):
     }
 
 
+def _existing_access(settings, row, action, admitted, saved):
+    """Report this action's root grant independently of the next fresh launch."""
+    spec = row["spec"] or {}
+    if spec.get("provider", "codex") != "codex":
+        return
+    request = row.get("permission_request") or {}
+    selection = row.get("root_permission") or {}
+    enrolled = spec.get("repository_access")
+    if json.loads(row.get("policy") or "{}").get("development"):
+        settings["Workspace access"] = "development"
+    if action == "resume":
+        # Mirror the receiving worker. A later saved default alone is not adoption.
+        plan = request.get("repository_access", enrolled)
+        narrowed = selection.get("mode") == "read-only"
+        if request:
+            settings["Workspace access"] = request["mode"]
+    else:
+        plan = admitted.get("repository_access")
+        narrowed = selection.get("effective") == ":read-only"
+        if (plan or enrolled or request.get("repository_access")) and (
+            not host.admitted_build(row, admitted) or (enrolled and not plan)
+        ):
+            plan = None
+            settings["Workspace access"] = "Unavailable"
+            settings["Seat HTTPS hosts"] = "Unavailable"
+    if plan:
+        settings["Workspace access"] = plan["mode"]
+        settings["Seat HTTPS hosts"] = ", ".join(plan["domains"]) or "none"
+    if selection:
+        settings["Root permission"] = f"{selection['requested']} ({selection['state']})"
+    if narrowed:
+        settings["Workspace access"] = "read-only"
+        settings["Seat HTTPS hosts"] = "none"
+    if saved.get("revision"):
+        default = saved["default"] or {"mode": "inherited", "domains": []}
+        settings["Saved launch default"] = (
+            f"{default['mode']} · seat HTTPS hosts {', '.join(default['domains']) or 'none'}"
+            f" · revision {saved['revision']}"
+        )
+
+
 def _decision(
     repo,
     deployment,
@@ -747,24 +805,27 @@ def _decision(
             candidate = spec.get("provider_build")
         settings = _display_settings(spec)
         if preview["resolved"].get("managed_development"):
-            settings["Workspace access"] = "development"
+            settings["Workspace access"] = (spec.get("repository_access") or {}).get(
+                "mode", "development"
+            )
+        if access_plan := spec.get("repository_access"):
+            hosts = access_plan["domains"]
+            settings["Seat HTTPS hosts"] = ", ".join(hosts) or "none"
     else:
-        if action == "reattach" and (row["spec"] or {}).get("provider", "codex") == "codex":
+        admitted, saved = {}, {}
+        if (row["spec"] or {}).get("provider", "codex") == "codex":
+            from .repository_access import selected
+
             with store.connect(deployment.directory, deployment.id, readonly=True) as db:
-                admitted = store.writer_admission(db, row["lineage"], row["epoch"])
-            running = host.admitted_build(row, admitted)
+                saved = selected(db, repo.worktree, alias)
+                if action == "reattach":
+                    admitted = store.writer_admission(db, row["lineage"], row["epoch"])
+                    running = host.admitted_build(row, admitted)
         if action == "resume":
             candidate, fallback, reason = launch.resume_hosts(deployment, row)
         target = _bound_target(repo, row)
         settings = _display_settings(row["spec"] or {}, row["observed_settings"])
-        request = row.get("permission_request")
-        if action == "resume" and request:
-            settings["Workspace access"] = request["mode"]
-        elif json.loads(row.get("policy") or "{}").get("development"):
-            settings["Workspace access"] = "development"
-        if row.get("root_permission"):
-            selection = row["root_permission"]
-            settings["Root permission"] = f"{selection['requested']} ({selection['state']})"
+        _existing_access(settings, row, action, admitted, saved)
     from . import domains
 
     domain_revision = 0

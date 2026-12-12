@@ -15,7 +15,7 @@ struct TerminalReview: View {
     @Environment(\.dismiss) private var dismiss
     @State private var session: TerminalControl?
     @State private var preview: TerminalPreview?
-    @State private var access = LaunchAccess.readOnly
+    @State private var access = LaunchAccess.inherited
     @State private var negotiated = false
     @State private var confirming = false
     @State private var error: String?
@@ -40,6 +40,10 @@ struct TerminalReview: View {
                         ReportField("Target worktree", value: p.target_worktree)
                         Divider()
                         if let provider = p.provider { ReportField("Provider", value: provider) }
+                        ReportField("Workspace access", value: p.access ?? "Unavailable")
+                        if let hosts = p.seat_https_hosts { ReportField("Seat HTTPS hosts", value: hosts) }
+                        if let permission = p.root_permission { ReportField("Root permission", value: permission) }
+                        if let saved = p.saved_launch_default { ReportField("Saved launch default", value: saved) }
                         if let reason = p.retained_reason { ReportField("Retained Codex selected", value: reason) }
                         if let fallback = p.fallback_build?.version { ReportField("Retained option after storage verification", value: fallback) }
                         if let installed = p.installed_build?.version { ReportField("Installed Codex", value: installed) }
@@ -70,8 +74,6 @@ struct TerminalReview: View {
                         Text("Sign-in, project trust and tool permissions are handled in the provider terminal.")
                             .font(.callout).foregroundStyle(.secondary)
                     }
-                } else {
-                    ReportField("Saved access", value: p.access ?? "Unavailable")
                 }
                 if expired { Text("Preview expired. Close and review again.") }
             } else { ProgressView("Checking terminal availability") }
@@ -95,8 +97,7 @@ struct TerminalReview: View {
                             report("\(target.seat) · \(target.deployment) · \(message)")
                             dismiss()
                         }
-                    }.disabled(confirming || (preview.proposal.action == "launch" &&
-                        preview.proposal.access != access.rawValue))
+                    }.disabled(confirming || !access.accepts(preview.proposal))
                 }
             }
         }
@@ -140,6 +141,7 @@ struct TerminalReview: View {
             preview = nil
             access = selection
         })) {
+            Text("Saved or inherited").tag(LaunchAccess.inherited)
             Text("Read-only").tag(LaunchAccess.readOnly)
             Text("Workspace write").tag(LaunchAccess.workspaceWrite)
             Text("Operator-controlled").tag(LaunchAccess.operatorControlled)

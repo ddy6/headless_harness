@@ -124,14 +124,30 @@ def configure(repo, alias, mode):
                         raise store.StateConflict(
                             "The saved workspace permission profile has changed."
                         )
-                target = RootPermissions.for_generation(
-                    repo.worktree,
-                    seat,
-                    seat["spec"],
-                    control_dirs=controls,
-                    development=mode == "development",
-                ).binding()
+                enrolled_access = (requested or {}).get(
+                    "repository_access", (seat["spec"] or {}).get("repository_access")
+                )
+                if (
+                    enrolled_access
+                    and enrolled_access["mode"] in ("git-sync", "development")
+                    and mode != "development"
+                ):
+                    raise store.StateConflict(
+                        "Changing the enrolled Git envelope requires a separately verified family transition. Read Only remains available for this root."
+                    )
+                target = (
+                    RootPermissions.for_generation(
+                        repo.worktree,
+                        seat,
+                        seat["spec"],
+                        control_dirs=controls,
+                        development=mode == "development",
+                    )
+                    .for_seat(enrolled_access)
+                    .binding()
+                )
                 detail = {
+                    **({"repository_access": enrolled_access} if enrolled_access else {}),
                     "mode": mode,
                     "thread": seat["native_thread"],
                     "worktree": target_identity(repo),

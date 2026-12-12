@@ -97,8 +97,12 @@ def manage(repo, role=None):
         elif alias in view["fresh_seats"]:
             inputs += (
                 '<label>Workspace access<select name="access" required>'
-                '<option value="read-only" selected>Read-only</option>'
-                '<option value="workspace-write">Workspace write</option></select></label>'
+                + (
+                    '<option value="default" selected>Saved seat default</option><option value="read-only">Read-only</option>'
+                    if alias in view["saved_access_seats"]
+                    else '<option value="read-only" selected>Read-only</option>'
+                )
+                + '<option value="workspace-write">Workspace write</option></select></label>'
             )
         seat_forms.append(
             '<div class="item"><div><strong>'
@@ -187,6 +191,9 @@ def manage(repo, role=None):
         where
         + '<p><a href="domains">Network domains</a></p>'
         + graph_progress(view["deployment_directory"])
+        + '<form action="seat-access" method="post">'
+        + _select("seat", "Repository access for seat", team["roots"])
+        + "<button>Inspect access</button></form>"
         + roster
         + roles_panel
         + save
@@ -194,6 +201,66 @@ def manage(repo, role=None):
         back="../../../",
         label="All teams",
     )
+
+
+def seat_access(view, review=None, state=None):
+    import json
+
+    from .repository_access import MODES
+
+    def show(value):
+        return escape(json.dumps(value, sort_keys=True, ensure_ascii=False))
+
+    seat = _hidden("seat", view["seat"])
+    content = (
+        f"<p>{escape(view['seat'])} · {escape(view['worktree'])} · revision {view['revision']}</p>"
+        f"<p>Next launch: {show(view['next_launch'])}</p><p>Current writer: {show(view['active'])}</p>"
+        f"<p>Team policy: {show(view['team_policy'])}</p><p>{escape(view['scope'])}</p>"
+        f"<details><summary>Git topology, actors and limits</summary><p>{show(view['topology'])}</p><p>{show(view['actors'])}</p>"
+        f"<p>{show(view['project_rules'])}</p><p>{escape(view['git_limits'])}</p><p>Authentication: {escape(view['authentication'])} Remote authorization: {escape(view['remote_authorization'])}</p></details>"
+    )
+    if state:
+        content += f"<p>{escape(state)}</p>"
+    if review:
+        proposal = review["proposal"]
+        if proposal["operation"] == "adopt":
+            lineage, epoch, thread = proposal["before"]["active"]["generation"]
+            content += (
+                f"<p>Current generation {escape(lineage)} · epoch {epoch} · {escape(thread or 'unbound')}</p>"
+                f"<p>Request on next reconnect: {show(proposal['after'])}</p>"
+                "<p>Disconnect and settle the original writer before applying. "
+                "This request leaves the saved launch default unchanged.</p>"
+            )
+        elif proposal["operation"] == "reset":
+            content += "<p>Reset the next launch to inherited access. The current generation keeps its grant.</p>"
+        else:
+            content += "<p>Proposed default: " + show(proposal["after"]) + "</p>"
+        for op in ("apply", "cancel"):
+            content += (
+                f'<form method="post" action="{op}-access">'
+                + seat
+                + _hidden("ticket", review["ticket"])
+                + f"<button>{op.capitalize()}</button></form>"
+            )
+    else:
+        content += (
+            '<form method="post" action="preview-access">'
+            + seat
+            + _select(
+                "mode",
+                "Save a launch default, reset it or request adoption",
+                (*MODES, "reset", "adopt"),
+                (view["default"] or {}).get("mode"),
+            )
+            + "".join(
+                f'<label><input type="checkbox" name="{field}"'
+                + (" checked" if h in (view["default"] or {}).get("domains", []) else "")
+                + f"> HTTPS {h}</label>"
+                for field, h in (("github_git", "github.com"), ("github_api", "api.github.com"))
+            )
+            + "<button>Preview</button></form>"
+        )
+    return page("Repository access", content, back="./")
 
 
 def _domain_context(view):

@@ -38,6 +38,11 @@ def workspace(repo):
     if dep is None:
         raise store.StateConflict("This worktree is no longer registered. Refresh Teams.")
     with store.connect(dep.directory, dep.id, readonly=True) as db:
+        from .repository_access import selected
+
+        saved_seats = {
+            seat for seat in compiled["roots"] if selected(db, repo.worktree, seat)["default"]
+        }
         launch_states = dict(
             db.execute(
                 """SELECT l.alias,i.phase FROM lineages l LEFT JOIN launch_intents i
@@ -50,6 +55,7 @@ def workspace(repo):
         "raw": raw,
         "team": compiled,
         "other_seats": sorted(launch_states.keys() - compiled["roots"].keys()),
+        "saved_access_seats": saved_seats,
         "fresh_seats": {
             alias
             for alias in compiled["roots"]
@@ -171,7 +177,9 @@ def _selected_terminal(target):
 
 def _terminal_review(repo, target, alias, files, base, access):
     team = config._text(tomllib.loads(files["team.toml"]).get("team"), "team")
-    return dashboard_terminal.review(repo, target, alias, base=base, team=team, access=access)
+    return dashboard_terminal.review(
+        repo, target, alias, base=base, team=team, access=None if access == "default" else access
+    )
 
 
 def preview_terminal(target, alias, *, access=None):

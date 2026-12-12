@@ -175,6 +175,9 @@ def observe_actor(mailbox, row):
                 )
             if not role:
                 return
+        scope = mailbox.permissions
+        if actor != root.thread and scope.child_scope:
+            scope = scope.child_scope
         profile = None
         turn = params.get("turn") or {}
         if method == "turn/completed" and turn.get("status") == "completed" and turn.get("id"):
@@ -204,8 +207,10 @@ def observe_actor(mailbox, row):
                     profile = ":read-only"
                 elif (
                     context.get("cwd") == str(mailbox.worktree)
-                    and mailbox.permissions.domain_revision
-                    and mailbox.permissions.matches_profile(observed)
+                    and (
+                        scope.domain_revision or mailbox.connection_receipt.get("repository_access")
+                    )
+                    and scope.matches_profile(observed)
                 ):
                     roots = sandbox.get("writable_roots")
                     # Native workspace-write defaults the additional roots to an empty
@@ -234,8 +239,8 @@ def observe_actor(mailbox, row):
                             "excludeTmpdirEnvVar": sandbox.get("exclude_tmpdir_env_var"),
                         },
                     }
-                    if mailbox.permissions.matches_start(attested):
-                        profile = mailbox.permissions.name
+                    if scope.matches_start(attested):
+                        profile = scope.name
         new = dict(actor=actor, role=role, attempt=attempt, profile=profile, turn=turn.get("id"))
         if not prior or (prior["profile"], prior["role"]) != (profile, role):
             store.event(db, "network-actor-profile", root.lineage, root.epoch, new)

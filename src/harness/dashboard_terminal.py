@@ -27,6 +27,11 @@ _DISPLAY_SETTINGS = (
     ("graph_enrollment", "Graph enrollment"),
     ("graph_revision", "Graph revision"),
 )
+_ACCESS_DETAILS = (
+    ("seat_https_hosts", "Seat HTTPS hosts"),
+    ("root_permission", "Root permission"),
+    ("saved_launch_default", "Saved launch default"),
+)
 
 
 class TerminalControlError(ValueError):
@@ -199,6 +204,9 @@ def review(repo, target, alias, *, base, team, access=None):
         projection.update(host.installed_comparison(pin["running_build"]))
     if "Provider" in settings:
         projection["provider"] = settings["Provider"]
+    for key, label in _ACCESS_DETAILS:
+        if label in settings:
+            projection[key] = settings[label]
     for key, label in _DISPLAY_SETTINGS:
         value = settings.get(label)
         projection[key] = None if value in ("Unavailable", "No applied plan") else value
@@ -239,6 +247,9 @@ def browser_preview(review):
             details["Host update"] = "Deferred until cold reconnect"
     if "provider" in proposal:
         details["Provider"] = proposal["provider"]
+    for key, label in _ACCESS_DETAILS:
+        if key in proposal:
+            details[label] = proposal[key]
     if proposal["previous_generation"]:
         details["Previous generation"] = generation(proposal["previous_generation"])
     for key, label in _DISPLAY_SETTINGS:

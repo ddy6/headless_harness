@@ -10,6 +10,13 @@ MAX_LINE = 64 * 1024
 _COMMON = {"schema", "id", "op"}
 _FIELDS = {
     "hello": (set(), set()),
+    "seat-access": ({"deployment", "worktree_key", "seat"}, set()),
+    "preview-access": (
+        {"deployment", "worktree_key", "seat", "mode", "github_git", "github_api"},
+        set(),
+    ),
+    "apply-access": ({"deployment", "worktree_key", "seat", "ticket"}, set()),
+    "cancel-access": ({"deployment", "worktree_key", "seat", "ticket"}, set()),
     "list-domains": ({"deployment", "worktree_key"}, set()),
     "preview-domains": ({"deployment", "worktree_key", "action", "hostname"}, set()),
     "confirm-domains": ({"deployment", "worktree_key", "ticket"}, set()),
@@ -76,6 +83,26 @@ class Session:
             return self.tickets.perform(request["ticket"]).result()
         if not _short(request["deployment"], 128) or not _short(request["worktree_key"], 128):
             raise ValueError("Choose an exact deployment and configuration worktree from Teams.")
+        if operation.endswith("-access"):
+            from . import repository_access as access
+
+            repo = teams.selected_worktree(request["deployment"], request["worktree_key"])
+            seat = request["seat"]
+            if not isinstance(seat, str) or not _SEAT.fullmatch(seat):
+                raise ValueError("Choose a configured root.")
+            if operation == "seat-access":
+                return access.inspect(repo, seat)
+            if operation == "preview-access":
+                toggles = [request["github_git"], request["github_api"]]
+                if any(v not in ("on", "off") for v in toggles):
+                    raise ValueError("Choose on or off for each HTTPS host.")
+                return access.preview(
+                    repo,
+                    seat,
+                    request["mode"],
+                    [h for h, v in zip(access.HOSTS, toggles) if v == "on"],
+                )
+            return access.finish(repo, seat, request["ticket"], cancel=operation == "cancel-access")
         if operation.endswith("-domains"):
             if self.host_problem:
                 raise dashboard_terminal.TerminalControlError("unavailable", self.host_problem)

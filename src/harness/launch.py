@@ -92,6 +92,7 @@ def launch(
     managed: bool | None = False,
     workspace_write: bool | None = None,
     operator_access: bool = False,
+    access_mode: str | None = None,
     development: bool = False,
     delegate_mail: bool = False,
     graph_work: bool = False,
@@ -107,6 +108,40 @@ def launch(
     adapter = OPERATOR_ADAPTERS.get(provider)
     if managed is None:  # Shared opener chooses the configured topology.
         managed = adapter is None
+    from . import repository_access
+
+    deployment = deployment_for(repo)
+    access = None
+    if access_mode is not None:
+        if (
+            access_mode not in repository_access.MODES
+            or adapter
+            or development
+            or workspace_write is not None
+        ):
+            raise ValueError("Choose one repository access mode on a Codex seat.")
+        managed = True
+    if deployment and managed and adapter is None:
+        with store.connect(deployment.directory, deployment.id, readonly=True) as db:
+            desired_access = repository_access.selected(db, repo.worktree, alias)
+        if (
+            desired_access["default"]
+            and workspace_write is None
+            and not development
+            and access_mode is None
+        ):
+            _, identity = repository_access._identity(repo, alias)
+            if identity != desired_access["identity"]:
+                raise store.StateConflict(
+                    "The saved seat or checkout changed. Review its repository access."
+                )
+            access = {**desired_access["default"], "revision": desired_access["revision"]}
+            access_mode = access["mode"]
+    if access_mode:
+        development = access_mode in ("development", "git-sync")
+        workspace_write = access_mode != "read-only"
+        if access is None:
+            access = {"mode": access_mode, "domains": [], "revision": 0}
     if adapter and (
         managed
         or workspace_write is not None
@@ -158,7 +193,6 @@ def launch(
         raise store.StateConflict(
             "The seat must select an existing worktree of this Git deployment."
         )
-    deployment = deployment_for(repo)
     directory = deployment.directory if deployment else Path("/<unregistered-state>")
     names = {spec["role"], *(slot["role"] for slot in spec["slots"].values())}
     role_paths = {
@@ -172,6 +206,8 @@ def launch(
             for name in names
         },
     }
+    if access:
+        spec["repository_access"] = {**access, "configuration": str(repo.worktree)}
     spec["provider"] = provider
     spec["provider_source"] = provider_source
     if adapter:
@@ -391,6 +427,13 @@ def launch(
             except codex_compat.Incompatible as error:
                 raise LaunchUnavailable(str(error)) from error
         _materialize(deployment.directory, assets)
+        if (
+            access
+            and access["revision"]
+            and repository_access.selected(db, repo.worktree, alias)["revision"]
+            != access["revision"]
+        ):
+            raise store.StateConflict("The saved repository default changed before launch.")
         reservation = store.reserve_launch(
             db,
             alias,
@@ -739,6 +782,8 @@ def resume_hosts(deployment, row):
         raise LaunchUnavailable(problem)
     installed = {} if problem else host.codex_build(report)
     with store.connect(deployment.directory, deployment.id, readonly=True) as db:
+        if row.get("native_thread") and not row.get("pending_fork_thread"):
+            codex_compat.check_opening(db, (row["lineage"], row["epoch"]), row["native_thread"])
         retained = codex_compat.retained_writer(db, row, installed)
     if not problem:
         return installed, retained, None

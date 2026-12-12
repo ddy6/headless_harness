@@ -393,7 +393,11 @@ class ManagedTransport:
             raise ValueError("Managed root permissions must match the selected worktree")
         self.server_profile = None
         self.domain_profiles = {}
-        if restore_profile or self.root_permissions.domain_revision:
+        if (
+            restore_profile
+            or self.root_permissions.domain_revision
+            or self.root_permissions.child_scope
+        ):
             # Declare the saved grant on this process before any bare parent or child resume.
             # Selection remains per thread; a fresh or policy-less participant starts read-only.
             scope = self.root_permissions.start_params({})["config"].get("permissions", {})
@@ -419,6 +423,8 @@ class ManagedTransport:
         self._initialize = None
         self._grants = True
         self._launch_used = False
+        self.frontend_stop = None
+        self._frontend_connected = False
         self._thread = None
         self._scope = {}
         self._start_params = {}
@@ -483,6 +489,10 @@ class ManagedTransport:
                     ),
                 )
             )
+        child = self.family_permissions.child_scope
+        if child:
+            profile = child.start_params({})["config"]["permissions"][child.name]
+            args.extend(("-c", child.server_profile_argument(profile)))
         for setting in self.settings:
             args.extend(("--enable", setting))
         for role, snapshot in self._role_files.items():
@@ -499,6 +509,15 @@ class ManagedTransport:
         return args
 
     def _development_config_matches(self, config, requirements):
+        child = self.family_permissions.child_scope
+        if child:
+            from .managed_policy import _declared_profile_matches
+
+            declared = (config.get("config", {}).get("permissions") or {}).get(child.name)
+            if not _declared_profile_matches(
+                declared, child.start_params({})["config"]["permissions"][child.name]
+            ):
+                return False
         if self.server_profile is not None:
             return self.root_permissions.restored_config_matches(
                 self.server_profile, config, requirements
@@ -653,6 +672,23 @@ class ManagedTransport:
             if self._opening_effect == "restoring-family" and not self._requests:
                 self._opening_effect = "verified-family-restore"
 
+    def stopped_frontend(self):
+        if (
+            self.frontend_stop
+            and not self._frontend_connected
+            and self._tui is not None
+            and self._tui.poll() is not None
+            and self._server is not None
+            and self._server.poll() is not None
+        ):
+            return {
+                "reason": self.frontend_stop,
+                "pid": self._tui.pid,
+                "exit_code": self._tui.returncode,
+                "server_pid": self._server.pid,
+            }
+        return None
+
     def stopped_opening_proof(self):
         with self._state:
             if (
@@ -663,6 +699,7 @@ class ManagedTransport:
                 and not any(
                     t and t.is_alive() for t in (self._reader, self._worker, self._frontend)
                 )
+                and not self._requests
                 and self._opening_effect in {"no-protected-write", "verified-family-restore"}
             ):
                 return self._opening_effect
@@ -1117,6 +1154,11 @@ class ManagedTransport:
 
     def permission_params(self, config):
         params = self.root_permissions.start_params(config)
+        child = self.root_permissions.child_scope
+        if child:
+            # A per-thread permissions table replaces the process table. The bootstrap
+            # root selects the copilot's grant before switching to its own seat grant.
+            params["config"]["permissions"].update(child.start_params({})["config"]["permissions"])
         features = params["config"].get("features")
         if features is not None and self.settings:
             # A per-thread features table replaces the server's --enable settings.
@@ -1237,6 +1279,9 @@ class ManagedTransport:
                         self._verify_process(self._tui)
                         self._frontend = self._daemon(self._serve_front, listener, endpoint)
                     self._tui.wait()
+                    with self._state:
+                        if not self._frontend_connected and self._failure is None:
+                            self.frontend_stop = "exit-before-connect"
                     self._check()
                     if not self._started:
                         raise ManagedTransportError("Managed Codex did not enroll a native thread")
@@ -1258,11 +1303,27 @@ class ManagedTransport:
                 pass
             self._socket.close()
 
+    def _interactive_frontend_waiting(self):
+        if self.executable_digest is None or not os.isatty(0) or self._tui.poll() is not None:
+            return False
+        try:
+            return os.getsid(self._tui.pid) == os.getsid(0) and os.tcgetpgrp(0) == os.getpgid(
+                self._tui.pid
+            )
+        except OSError:
+            return False
+
     def _serve_front(self, listener, endpoint):
         deadline = time.monotonic() + _FRONT_CONNECT_TIMEOUT
         try:
             while not self._closing.is_set() and self._tui.poll() is None:
                 if time.monotonic() >= deadline:
+                    if self._interactive_frontend_waiting():
+                        # The identified stock process owns input (e.g. an updater prompt).
+                        # The peer-PID check and bounded handshake still follow accept().
+                        deadline = time.monotonic() + _FRONT_CONNECT_TIMEOUT
+                        continue
+                    self.frontend_stop = "timeout-before-connect"
                     self._fail("Managed Codex terminal did not open its enrolled connection")
                     return
                 try:
@@ -1276,6 +1337,9 @@ class ManagedTransport:
                         same_pid = False
                     if not same_pid:
                         continue
+                    with self._state:
+                        self._frontend_connected = True
+                        self.frontend_stop = None
                     listener.close()
                     endpoint.unlink()
                     self._socket = peer

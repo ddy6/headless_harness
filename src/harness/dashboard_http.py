@@ -188,6 +188,10 @@ def server(*, controls=True):
                     "preview",
                     "confirm",
                     "preview-domains",
+                    "seat-access",
+                    "preview-access",
+                    "apply-access",
+                    "cancel-access",
                     "confirm-domains",
                     "cancel-domains",
                 )
@@ -240,7 +244,39 @@ def server(*, controls=True):
                 values = dict(pairs)
                 if len(values) != len(pairs):
                     raise ValueError("Duplicate form field.")
-                if parts[3].endswith("-domains"):
+                if parts[3].endswith("-access"):
+                    from . import repository_access as access
+
+                    repo = teams.selected_worktree(*target)
+                    seat = values.pop("seat", "")
+                    op = parts[3]
+                    if op == "seat-access" and not values:
+                        document = dashboard_forms.seat_access(access.inspect(repo, seat))
+                    elif (
+                        op == "preview-access"
+                        and set(values) <= {"mode", "github_git", "github_api"}
+                        and "mode" in values
+                    ):
+                        names = [
+                            h
+                            for h, key in zip(access.HOSTS, ("github_git", "github_api"))
+                            if values.get(key) == "on"
+                        ]
+                        review = access.preview(repo, seat, values["mode"], names)
+                        document = dashboard_forms.seat_access(
+                            review["proposal"]["before"], review=review
+                        )
+                    elif op in ("apply-access", "cancel-access") and set(values) == {"ticket"}:
+                        receipt = access.finish(
+                            repo, seat, values["ticket"], cancel=op == "cancel-access"
+                        )
+                        document = dashboard_forms.seat_access(
+                            access.inspect(repo, seat), state=receipt["state"]
+                        )
+                    else:
+                        raise ValueError("Invalid repository access operation.")
+                    status = 200
+                elif parts[3].endswith("-domains"):
                     repo = teams.selected_worktree(*target)
                     if parts[3] == "preview-domains" and set(values) == {"action", "hostname"}:
                         document = dashboard_forms.domain_review(

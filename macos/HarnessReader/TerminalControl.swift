@@ -2,16 +2,18 @@ import Darwin
 import Foundation
 
 enum LaunchAccess: String {
+    case inherited = "default"
     case readOnly = "read-only"
     case workspaceWrite = "workspace-write"
     case operatorControlled = "operator-controlled"
 
     func accepts(_ proposal: TerminalProposal) -> Bool {
-        guard proposal.action == "launch" else { return self == .readOnly }
+        guard proposal.action == "launch" else { return self == .inherited || self == .readOnly }
+        if self == .inherited { return proposal.provider == nil || proposal.provider == "codex" }
         guard proposal.access == rawValue else { return false }
         switch self {
         case .operatorControlled: return proposal.provider == "qwen" || proposal.provider == "claude"
-        case .readOnly, .workspaceWrite: return proposal.provider == nil || proposal.provider == "codex"
+        case .inherited, .readOnly, .workspaceWrite: return proposal.provider == nil || proposal.provider == "codex"
         }
     }
 }
@@ -38,6 +40,9 @@ struct TerminalProposal: Decodable, Equatable {
     var installed_build: CodexBuild? = nil
     var upgrade_deferred: Bool? = nil
     var running_build: CodexBuild? = nil
+    var seat_https_hosts: String? = nil
+    var root_permission: String? = nil
+    var saved_launch_default: String? = nil
 }
 
 struct TerminalPreview: Decodable {
@@ -50,6 +55,26 @@ struct TerminalReceipt: Decodable {
     let state, message: String
     let category, receipt_reference: String?
     let proposal: TerminalProposal
+}
+
+struct RepositoryDefault: Decodable {
+    let mode: String
+    let domains: [String]
+}
+struct RepositoryAccessView: Decodable {
+    let deployment, worktree_key, worktree, seat, scope, git_limits, authentication, remote_authorization: String
+    let revision: Int
+    let next_launch: RepositoryDefault?
+    let operator_summary: String
+    let operator_details: [String]
+}
+struct RepositoryAccessPreview: Decodable {
+    struct Proposal: Decodable {
+        let before: RepositoryAccessView
+        let after: RepositoryDefault?
+    }
+    let ticket: String
+    let proposal: Proposal
 }
 
 struct DomainActor: Decodable {
@@ -199,6 +224,29 @@ actor TerminalControl {
         guard !actions.isEmpty else { throw ReaderError(hello.reason ?? "Terminal controls are unavailable on this host.") }
     }
 
+    func seatAccess(_ target: [String:String]) throws -> RepositoryAccessView {
+        let view: RepositoryAccessView = try exchange("seat-access", target)
+        guard view.deployment == target["deployment"], view.worktree_key == target["worktree_key"], view.seat == target["seat"] else { throw ReaderError("Seat access target changed.") }
+        return view
+    }
+
+    func previewAccess(_ target: [String:String], mode: String, git: Bool, api: Bool) throws -> RepositoryAccessPreview {
+        var fields = target
+        fields["mode"] = mode
+        fields["github_git"] = git ? "on" : "off"
+        fields["github_api"] = api ? "on" : "off"
+        let preview: RepositoryAccessPreview = try exchange("preview-access", fields)
+        let before = preview.proposal.before
+        guard before.deployment == target["deployment"], before.worktree_key == target["worktree_key"], before.seat == target["seat"] else { throw ReaderError("Seat access preview target changed.") }
+        return preview
+    }
+
+    func finishAccess(_ target: [String:String], ticket: String, cancel: Bool) throws -> DomainReceipt {
+        var fields = target
+        fields["ticket"] = ticket
+        return try exchange(cancel ? "cancel-access" : "apply-access", fields)
+    }
+
     func domainList(_ deployment: String, _ key: String) throws -> DomainView {
         guard domainControl else { throw ReaderError("The selected CLI does not support network domains.") }
         let view: DomainView = try exchange("list-domains", ["deployment": deployment, "worktree_key": key])
@@ -219,7 +267,7 @@ actor TerminalControl {
     func preview(deployment: String, key: String, seat: String, access: LaunchAccess) throws -> TerminalPreview {
         var fields = ["deployment": deployment, "worktree_key": key, "seat": seat]
         // An omitted option lets the CLI select reattach/resume with the original access.
-        if access != .readOnly { fields["access"] = access.rawValue }
+        if access != .inherited { fields["access"] = access.rawValue }
         let reply: TerminalPreview = try exchange("preview-terminal", fields)
         let p = reply.proposal
         guard !reply.ticket.isEmpty, (1...120).contains(reply.expires_in_seconds),

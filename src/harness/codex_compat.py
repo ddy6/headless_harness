@@ -430,6 +430,72 @@ def qualify(directory, build, spec, *, previous=None, development=False):
         return key
 
 
+def check_opening(db, identity, thread):
+    latest = db.execute(
+        """SELECT seq,kind,detail FROM events WHERE lineage=? AND epoch=?
+        AND kind IN ('codex-writer-opening','codex-writer-admitted') ORDER BY seq DESC LIMIT 1""",
+        identity,
+    ).fetchone()
+    if latest and latest["kind"] == "codex-writer-opening":
+        opening = json.loads(latest["detail"])
+        row = db.execute(
+            """SELECT detail FROM events WHERE lineage=? AND epoch=? AND seq>?
+            AND kind='codex-writer-opening-refused' ORDER BY seq DESC LIMIT 1""",
+            (*identity, latest["seq"]),
+        ).fetchone()
+        refusal = json.loads(row["detail"]) if row else {}
+        historical = db.execute(
+            "SELECT detail FROM events WHERE lineage=? AND epoch=? AND seq>? AND kind='codex-writer-opening-reconciled' ORDER BY seq DESC LIMIT 1",
+            (*identity, latest["seq"]),
+        ).fetchone()
+        if historical:
+            h = json.loads(historical[0])
+            if (
+                h.get("attempt") == opening.get("attempt")
+                and h.get("thread") == thread
+                and h.get("build") == opening.get("build")
+                and h.get("opening") == latest["seq"]
+                and isinstance(h.get("evidence_sha256"), str)
+                and len(h["evidence_sha256"]) == 64
+                and all(c in "0123456789abcdef" for c in h["evidence_sha256"])
+                and "writer_pid" not in opening
+            ):
+                return latest
+        if not (
+            refusal.get("proof") in {"no-protected-write", "verified-family-restore"}
+            and refusal.get("thread") == thread
+            and refusal.get("attempt") == opening.get("attempt")
+            and isinstance(opening.get("attempt"), str)
+            and type(refusal.get("selected_revision")) is int
+            and refusal["selected_revision"] == opening.get("domain_revision")
+            and (
+                (
+                    type(refusal.get("desired_revision")) is int
+                    and refusal["desired_revision"] > refusal["selected_revision"]
+                )
+                or (
+                    (refusal.get("frontend_stop") or {}).get("reason")
+                    in {"exit-before-connect", "timeout-before-connect"}
+                    and type(refusal["frontend_stop"].get("pid")) is int
+                    and type(refusal["frontend_stop"].get("exit_code")) is int
+                    and type(opening.get("writer_pid")) is int
+                    and refusal.get("writer_pid") == opening["writer_pid"]
+                    and opening.get("thread") == thread
+                    and refusal.get("build") == opening.get("build")
+                )
+                or (
+                    refusal.get("preference_refusal") in {"model/list", "permissions"}
+                    and refusal["proof"] == "no-protected-write"
+                    and refusal.get("desired_revision") is None
+                )
+            )
+        ):
+            raise store.UnresolvedEffect(
+                "The previous writer opening is unconfirmed. Reconcile its original attempt."
+            )
+    return latest
+
+
 def resume_origin(deployment, original, spec):
     identity = (original.lineage, original.epoch)
     with store.connect(deployment.directory, deployment.id, readonly=True) as db:
@@ -441,41 +507,7 @@ def resume_origin(deployment, original, spec):
             raise store.StateConflict(
                 "Reattach the current writer or reconcile its original endpoint before cold resume."
             )
-        latest = db.execute(
-            """SELECT seq,kind,detail FROM events WHERE lineage=? AND epoch=?
-            AND kind IN ('codex-writer-opening','codex-writer-admitted') ORDER BY seq DESC LIMIT 1""",
-            identity,
-        ).fetchone()
-        if latest and latest["kind"] == "codex-writer-opening":
-            opening = json.loads(latest["detail"])
-            row = db.execute(
-                """SELECT detail FROM events WHERE lineage=? AND epoch=? AND seq>?
-                AND kind='codex-writer-opening-refused' ORDER BY seq DESC LIMIT 1""",
-                (*identity, latest["seq"]),
-            ).fetchone()
-            refusal = json.loads(row["detail"]) if row else {}
-            if not (
-                refusal.get("proof") in {"no-protected-write", "verified-family-restore"}
-                and refusal.get("thread") == original.thread
-                and refusal.get("attempt") == opening.get("attempt")
-                and isinstance(opening.get("attempt"), str)
-                and type(refusal.get("selected_revision")) is int
-                and refusal["selected_revision"] == opening.get("domain_revision")
-                and (
-                    (
-                        type(refusal.get("desired_revision")) is int
-                        and refusal["desired_revision"] > refusal["selected_revision"]
-                    )
-                    or (
-                        refusal.get("preference_refusal") in {"model/list", "permissions"}
-                        and refusal["proof"] == "no-protected-write"
-                        and refusal.get("desired_revision") is None
-                    )
-                )
-            ):
-                raise store.UnresolvedEffect(
-                    "The previous writer opening is unconfirmed. Reconcile its original attempt."
-                )
+        latest = check_opening(db, identity, original.thread)
         if db.execute(
             "SELECT 1 FROM jobs WHERE lineage=? AND epoch=? AND mode='session-local' AND (state IN ('running','unknown') OR needs_inspection=1)",
             identity,

@@ -438,8 +438,12 @@ def family(native, spec, record, params, permissions, root_instructions):
     start_slot("reviewer", ro)
     reviewer = receipts[0]["child"]
     record("root-policy-attempt", {"root": root, "reviewer": reviewer})
-    native.transition(root)
-    check_policy(native, root, None, spec, permissions)
+    child_scope = permissions.child_scope or permissions
+    if permissions.child_scope:
+        native.transition(root, child_scope)
+    else:
+        native.transition(root)
+    check_policy(native, root, None, spec, child_scope)
     check_policy(native, reviewer, root, spec["slots"]["reviewer"], ro)
     turn(
         native,
@@ -456,11 +460,13 @@ def family(native, spec, record, params, permissions, root_instructions):
         and message(seen[1], "ORIGINAL_REVIEWER_CONFIRMED"),
         "same reviewer follow-up",
     )
-    check_policy(native, root, None, spec, permissions)
+    check_policy(native, root, None, spec, child_scope)
     check_policy(native, reviewer, root, spec["slots"]["reviewer"], ro)
     record("mixed-policy-confirmed", {"root": root, "reviewer": reviewer, "turn": seen[1]["id"]})
     if "copilot" in profiles:
-        start_slot("copilot", permissions)
+        start_slot("copilot", child_scope)
+    if permissions.child_scope:
+        native.transition(root)
     verify(native, root, spec, receipts, permissions)
     record("verified", {"root": root, "children": receipts})
     return root, receipts
@@ -549,6 +555,7 @@ def verify(
 ):
     readonly = RootPermissions(permissions.worktree)
     direct = children(native, root)
+    child_scope = permissions.child_scope or permissions
     expected_slots = set(spec["managed_startup_roles"])
     demand_ids = {r["child"] for r in demand}
     require(
@@ -563,7 +570,7 @@ def verify(
         slot = spec["slots"][r["slot"]]
         child = r["child"]
         reviewer = r["slot"] == "reviewer"
-        policy = readonly if reviewer else permissions
+        policy = readonly if reviewer else child_scope
         require(
             policy.original_profile(child, r["permission_profile"])
             and r["approval_policy"] == "on-request"
@@ -600,10 +607,10 @@ def verify(
         for receipt in receipts:
             child, name = receipt["child"], receipt["slot"]
             previous = original_child_policy(
-                native, child, spec["slots"][name], permissions, readonly
+                native, child, spec["slots"][name], child_scope, readonly
             )
             require(
-                previous == (readonly if name == "reviewer" else permissions),
+                previous == (readonly if name == "reviewer" else child_scope),
                 "original startup grant before network revision",
             )
 
@@ -616,7 +623,7 @@ def verify(
                 r,
                 spec["slots"].get(r["slot"], {}),
                 direct[r["child"]],
-                permissions,
+                child_scope,
                 readonly,
             ),
         )
@@ -631,19 +638,22 @@ def verify(
             if policy == readonly:
                 check_policy(native, r["child"], root, spec["slots"][r["slot"]], policy)
         # Cold children inherit the loaded parent. Restore the enrolled writable
-        # actors first, then narrow only the original root before exposing input.
-        native.transition(root)
+        # actors first, then select the root's grant before exposing input.
+        if permissions.child_scope:
+            native.transition(root, child_scope)
+        else:
+            native.transition(root)
     check_policy(
         native,
         root,
         None,
         spec,
-        permissions if receiving else selected_root or permissions,
+        child_scope if receiving else selected_root or permissions,
         select_profile=selected_root is not None,
     )
     for r in receipts:
         name = r["slot"]
-        policy = readonly if name == "reviewer" else permissions
+        policy = readonly if name == "reviewer" else child_scope
         check_policy(
             native,
             r["child"],
@@ -661,7 +671,10 @@ def verify(
             policy,
             select_profile=selected_root is not None,
         )
-    if receiving and selected_root is not None and selected_root.narrowed:
+    if receiving and (
+        permissions.child_scope or selected_root is not None and selected_root.narrowed
+    ):
+        selected_root = selected_root or permissions
         native.transition(root, selected_root)
         check_policy(native, root, None, spec, selected_root, select_profile=True)
         for row in receipts:
@@ -671,7 +684,7 @@ def verify(
                 row["child"],
                 root,
                 spec["slots"][slot],
-                readonly if slot == "reviewer" else permissions,
+                readonly if slot == "reviewer" else child_scope,
             )
         for row, policy in later:
             check_policy(native, row["child"], root, spec["slots"][row["slot"]], policy)

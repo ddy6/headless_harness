@@ -187,6 +187,17 @@ class ManagedMailbox:
                     store.connect(self.deployment.directory, self.deployment.id, readonly=True)
                 )
                 revision = domains.desired(db)["revision"]
+                access = self.connection_receipt.get("repository_access")
+                if access and access["revision"] and not self.previous:
+                    from .repository_access import selected
+
+                    if (
+                        selected(db, access["configuration"], self.alias)["revision"]
+                        != access["revision"]
+                    ):
+                        raise ManagedTransportError(
+                            "Seat repository access changed before first admission."
+                        )
             except (OSError, sqlite3.Error, ValueError, store.UnresolvedEffect) as error:
                 raise ManagedTransportError(
                     "Cannot verify team domains before native work."
@@ -265,11 +276,20 @@ class ManagedMailbox:
                 root = mail.Root(self.reservation["lineage"], self.reservation["epoch"], thread)
             if self.connection_receipt is not None:
                 requested = self.connection_receipt.get("domain_revision", 0)
+                access = self.connection_receipt.get("repository_access")
+                if access and access["revision"] and not self.previous:
+                    from .repository_access import selected
+
+                    if (
+                        selected(db, access["configuration"], self.alias)["revision"]
+                        != access["revision"]
+                    ):
+                        raise store.StateConflict("The seat access changed during first admission.")
                 if requested != domains.desired(db)["revision"]:
                     raise store.StateConflict(
                         "Team domains changed during writer admission. Reconnect."
                     )
-                if requested:
+                if requested or self.connection_receipt.get("repository_access"):
                     self.connection_receipt["domain_profiles"] = {
                         **self.transport.domain_profiles,
                         thread: ":read-only"
@@ -472,12 +492,31 @@ class ManagedMailbox:
     def disconnected(self):
         self._close_usage()
         if self.root is None:
+            stopped = getattr(self.transport, "stopped_frontend", lambda: None)()
+            if not isinstance(stopped, dict):
+                stopped = None
+            if stopped and self.connection_receipt:
+                with self.connect() as db, store.transaction(db):
+                    store.event(
+                        db,
+                        "codex-frontend-stopped",
+                        self.reservation["lineage"],
+                        self.reservation["epoch"],
+                        {
+                            "attempt": self.connection_receipt["attempt"],
+                            "build": self.connection_receipt["build"],
+                            "thread": self.previous.thread if self.previous else self.thread,
+                            "writer_pid": os.getpid(),
+                            "frontend": stopped,
+                            "opening_proof": self.transport.stopped_opening_proof(),
+                        },
+                    )
             if (
                 self.previous
-                and (self.refused_domain_revision is not None or self.preference_refusal)
                 and self.transport
+                and (self.refused_domain_revision is not None or self.preference_refusal or stopped)
             ):
-                self._record_refused_opening()
+                self._record_refused_opening(stopped)
             return
         with self.connect() as db, store.transaction(db):
             changed = db.execute(
@@ -487,10 +526,12 @@ class ManagedMailbox:
             if changed:
                 store.event(db, "managed-disconnected", self.root.lineage, self.root.epoch, {})
 
-    def _record_refused_opening(self):
+    def _record_refused_opening(self, stopped=None):
         # ExitStack has closed the transport and still holds the original lineage lock.
         proof = self.transport.stopped_opening_proof()
-        if proof is None or (self.preference_refusal and proof != "no-protected-write"):
+        if proof not in ("no-protected-write", "verified-family-restore") or (
+            self.preference_refusal and proof != "no-protected-write"
+        ):
             return
         detail = {
             "attempt": self.connection_receipt["attempt"],
@@ -499,6 +540,12 @@ class ManagedMailbox:
             "selected_revision": self.connection_receipt["domain_revision"],
             "proof": proof,
         }
+        if stopped:
+            detail.update(
+                frontend_stop=stopped,
+                build=self.connection_receipt["build"],
+                writer_pid=os.getpid(),
+            )
         if self.preference_refusal:
             detail["preference_refusal"] = self.preference_refusal
         if proof == "verified-family-restore":
@@ -513,7 +560,14 @@ class ManagedMailbox:
             )
 
     def event(self, row, stamp=None):
-        if self.root is not None and (self.connection_receipt or {}).get("domain_revision"):
+        if (
+            self.root is not None
+            and self.connection_receipt
+            and (
+                self.connection_receipt.get("domain_revision")
+                or self.connection_receipt.get("repository_access")
+            )
+        ):
             domains.observe_actor(self, row)
         if self.job_returns is not None:
             self.job_returns.observe(row)
@@ -907,6 +961,8 @@ def _run_session(
                 ):
                     raise store.StateConflict("The development permission target changed.")
                 dev_mode = grant["mode"] == "development"
+                if "repository_access" in grant:
+                    spec = {**spec, "repository_access": grant["repository_access"]}
         prior = retained = reason = None
         if previous:
             from .launch import resume_hosts
@@ -946,7 +1002,11 @@ def _run_session(
                 retained_reason=reason,
                 **(
                     {"network_domains": True}
-                    if domain_policy["domains"] and spec.get("managed_workspace_write")
+                    if (
+                        domain_policy["domains"]
+                        or (spec.get("repository_access") or {}).get("domains")
+                    )
+                    and spec.get("managed_workspace_write")
                     else {}
                 ),
             )
@@ -967,7 +1027,7 @@ def _run_session(
         permissions = RootPermissions.for_generation(
             worktree, reservation, spec, control_dirs=control_dirs, development=dev_mode
         )
-        if domain_policy["revision"]:
+        if domain_policy["revision"] or spec.get("repository_access"):
             if deployment.directory.resolve().is_relative_to(worktree):
                 raise store.StateConflict("Team network state must be outside the writer worktree.")
             if permissions.name != ":read-only":
@@ -976,6 +1036,13 @@ def _run_session(
                 permissions = permissions.with_domains(
                     domain_policy["revision"], domain_policy["domains"], prior_profiles
                 )
+        permissions = permissions.for_seat(spec.get("repository_access"))
+        if spec.get("repository_access") and previous and permissions.name != ":read-only":
+            from dataclasses import replace
+
+            if grant and "repository_access" in grant and grant.get("from", {}).get("profile"):
+                prior_profiles.add((previous.thread, grant["from"]["profile"]))
+            permissions = replace(permissions, prior_actor_profiles=tuple(prior_profiles))
         if grant and grant["to"] != permissions.binding():
             raise store.StateConflict("The authorized permission scope changed before reconnect.")
         resume_id = previous.thread if previous else None
@@ -1095,7 +1162,14 @@ def _run_session(
                 "the claim IDs. A child can only read or acknowledge its assigned claims."
             )
         attempt = {"attempt": store.new_id(), "build": build, "compatibility": compatibility}
-        attempt["domain_revision"] = domain_policy["revision"]
+        attempt.update(
+            domain_revision=domain_policy["revision"],
+            writer_pid=os.getpid(),
+            thread=previous.thread if previous else None,
+        )
+        if spec.get("repository_access"):
+            access = spec["repository_access"]
+            attempt.update(repository_access_revision=access["revision"], repository_access=access)
         if fallback:
             attempt["fallback_reason"] = fallback
         with store.connect(deployment.directory, deployment.id) as db, store.transaction(db):
@@ -1261,7 +1335,7 @@ def _run_session(
                 **({"selected_root": selected_root} if selected_root is not None else {}),
                 **(
                     {"verify_prior_revision": True}
-                    if previous and permissions.domain_revision
+                    if previous and (permissions.domain_revision or spec.get("repository_access"))
                     else {}
                 ),
             )

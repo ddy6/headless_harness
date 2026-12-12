@@ -12,6 +12,8 @@ READ_ONLY = ":read-only"
 AUTO_REVIEW = "auto_review"
 _DEV_GIT_DIRECTORIES = ("objects", "refs/heads", "logs/refs/heads")
 _DEV_GIT_FILES = ("index", "index.lock", "COMMIT_EDITMSG", "HEAD.lock", "logs/HEAD")
+_SYNC_DIRECTORIES = ("refs/remotes", "logs/refs/remotes")
+_SYNC_FILES = ("HEAD", "FETCH_HEAD", "FETCH_HEAD.lock", "ORIG_HEAD", "ORIG_HEAD.lock")
 _UNSAFE_DEVELOPMENT_PATH = "Managed development needs a private standalone Git checkout and scratch"
 
 
@@ -50,17 +52,22 @@ def _physical_node(path, *, directory, required=True, private=False):
     return True
 
 
-def _validate_development(worktree, scratch, control_dirs):
+def validate_git_layout(worktree, *, sync=False):
+    _validate_development(worktree, None, (), sync=sync)
+
+
+def _validate_development(worktree, scratch, control_dirs, *, sync=False):
     from .discovery import _git, discover
 
     git = worktree / ".git"
     try:
         if not worktree.is_absolute() or worktree.resolve(strict=True) != worktree:
             raise ValueError(_UNSAFE_DEVELOPMENT_PATH)
-        for directory in (worktree, git, scratch.parent, scratch):
-            _physical_node(
-                directory, directory=True, private=directory in (scratch, scratch.parent)
-            )
+        for directory in (worktree, git):
+            _physical_node(directory, directory=True)
+        if scratch is not None:
+            for directory in (scratch.parent, scratch):
+                _physical_node(directory, directory=True, private=True)
         repo = discover(worktree)
         if repo.worktree != worktree or repo.common_dir != git or repo.worktrees != (worktree,):
             raise ValueError(_UNSAFE_DEVELOPMENT_PATH)
@@ -69,7 +76,9 @@ def _validate_development(worktree, scratch, control_dirs):
         if _git(worktree, "config", "--get", "core.hooksPath", allowed=(0, 1)).returncode == 0:
             raise ValueError("Managed development requires Git's checkout-local hooks directory")
 
-        git_writes = tuple(git / path for path in (*_DEV_GIT_DIRECTORIES, *_DEV_GIT_FILES))
+        directories = _DEV_GIT_DIRECTORIES + (_SYNC_DIRECTORIES if sync else ())
+        files = _DEV_GIT_FILES + (_SYNC_FILES if sync else ())
+        git_writes = tuple(git / path for path in (*directories, *files))
         for control in control_dirs:
             # The repository's expected common directory is protected as a whole with the
             # explicit transaction paths below. No other runtime control can overlap them.
@@ -87,9 +96,9 @@ def _validate_development(worktree, scratch, control_dirs):
         for name in ("commondir", "objects/info/alternates", "objects/info/http-alternates"):
             if os.path.lexists(git / name):
                 raise ValueError(_UNSAFE_DEVELOPMENT_PATH)
-        for name in _DEV_GIT_FILES:
+        for name in files:
             _physical_node(git / name, directory=False, required=False)
-        for name in _DEV_GIT_DIRECTORIES:
+        for name in directories:
             tree = git / name
             if not _physical_node(tree, directory=True, required=False):
                 continue
@@ -164,6 +173,9 @@ class RootPermissions:
     base_name: str | None = None
     prior_actor_profiles: tuple[tuple[str, str], ...] = ()
 
+    git_sync: bool = False
+    child_scope: "RootPermissions | None" = None
+
     def read_only_root(self):
         if self.name == READ_ONLY or self.narrowed:
             return self
@@ -200,12 +212,31 @@ class RootPermissions:
             prior_actor_profiles=tuple(prior),
         )
 
+    def for_seat(self, access):
+        if not access or self.name == READ_ONLY:
+            return self
+        sync = access["mode"] == "git-sync" and self.development
+        names = tuple(sorted(set(self.domain_names) | set(access["domains"])))
+        if not sync and names == tuple(sorted(self.domain_names)):
+            return self
+        if sync:
+            _validate_development(self.worktree, self.scratch, self.control_dirs, sync=True)
+        suffix = "_seat_" + str(access["revision"])
+        return replace(
+            self,
+            name=self.name + suffix,
+            base_name=(self.base_name or self.name) + suffix,
+            git_sync=sync,
+            domain_names=names,
+            child_scope=self,
+        )
+
     def original_profile(self, actor, name):
-        if name == self.name:
+        if name == self.name or (actor, name) in self.prior_actor_profiles:
             return True
         if self.base_name is None:
             return False
-        return name == self.base_name or (actor, name) in self.prior_actor_profiles
+        return name == self.base_name
 
     @property
     def scratch(self):
@@ -287,6 +318,8 @@ class RootPermissions:
         files.update(
             {str(git / name): "write" for name in (*_DEV_GIT_DIRECTORIES, *_DEV_GIT_FILES)}
         )
+        if self.git_sync:
+            files.update({str(git / name): "write" for name in (*_SYNC_DIRECTORIES, *_SYNC_FILES)})
         files[str(git / "objects" / "info")] = "read"
         files.update({str(scratch.parent): "read", str(scratch): "write"})
         profile["network"] = {
@@ -399,6 +432,8 @@ class RootPermissions:
     def _matches_development_start(self, result, sandbox, roots):
         git = self.worktree / ".git"
         writable = {str(git / name) for name in (*_DEV_GIT_DIRECTORIES, *_DEV_GIT_FILES)}
+        if self.git_sync:
+            writable.update(str(git / name) for name in (*_SYNC_DIRECTORIES, *_SYNC_FILES))
         writable.add(str(self.scratch))
         return (
             result.get("runtimeWorkspaceRoots") == [str(self.worktree)]
