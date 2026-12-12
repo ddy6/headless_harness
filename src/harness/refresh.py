@@ -210,6 +210,9 @@ def capture(db, proof):
 
 
 def settled(db, proof, pin, controllers=()):
+    from . import lanes
+
+    lanes.refresh_guard(db, proof["generation"][0])
     resources = pin["resources"]
     for k in ("waits", "claims", "unknown_effects"):
         if resources[k]:

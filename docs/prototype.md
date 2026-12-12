@@ -38,9 +38,58 @@ In a **second terminal**, use the same installed CLI, configured worktree and st
 
 The prototype supports operator-owned launches, role and team configuration, and backup and recovery. A successful launch keeps a reservation with unverified native binding. Closing a terminal can leave that seat occupied. Operator-only deployments use manual return to the original terminal for session-local jobs. Authenticated peer mail, automatic wake and transfer of running jobs require host capabilities that remain unqualified. The optional MCP server exposes read-only deployment summaries. [Operations and recovery](recovery.md) · [MCP setup](../README.md#inspect-a-deployment-with-mcp)
 
-The development mail adapter commits each message to the inbox before it attempts a direct notice. With a verified channel, an active root can receive a reference in its current turn and choose when to respond. After a turn ends, a reference can start a new turn. If the operator starts work first, the reference may join that active turn. A delivery receipt acknowledges input. The recipient claims the stored message to read and handle it. If direct delivery is unavailable or uncertain, the inbox retains the same item. A pending job return takes priority. The operator launch reports its binding and return modes through `harness status SEAT`.
+See [independent coordination](coordination.md) for lane owners and integration gates. The managed mail adapter commits each message before attempting a notice. A busy root can read the pending item at its next work boundary. An idle root can receive a native reference once. If the operator starts work first, the reference may join that active turn. A delivery receipt acknowledges input. The recipient claims the stored message to read and handle it. If direct delivery is unavailable or uncertain, the inbox retains the same item. A pending job return takes priority. The operator launch reports its binding and return modes through `harness status SEAT`.
 
 ### Managed root mail in the development CLI
+
+An operator can record a directional grant between two managed roots in
+different registered repositories on the same installation. From each
+worktree, use `harness status SEAT --json` to obtain its deployment ID and
+the seat's lineage ID and epoch. In the sending team's worktree, run:
+
+```sh
+harness peers link --source-lineage "$sender" --source-epoch "$sender_epoch" \
+  --target-deployment "$other_team" --target-lineage "$recipient" --target-epoch "$recipient_epoch"
+harness peers links
+```
+
+Use `harness peers unlink "$link_id"` from either endpoint's worktree to
+revoke that grant. The link identifies the two original generations even
+when both seats have the same alias. Create a separate grant in the other
+direction to enable replies.
+
+In an enrolled root, use `harness_mail` to send over a grant. Supply a
+stable request ID so repeating the call returns the same envelope:
+
+```json
+{"action":"send","to":"link:<grant UUID>","id":"review-001","body":"Ready for slice review."}
+```
+
+The receiving root uses `list` to find its `peer:<UUID>` reference, `pickup`
+to read the body, and `ack` with the returned `peer-claim:<UUID>`. To reply,
+send through the reverse link with `reply_to` set to the original envelope
+reference. The operator can revoke a grant while a peer is offline.
+Revocation ends access to outstanding bodies. Recreating a grant gives it
+a new identity.
+
+Each team runs its own managed terminal. The sending team commits the
+message, then signals the receiving terminal with its ID. The receiving
+writer keeps busy mail in the inbox or starts a turn for an idle root. An open
+job return takes priority. After a disconnect, resume the same root and
+check its inbox. The operator can inspect incoming envelope metadata with
+`harness inbox list SEAT --json`. Acknowledgment releases the retained
+body and preserves the receipt.
+
+An uncertain notice remains available for manual inbox pickup. Harness
+records the native attempt once. An unresolved submission on the current
+generation holds new automatic job returns across reconnects. If the original
+result cannot be settled, inspect any session-local job before closing the
+terminal. A verified cold resume binds a new writer endpoint and preserves
+the old notice history.
+
+The installation keeps cross-team grants and envelopes together in its
+private state directory. Per-deployment backups cover the individual
+deployment and exclude this shared store.
 
 See the [Codex 0.174.0 managed host report](compatibility/codex-0.174.0-macos.md) for the tested operations.
 

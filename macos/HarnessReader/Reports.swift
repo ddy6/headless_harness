@@ -30,7 +30,12 @@ struct Seat: Decodable, Identifiable {
     }
     var startup_slots: [String: StartupSlot]? = nil
     var family: Preferences? = nil
+    var coordination: Preferences? = nil
     var startupSummary: String {
+        let owners = coordination.map { " · " + $0.summary } ?? ""
+        return slotSummary + owners
+    }
+    private var slotSummary: String {
         guard let slots = startup_slots else { return "Readiness unavailable" }
         if slots.isEmpty { return "No required startup slots" }
         return slots.sorted { $0.key < $1.key }.map { name, slot in

@@ -104,13 +104,34 @@ class ManagedReturn:
 
     @classmethod
     def prepare(
-        cls, connect, sessions, transport, *, root, child, turn, handle, due, clock, cutoff=None
+        cls,
+        connect,
+        sessions,
+        transport,
+        *,
+        root,
+        child,
+        turn,
+        handle,
+        due,
+        clock,
+        cutoff=None,
+        deployment=None,
+        continuation=None,
     ):
         result = sessions.running(transport, root.thread, turn, handle)
         with connect() as db:
             endpoint = _endpoint(db, root)
             if not transport.admitted_turn(root.thread, turn):
                 raise store.StateConflict("Original parent turn ended during WAIT preparation.")
+            if deployment is not None:
+                from . import peer_notice
+
+                attempt = peer_notice.unsettled(deployment, root, endpoint)
+                if attempt is not None:
+                    raise store.UnresolvedEffect(
+                        f"Cross-team notice {attempt} has no settled delivery result for this parent."
+                    )
             packet = waits.prepare(
                 db,
                 root,
@@ -120,6 +141,7 @@ class ManagedReturn:
                 boot=clock.boot_id,
                 deadline=due,
                 expires=cutoff,
+                continuation=continuation,
             )
             return cls(root, child, turn, endpoint, transport, packet)
 
@@ -249,6 +271,7 @@ TOOL_SPEC = {
     "name": TOOL,
     "description": (
         "For a running shell returned by this root, prepare with its handle and due_in_seconds. "
+        "For an enrolled lane producer include lane and use 120, 300 then 600 seconds, reconciling each return first. "
         "Send the resulting cycle once to the named reviewer using direct native followup_task and end the turn. "
         "Only the assigned owner may call due after its assigned time. Withdraw ends automatic eligibility. "
         "When an explicit sibling is available and due returns parent-busy without a push, the reviewer may offer once, "
@@ -266,6 +289,7 @@ TOOL_SPEC = {
             "handle": {"type": "string"},
             "cycle": {"type": "string"},
             "status": {"type": "string", "enum": ["running", "completed", "failed", "cancelled"]},
+            "lane": {"type": "string"},
             "due_in_seconds": {"type": "integer", "minimum": 0},
             "latest_dispatch_in_seconds": {"type": "integer", "minimum": 0},
         },
@@ -334,7 +358,8 @@ class WaitEnrollment:
         if (
             not isinstance(args, dict)
             or args.get("action") != "prepare"
-            or set(args) - {"action", "handle", "due_in_seconds", "latest_dispatch_in_seconds"}
+            or set(args)
+            - {"action", "handle", "due_in_seconds", "latest_dispatch_in_seconds", "lane"}
         ):
             raise ValueError("Invalid original-job assignment.")
         delay, cutoff = args.get("due_in_seconds"), args.get("latest_dispatch_in_seconds")
@@ -435,9 +460,47 @@ class WaitEnrollment:
         def after(seconds):
             return clock.monotonic_ns + seconds * return_clock.SECOND_NS
 
+        continuation = None
+        if "lane" in args:
+            from . import lanes
+
+            lanes.require(
+                policy and isinstance(args.get("handle"), str),
+                "An enrolled family and original handle are required.",
+            )
+            lane = lanes.token(args["lane"])
+            with box.connect() as db:
+                s = lanes.load(db)
+                seat = mail._actor(db, root)["alias"]
+                lanes.require(s and lane in s["cursors"], "Unknown coordination lane.")
+                chain = s["cursors"][lane].get("cycles", {}).get(seat, [])
+                if chain:
+                    prior = waits._bound(db, root, chain[-1]["cycle"])
+                    if (
+                        prior["job"] == args["handle"]
+                        and prior["phase"] == "closed"
+                        and json.loads(prior["inspection"] or "{}").get("turn") == turn
+                    ):
+                        import copy
+
+                        sessions = copy.copy(self.sessions)
+                        sessions.items = {args["handle"]: chain[-1]["item"]}
+                    else:
+                        raise store.StateConflict("Reconcile the original running handle.")
+                else:
+                    sessions = self.sessions
+                continuation = dict(
+                    lane=lane,
+                    turn=turn,
+                    item=sessions.items.get(args["handle"]),
+                    delay=delay,
+                    cutoff=cutoff,
+                )
+        else:
+            sessions = self.sessions
         self.grant = ManagedReturn.prepare(
             box.connect,
-            self.sessions,
+            sessions,
             box.transport,
             root=root,
             child=child,
@@ -446,6 +509,8 @@ class WaitEnrollment:
             due=after(delay),
             clock=clock,
             cutoff=after(cutoff) if cutoff is not None else None,
+            deployment=box.deployment,
+            continuation=continuation,
         )
         self.reviewer = reviewer
         self.communicator = communicator

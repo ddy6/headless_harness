@@ -28,6 +28,7 @@ WRITABLE_HANDLER_LIMIT = (
 )
 _FIELDS = {
     "list": (set(), set()),
+    "coordinate": ({"body"}, set()),
     "send": ({"to", "body", "id"}, {"kind", "reply_to"}),
     "claim": ({"id"}, set()),
     "pickup": ({"id"}, set()),
@@ -41,7 +42,9 @@ TOOL_SPEC = {
     "description": (
         "Use your root's durable peer mailbox. Send text with to, body and a stable unique id. "
         "Use pickup with an id to claim and read its body in one call. Ack its claim_id after handling. "
-        "A reply uses send with reply_to set to the original message id."
+        "A reply uses send with reply_to set to the original message id. "
+        "Use link:<grant UUID> for linked teams or seat:<alias> for explicit logical mail. "
+        'For enrolled lanes use coordinate with a JSON body, starting with {"op":"status"}.'
     ),
     "inputSchema": {
         "type": "object",
@@ -157,6 +160,7 @@ class ManagedMailbox:
         self.root = None
         self.thread = None
         self.active_turn = None
+        self.peer_notice_deferred = False
         self.turn_started = None
         self.usage = None
         self._resume_usage = None
@@ -397,6 +401,11 @@ class ManagedMailbox:
                 self.job_returns.sessions.admitted(turn)
             self.active_turn = turn
             self.turn_started = time.monotonic()
+            if first and self.previous is not None:
+                from . import peer_links
+
+                if peer_links.configured(self.deployment):
+                    signal_endpoint(self.endpoint, "@peer-mail")
             if self.usage is not None:
                 try:
                     stamp = None if first else self.transport.usage_turn_stamp(thread, turn)
@@ -621,6 +630,8 @@ class ManagedMailbox:
                     return
                 self.active_turn = None
                 self.turn_started = None
+                if self.peer_notice_deferred:
+                    signal_endpoint(self.endpoint, "@peer-mail")
                 if self.usage is not None and stamp is not False:
                     try:
                         self.usage.turn_completed(turn["id"], stamp=stamp, timed=stamp is not None)
@@ -686,6 +697,49 @@ class ManagedMailbox:
 
     def operate(self, root, args):
         action = _arguments(args)
+        if action == "coordinate":
+            from . import lanes
+
+            try:
+                context = self._peer_context(root)
+                request = json.loads(args["body"])
+                if isinstance(request, dict) and request.get("op") == "delegate":
+                    return lanes.prepare_delegate(self, root, request)
+                return lanes.operate(*context, request)
+            except (OSError, KeyError, TypeError, OverflowError, sqlite3.Error):
+                raise store.StateConflict(
+                    "Check coordination scope, authentication and original receipts before proceeding."
+                ) from None
+        if action == "list":
+            with self.connect() as db, store.transaction(db):
+                mail._actor(db, root)
+                local = mail.inbox(db, self.alias)
+            from . import peer_links
+
+            if not peer_links.configured(self.deployment):
+                return local
+            from . import peer_mail
+
+            external = peer_mail.inbox(*self._peer_context(root))
+            return sorted(local + external, key=lambda item: item["created"], reverse=True)[:100]
+        if action == "send" and args["to"].startswith("link:"):
+            from . import peer_mail
+
+            return peer_mail.publish(
+                *self._peer_context(root),
+                args["to"].removeprefix("link:"),
+                message_id=args["id"],
+                body=args["body"],
+                kind=args.get("kind", "message"),
+                reply_to=args.get("reply_to"),
+                signal=signal_endpoint,
+            )
+        if (action in {"claim", "pickup"} and args["id"].startswith("peer:")) or (
+            action in {"read", "ack"} and args["claim_id"].startswith("peer-claim:")
+        ):
+            from . import peer_mail
+
+            return peer_mail.operate(*self._peer_context(root), args)
         with self.connect() as db:
             if action == "checkpoint":
                 if not self.spec.get("managed_mail_handlers") or self.turn_started is None:
@@ -705,7 +759,9 @@ class ManagedMailbox:
                     db,
                     self.deployment.directory,
                     root,
-                    to=args["to"],
+                    to=args["to"]
+                    if args["to"].startswith(("seat:", "generation:"))
+                    else "generation:" + args["to"],
                     kind=args.get("kind", "message"),
                     body=args["body"],
                     message_id=args["id"],
@@ -713,10 +769,6 @@ class ManagedMailbox:
                 )
                 _signal(db, result)
                 return result
-            if action == "list":
-                with store.transaction(db):
-                    mail._actor(db, root)
-                    return mail.inbox(db, self.alias)
             if action in {"claim", "pickup"}:
                 claim = mail.claim(
                     db,
@@ -747,6 +799,14 @@ class ManagedMailbox:
                 disposition=args.get("disposition", "handled"),
             )
 
+    def _peer_context(self, root):
+        from . import discovery, peer_links
+
+        repo = discovery.discover(self.worktree)
+        if discovery.deployment_for(repo) != self.deployment:
+            raise store.StateConflict("This worktree no longer belongs to the calling deployment.")
+        return repo, peer_links.Actor(root.lineage, root.epoch, root.thread, self.endpoint)
+
     def child_tool(self, params, participant):
         from .managed_delegation import binding, child_guard
 
@@ -770,6 +830,14 @@ class ManagedMailbox:
                 raise ActorUnavailable("The child is outside this managed mailbox.")
             args = params.get("arguments")
             action = _arguments(args)
+            if action == "send":
+                from . import lanes
+
+                result = lanes.delegated(self, root, participant, args)
+                return {
+                    "success": True,
+                    "contentItems": [{"type": "inputText", "text": store.encoded(result)}],
+                }
             if action not in ("read", "ack"):
                 raise ActorUnavailable(
                     "This child can read or acknowledge its own assigned claims."
@@ -822,6 +890,29 @@ class ManagedMailbox:
             return
         with self.lock:
             root, turn = self.root, self.active_turn
+        if root is not None and (message_id.startswith("peer:") or message_id == "@peer-mail"):
+            from . import peer_notice
+
+            repo, actor = self._peer_context(root)
+            scan = message_id == "@peer-mail"
+            candidates = peer_notice.pending(self.deployment, actor) if scan else (message_id,)
+            for candidate in candidates:
+                try:
+                    result = peer_notice.receive(
+                        repo, actor, candidate, turn, self.request_notice, inbox_first=True
+                    )
+                except (ValueError, OSError, store.UnresolvedEffect, sqlite3.Error):
+                    if scan:
+                        continue  # A stale source must not hide a different sender.
+                    raise
+                if result.reservation is not None or result.outcome == dispatch.NoticeOutcome.HELD:
+                    with self.lock:
+                        self.peer_notice_deferred = True
+                    return
+            if scan:
+                with self.lock:
+                    self.peer_notice_deferred = False
+            return
         if root is None or not mail.TOKEN.fullmatch(message_id):
             return
         with self.connect() as db:
@@ -837,9 +928,7 @@ class ManagedMailbox:
         state = dispatch.EndpointState.BUSY if turn is not None else dispatch.EndpointState.IDLE
         endpoint = dispatch.NoticeEndpoint(root.thread, root.epoch, state, turn)
         channel = dispatch.PeerChannel(endpoint, self.request_notice)
-        mail.attempt_notice(
-            self.connect, origin, message_id, endpoint, sender=channel.send, steer=channel.send
-        )
+        mail.attempt_notice(self.connect, origin, message_id, endpoint, sender=channel.send)
 
     def request_notice(self, method, params):
         from .managed_transport import ManagedRPCError

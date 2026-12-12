@@ -474,6 +474,8 @@ def describe(view):
                 or f"harness team {'resume' if action in ('reattach', 'resume') else 'launch'} {label}"
             )
         )
+    if lanes := view.get("seat", {}).get("coordination"):
+        lines.append(lanes["summary"])
     if family := view.get("seat", {}).get("family"):
         lines.append(family["summary"])
     return "\n".join(lines)

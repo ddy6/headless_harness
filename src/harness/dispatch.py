@@ -265,7 +265,12 @@ class PeerChannel:
             # If the operator has since started work, the same peer reference may
             # join that turn. This path cannot serve a WAIT or attest a new turn.
             result = self.request("turn/start", params)
-            turn = result.get("turn", {}).get("id")
+            received = result.get("turn", {})
+            if received.get("status") not in (None, "inProgress", "completed") or received.get(
+                "error"
+            ):
+                return NoticeReceipt(NoticeOutcome.AMBIGUOUS)
+            turn = received.get("id")
         if not isinstance(turn, str) or not turn or len(turn) > 256:
             return NoticeReceipt(NoticeOutcome.AMBIGUOUS)
         return NoticeReceipt(NoticeOutcome.DELIVERED, turn)
@@ -337,5 +342,11 @@ def notify_once(
     except Exception:
         return NoticeResult(NoticeOutcome.AMBIGUOUS, reservation)
     if not isinstance(receipt, NoticeReceipt) or receipt.outcome not in _ADAPTER_OUTCOMES:
+        return NoticeResult(NoticeOutcome.AMBIGUOUS, reservation)
+    if receipt.outcome == NoticeOutcome.DELIVERED and (
+        not isinstance(receipt.receipt_id, str)
+        or not receipt.receipt_id.strip()
+        or len(receipt.receipt_id) > 256
+    ):
         return NoticeResult(NoticeOutcome.AMBIGUOUS, reservation)
     return NoticeResult(receipt.outcome, reservation, receipt)

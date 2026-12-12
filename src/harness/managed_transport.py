@@ -2668,10 +2668,16 @@ class ManagedTransport:
         ):
             return None
         if params.get("tool") == _CHILD_MAIL:
-            if args.get("action") not in ("read", "ack") or not _identifier(args.get("claim_id")):
+            if args.get("action") == "send":
+                if set(args) != {"action", "id", "to", "body"}:
+                    return None
+            elif args.get("action") not in ("read", "ack") or not _identifier(args.get("claim_id")):
                 return None
-            fields = {"action", "claim_id"} | (
-                {"disposition"} if args["action"] == "ack" else set()
+            fields = (
+                {"action", "id", "to", "body"}
+                if args.get("action") == "send"
+                else {"action", "claim_id"}
+                | ({"disposition"} if args["action"] == "ack" else set())
             )
             if args.keys() - fields or any(not isinstance(value, str) for value in args.values()):
                 return None

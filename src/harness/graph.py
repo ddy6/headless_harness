@@ -472,6 +472,10 @@ def _plan_lock(directory, expected_revision, *, readonly):
             with store.read_locked_ledger(path) as ledger:
                 if ledger is not None:
                     refresh.guard_first_plan(ledger)
+                    if ledger.execute(
+                        "SELECT 1 FROM sqlite_master WHERE name='coordination'"
+                    ).fetchone():
+                        raise GraphConflict("This deployment is enrolled in independent lanes.")
         yield
 
 

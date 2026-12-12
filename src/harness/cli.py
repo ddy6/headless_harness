@@ -270,10 +270,26 @@ def parser(*, status_only: bool = False) -> argparse.ArgumentParser:
     compact.add_argument("--apply", action="store_true")
     compact.add_argument("--grace-days", type=int, default=30)
     output_flag(compact)
+    from . import lanes
+
+    lanes.register(commands, output_flag)
     peers = commands.add_parser("peers", help="inspect registered peers and directional routes")
     peers.add_argument("--from", dest="source", help="show routes from a specific seat")
     peers.add_argument("--to", dest="target", help="inspect a recorded route with --from")
     output_flag(peers)
+    peer_commands = peers.add_subparsers(dest="action")
+    link = peer_commands.add_parser("link", help="grant one direction between two managed teams")
+    link.add_argument("--source-lineage", required=True)
+    link.add_argument("--source-epoch", required=True, type=int)
+    link.add_argument("--target-deployment", required=True)
+    link.add_argument("--target-lineage", required=True)
+    link.add_argument("--target-epoch", required=True, type=int)
+    output_flag(link)
+    links = peer_commands.add_parser("links", help="inspect this deployment's cross-team grants")
+    output_flag(links)
+    unlink = peer_commands.add_parser("unlink", help="revoke an exact cross-team grant")
+    unlink.add_argument("link_id")
+    output_flag(unlink)
     send = (
         commands.add_parser("mail", help="publish authenticated peer work")
         .add_subparsers(dest="action", required=True)
@@ -520,6 +536,29 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
         actor = require_actor() if native is None else native.actor()
     repo = discover(Path.cwd())
     project = repo.worktree
+    if args.command == "lanes":
+        from . import lanes
+
+        return lanes.dispatch(repo, args)
+    if args.command == "peers" and args.action:
+        from . import peer_links
+
+        if args.source is not None:
+            raise ValueError("Use --from only when listing seats within this team.")
+        if args.action == "links":
+            return {"links": peer_links.list_links(repo)}
+        if args.action == "unlink":
+            return {"link": peer_links.remove(repo, args.link_id)}
+        return {
+            "link": peer_links.create(
+                repo,
+                source_lineage=args.source_lineage,
+                source_epoch=args.source_epoch,
+                target_deployment=args.target_deployment,
+                target_lineage=args.target_lineage,
+                target_epoch=args.target_epoch,
+            )
+        }
     if args.command == "root" and (
         args.action in {"show", "archive", "unarchive"}
         or (args.action == "list" and (args.retired or args.archived))
@@ -654,7 +693,23 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
                     db.execute("BEGIN")
                     return {"result": mail.inspect_route(db, args.source, args.target)}
                 return {"peers": mail.peers(db, args.source)}
-            return {"messages": mail.inbox(db, args.alias, limit=args.limit)}
+            messages = mail.inbox(db, args.alias, limit=args.limit)
+            from . import peer_links
+
+            if peer_links.configured(deploy):
+                from . import peer_mail
+
+                lineage = None
+                if args.alias:
+                    target = db.execute(
+                        "SELECT id FROM lineages WHERE alias=? AND retired=0", (args.alias,)
+                    ).fetchone()
+                    if target is None:
+                        return {"messages": messages}
+                    lineage = target["id"]
+                external = peer_mail.operator_metadata(deploy, lineage=lineage, limit=args.limit)
+                messages = sorted(messages + external, key=lambda row: row["created"], reverse=True)
+            return {"messages": messages[: args.limit]}
     if args.command in {"child", "template", "route"} or (
         args.command in {"root", "role"} and args.action != "list"
     ):
@@ -1055,6 +1110,18 @@ def render(payload: dict, machine: bool) -> None:
         print(f"{item['kind']} {item['id']} ({item['state']}): {item['next_action']}", file=stream)
     if "result" in payload:
         print(json.dumps(payload["result"], sort_keys=True), file=stream)
+    if "link" in payload or "links" in payload:
+        links = payload["links"] if "links" in payload else [payload["link"]]
+        if not links:
+            print("No cross-team grants.", file=stream)
+        for link in links:
+            source, target = link["source"], link["target"]
+            print(
+                f"{link['id']}  {link['status']}  "
+                f"{source['deployment']}/{source['lineage']}@{source['epoch']} -> "
+                f"{target['deployment']}/{target['lineage']}@{target['epoch']}",
+                file=stream,
+            )
     for group in ("jobs", "history"):
         if group in payload:
             if not payload[group]:

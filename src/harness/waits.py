@@ -46,7 +46,19 @@ def _has_duty(db, child, duty):
     )
 
 
-def prepare(db, root, child, result, *, clock, boot, deadline, expires=None, cycle_id=None):
+def prepare(
+    db,
+    root,
+    child,
+    result,
+    *,
+    clock,
+    boot,
+    deadline,
+    expires=None,
+    cycle_id=None,
+    continuation=None,
+):
     """Prepare one native assignment. A missing cutoff leaves eligibility tied to cycle state."""
     if (
         result.parent != root.thread
@@ -107,6 +119,10 @@ def prepare(db, root, child, result, *, clock, boot, deadline, expires=None, cyc
             raise store.StateConflict(
                 "This cycle or parent already has a reserved WAIT."
             ) from error
+        if continuation is not None:
+            from . import lanes
+
+            lanes.continuation(db, root, cycle=cycle_id, **continuation)
         store.event(db, "wait-prepared", root.lineage, root.epoch, {"cycle": cycle_id})
         return packet(db, cycle_id)
 

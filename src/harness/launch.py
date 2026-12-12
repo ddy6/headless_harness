@@ -512,6 +512,7 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
     held = []
     settings = {}
     families = {}
+    coordination = {}
     startup_issues = {}
     writer_builds = {}
     observed_children = {}
@@ -530,8 +531,9 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
                 for r in db.execute("SELECT * FROM observed_settings")
             }
             rows = {r["alias"]: r for r in store.seats(db)}
-            from . import family
+            from . import family, lanes
 
+            coordination = lanes.views(db)
             for row in rows.values():
                 if (row["spec"] or {}).get("family"):
                     families[row["alias"]] = family.view(db, row["lineage"], row["epoch"])
@@ -587,6 +589,7 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
                 "SELECT lineage,COUNT(*) AS n FROM effects WHERE status='unknown' GROUP BY lineage"
             ):
                 uncertain[effect["lineage"]] = effect["n"]
+        lanes.include_batches(deploy, coordination)
     roots = {}
     aliases = compiled["roots"].keys() | rows.keys()
     if seat is not None and seat not in aliases:
@@ -615,6 +618,11 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
                 "The seat remains held. Inspect the original terminal."
             )
         roots[alias] = {
+            **(
+                {"coordination": coordination[current["lineage"]]}
+                if current and current["lineage"] in coordination
+                else {}
+            ),
             **({"family": families[alias]} if alias in families else {}),
             "graph_enrollment": requested.get("graph_enrollment"),
             "provider": requested.get("provider", "codex"),

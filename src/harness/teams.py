@@ -158,8 +158,9 @@ def _registered(state, row, *, archived, installed_build):
         )
         with store.connect(dep.directory, deployment, readonly=True) as db:
             ledger = db.execute(_ROSTER).fetchall()
-            from . import family
+            from . import family, lanes
 
+            coordination = lanes.views(db)
             families = {
                 r["lineage"]: family.view(db, r["lineage"], r["epoch"])
                 for r in ledger
@@ -181,6 +182,7 @@ def _registered(state, row, *, archived, installed_build):
                 for r in ledger
                 if statuses[r["lineage"]] == "connected" and r["provider"] == "codex"
             }
+        lanes.include_batches(dep, coordination)
         seats = []
         live_aliases = set()
         for item in ledger:
@@ -188,6 +190,8 @@ def _registered(state, row, *, archived, installed_build):
             if not item["retired"]:
                 live_aliases.add(item["alias"])
                 identity = {key: item[key] for key in ("lineage", "epoch", "role")}
+                if item["lineage"] in coordination:
+                    identity["coordination"] = coordination[item["lineage"]]
                 if families.get(item["lineage"]):
                     identity["family"] = families[item["lineage"]]
                 if item["slots"] is not None:

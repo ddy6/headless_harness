@@ -191,27 +191,56 @@ def _summary(row):
     }
 
 
+def notice_blocked(db, recipient):
+    return bool(
+        waits.open_for(db, recipient)
+        or db.execute(
+            """SELECT 1 FROM jobs WHERE lineage=? AND (state IN ('running','unknown') OR needs_inspection=1)
+        UNION ALL SELECT 1 FROM effects WHERE lineage=? AND status='unknown' LIMIT 1""",
+            (recipient.lineage, recipient.lineage),
+        ).fetchone()
+    )
+
+
 def publish(
-    db, directory, root, *, to, kind, body, message_id=None, reply_to=None, expires=None, now=None
+    db,
+    directory,
+    root,
+    *,
+    to,
+    kind,
+    body,
+    message_id=None,
+    reply_to=None,
+    expires=None,
+    now=None,
+    _inside=False,
 ):
+    from contextlib import nullcontext
+
+    address = to
+    if isinstance(to, str) and to.startswith(("generation:", "seat:")):
+        to = to.split(":", 1)[1]
     now = time.time() if now is None else now
     message_id = store.new_id() if message_id is None else message_id
     if not all(isinstance(v, str) and TOKEN.fullmatch(v) for v in (message_id, kind, to)):
         raise ValueError("Invalid message ID, recipient or kind.")
+    if not _inside and kind in ("lane-request", "lane-result", "delegated"):
+        raise store.StateConflict("Reserved coordination message kind.")
     if expires is not None and not math.isfinite(expires):
         raise ValueError("Invalid expiry.")
     raw = store.encoded(body).encode()
     if len(raw) > PAYLOAD_LIMIT:
         raise ValueError("Message exceeds the private payload limit.")
     digest = hashlib.sha256(raw).hexdigest()
-    with store.transaction(db):
+    with nullcontext() if _inside else store.transaction(db):
         source = _actor(db, root)
         prior = db.execute("SELECT * FROM messages WHERE id=?", (message_id,)).fetchone()
         if prior:
             identity = ("sender", "address", "kind", "digest", "reply_to", "expires")
             if tuple(prior[k] for k in identity) != (
                 root.lineage,
-                to,
+                address,
                 kind,
                 digest,
                 reply_to,
@@ -221,6 +250,10 @@ def publish(
             return _summary(prior)
         if reply_to:
             request = _message(db, reply_to)
+            if request["kind"] == "lane-request" and not _inside:
+                raise store.StateConflict("Return lane decisions through the coordinator pass.")
+            if db.execute("SELECT 1 FROM messages WHERE reply_to=?", (reply_to,)).fetchone():
+                raise store.StateConflict("The original request already consumed its reply.")
             target = _lookup(db, request["sender"], parked=True)
             if to not in (target["alias"], target["id"]):
                 raise store.StateConflict("Reply does not address the immutable request sender.")
@@ -232,7 +265,10 @@ def publish(
             original = db.execute("SELECT * FROM claims WHERE message=?", (reply_to,)).fetchone()
             if (original["parent"], original["epoch"]) != (root.thread, root.epoch):
                 raise store.StateConflict("Reconcile the predecessor claim before replying.")
-            if request["status"] == "claimed" and (
+            if (
+                request["status"] == "claimed"
+                or request["address"].startswith(("generation:", "seat:"))
+            ) and (
                 original["sender_parent"],
                 original["sender_epoch"],
             ) != (target["native_thread"], target["epoch"]):
@@ -268,7 +304,7 @@ def publish(
                 root.epoch,
                 target["id"],
                 target["epoch"],
-                to,
+                address,
                 kind,
                 reply_to,
                 digest,
@@ -278,7 +314,18 @@ def publish(
                 expires,
             ),
         )
-        store.event(db, "mail-published", root.lineage, root.epoch, {"id": message_id})
+        store.event(
+            db,
+            "mail-published",
+            root.lineage,
+            root.epoch,
+            {
+                "id": message_id,
+                "address": address,
+                "recipient": target["id"],
+                "epoch": target["epoch"],
+            },
+        )
         return _summary(_message(db, message_id))
 
 
@@ -313,6 +360,24 @@ def _eligible(db, row, now):
         source, target = _lookup(db, row["sender"]), _lookup(db, row["recipient"])
     except store.StateConflict:
         return None
+    if row["address"].startswith(("generation:", "seat:")):
+        if source["epoch"] != row["sender_epoch"]:
+            return None
+        if target["epoch"] != row["recipient_epoch"]:
+            if (
+                not row["address"].startswith("seat:")
+                or (
+                    row["status"] == "claimed"
+                    and not db.execute(
+                        "SELECT 1 FROM claims WHERE message=? AND parent=? AND epoch=?",
+                        (row["id"], target["native_thread"], target["epoch"]),
+                    ).fetchone()
+                )
+                or db.execute(
+                    "SELECT 1 FROM delivery_attempts WHERE message=?", (row["id"],)
+                ).fetchone()
+            ):
+                return None
     if not _allowed(db, source, target):
         db.execute("UPDATE messages SET status='held' WHERE id=?", (row["id"],))
         return None
@@ -348,6 +413,14 @@ def _claim(db, root, owner, row, now):
     if not ends or row["status"] != "pending":
         return None
     source, _ = ends
+    if row["recipient_epoch"] != root.epoch:
+        store.event(
+            db,
+            "mail-address-claimed",
+            root.lineage,
+            root.epoch,
+            {"message": row["id"], "original": row["recipient_epoch"]},
+        )
     token = store.new_id()
     db.execute(
         "INSERT INTO claims(message,id,parent,epoch,owner,sender_parent,sender_epoch,claimed) VALUES(?,?,?,?,?,?,?,?)",
@@ -481,8 +554,18 @@ def attempt_notice(connect, root, message_id, endpoint, *, sender=None, steer=No
             if (target["native_thread"], target["epoch"]) != (observed.root_id, observed.epoch):
                 return None
             recipient = Root(target["id"], target["epoch"], target["native_thread"])
-            if waits.open_for(db, recipient):
+            if notice_blocked(db, recipient) or root.epoch != row["sender_epoch"]:
                 return None
+            if row["recipient_epoch"] != recipient.epoch:
+                if not row["address"].startswith("seat:"):
+                    return None
+                store.event(
+                    db,
+                    "mail-address-resolved",
+                    recipient.lineage,
+                    recipient.epoch,
+                    {"message": mid, "original": row["recipient_epoch"]},
+                )
             attempt = store.new_id()
             inserted = db.execute(
                 """INSERT INTO delivery_attempts VALUES(?,?,?,?,?,?,'unknown',NULL)

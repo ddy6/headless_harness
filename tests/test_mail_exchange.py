@@ -413,7 +413,17 @@ def test_managed_datagram_only_delivers_authorized_pending_mail_once(team, monke
         message = request(db, team)
     mailbox.receive(message["id"])
     mailbox.receive(message["id"])
-    assert len(submissions) == 1 and submissions[0][0] == "turn/steer"
+    assert not submissions
+    mailbox.active_turn = None
+
+    def idle(method, params):
+        submissions.append((method, params))
+        return {"turn": {"id": "one"}}
+
+    monkeypatch.setattr(mailbox, "request_notice", idle)
+    mailbox.receive(message["id"])
+    mailbox.receive(message["id"])
+    assert len(submissions) == 1 and submissions[0][0] == "turn/start"
     with team.connect() as db:
         assert mail.inbox(db, "review")[0]["status"] == "pending"
 
@@ -876,3 +886,36 @@ def test_managed_graph_respects_wait_owner_and_dispatches_once(team, monkeypatch
     assert graph.cursor(team.directory)["current"]["phase"] == "awaiting-turn"
     box.graph.finished_turn({"id": "work-turn", "status": "completed"})
     assert graph.cursor(team.directory)["complete"]
+
+
+def test_logical_resolution_only_before_attempt(team):
+    with team.connect() as db:
+        for mode in ("seat", "generation"):
+            mail.publish(
+                db,
+                team.directory,
+                team.engine,
+                to=mode + ":review",
+                kind="test",
+                message_id=mode,
+                body="target",
+            )
+        successor = advance_fixture_epoch(db, team.review, "review")
+        assert mail.claim(db, successor, "generation") is None
+        claim = mail.claim(db, successor, "seat")
+        assert (
+            mail.read_claim(db, team.directory, successor, successor.thread, claim["claim"])
+            == "target"
+        )
+        assert mail.acknowledge(db, successor, successor.thread, claim["claim"])
+        publish_reply(db, team, successor, "seat")
+        with pytest.raises(store.StateConflict):
+            mail.publish(
+                db,
+                team.directory,
+                successor,
+                to="engine",
+                kind="result",
+                body="later",
+                reply_to="seat",
+            )
