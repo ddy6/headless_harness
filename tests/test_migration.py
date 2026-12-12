@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 import test_named
@@ -10,6 +11,7 @@ from test_named import checkout
 from harness import (
     discovery,
     domains,
+    managed,
     migration,
     named,
     peer_links,
@@ -201,6 +203,35 @@ def test_private_files(env, tmp_path):
         migration.inspect("main", path)
 
 
+@pytest.fixture
+def access_host(monkeypatch):
+    # Model the managed host locally while exercising the real access ticket checks.
+    report = {
+        "native_launch_available": True,
+        "cli_version": "0.177.1",
+        "cli_path": "/fixture/codex",
+        "codex_build": {"entry_sha256": "a" * 64},
+    }
+    monkeypatch.setattr(managed, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(repository_access.host, "host_report", lambda: report)
+    return report
+
+
+def test_access_ticket_rechecks_host_and_build(env, tmp_path, access_host):
+    setup(env, tmp_path)
+    repo, _ = named.resolve("main")
+    before = repository_access.inspect(repo, "engine")
+    ticket = repository_access.preview(repo, "engine", "read-only")["ticket"]
+    access_host["codex_build"]["entry_sha256"] = "b" * 64
+    with pytest.raises(store.StateConflict, match="backend changed"):
+        repository_access.finish(repo, "engine", ticket)
+    ticket = repository_access.preview(repo, "engine", "read-only")["ticket"]
+    access_host.update(native_launch_available=False, launch_problem="codex-not-found")
+    with pytest.raises(store.StateConflict, match="codex-not-found"):
+        repository_access.finish(repo, "engine", ticket)
+    assert repository_access.inspect(repo, "engine") == before
+
+
 def set_access(repo, mode):
     preview = repository_access.preview(repo, "engine", mode)
     repository_access.finish(repo, "engine", preview["ticket"])
@@ -221,6 +252,7 @@ def replacement(tmp_path, data):
     return path
 
 
+@pytest.mark.usefixtures("access_host")
 @pytest.mark.parametrize("setting", ["access", "domains", "narrow", "reset"])
 def test_reconcile_activated_before_first_launch(env, tmp_path, monkeypatch, setting):
     project = setup(env, tmp_path)
@@ -276,6 +308,7 @@ def test_reconcile_activated_before_first_launch(env, tmp_path, monkeypatch, set
     assert all(p.read_bytes() == value for p, value in peer_files.items())
 
 
+@pytest.mark.usefixtures("access_host")
 @pytest.mark.parametrize(
     "change",
     [
@@ -320,7 +353,8 @@ def test_reconcile_revalidates_before_recording(env, tmp_path, change):
         save(tmp_path / "effects.json", {"other": True})
     elif change == "config":
         f = repo.worktree / ".harness/team.toml"
-        f.write_text(f.read_text().replace('effort = "high"', 'effort = "low"'))
+        # Change the engineer within the bundled catalog, without a live model lookup.
+        f.write_text(f.read_text().replace('effort = "xhigh"', 'effort = "high"', 1))
         assert migration.inspect("main")["target_sha256"] != preview["handoff"]["target"]
     elif change in ("opening", "occupied"):
         directory = terminal_open._paths(dep, "engine")
