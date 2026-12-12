@@ -18,6 +18,43 @@ def test_machine_usage_error(capsys):
     assert json.loads(capsys.readouterr().out)["category"] == "validation"
 
 
+def test_cold_status_skips_unrelated_command_imports(tmp_path, monkeypatch, capsys):
+    project = tmp_path / "project"
+    subprocess.run(["git", "init", "-q", project], check=True)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.chdir(project)
+    assert main(["init", "--json"]) == 0
+    deployment = json.loads(capsys.readouterr().out)["deployment"]
+
+    # Use a fresh interpreter so earlier access and graph tests cannot mask eager imports.
+    probe = """
+import sys
+from harness.cli import main
+assert main(["status", "--json"]) == 0
+assert main(["--json", "status", "engine"]) == 0
+assert "harness.repository_access" not in sys.modules
+assert "harness.graph_cli" not in sys.modules
+"""
+    monkeypatch.setenv("PYTHONPATH", str(Path(harness.__file__).resolve().parents[1]))
+    output = subprocess.check_output([sys.executable, "-c", probe], text=True)
+    roster, selected = map(json.loads, output.splitlines())
+    assert roster["deployment"] == selected["deployment"] == deployment
+    assert selected["seat"] == {**roster["roots"]["engine"], "settings_source": "configuration"}
+
+
+def test_status_parser_preserves_errors_and_nested_commands(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    assert main(["status", "--bad-option", "--json"]) == 2
+    assert "unrecognized arguments" in json.loads(capsys.readouterr().out)["message"]
+    assert main(["--json", "status", "engine"]) == 3
+    assert json.loads(capsys.readouterr().out)["category"] == "conflict"
+    assert main(["team", "status", "missing", "--json"]) == 3
+    assert json.loads(capsys.readouterr().out)["command"] == "team status"
+    assert not (tmp_path / "state").exists()
+
+
 def test_self_test_refuses_combined_ledger_command_before_discovery(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     assert main(["doctor", "--self-test", "--migrate", "--json"]) == 2

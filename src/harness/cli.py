@@ -42,13 +42,22 @@ def output_flag(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def parser() -> argparse.ArgumentParser:
+def _register_status(commands) -> None:
+    status = commands.add_parser("status", help="read the local deployment and reservation state")
+    status.add_argument("seat", nargs="?", help="inspect one seat and its startup slots")
+    output_flag(status)
+
+
+def parser(*, status_only: bool = False) -> argparse.ArgumentParser:
     cli = CommandParser(
         prog="harness", description="Manage a local team of interactive CLI sessions."
     )
     cli.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     output_flag(cli)
     commands = cli.add_subparsers(dest="command", required=True)
+    if status_only:
+        _register_status(commands)
+        return cli
     access = commands.add_parser("access", help="review and save repository access for a seat")
     access_actions = access.add_subparsers(dest="action", required=True)
     for op in ("status", "preview", "reset", "apply", "cancel"):
@@ -159,9 +168,7 @@ def parser() -> argparse.ArgumentParser:
         help="enable the pinned private graph handler for this managed generation",
     )
     output_flag(start)
-    status = commands.add_parser("status", help="read the local deployment and reservation state")
-    status.add_argument("seat", nargs="?", help="inspect one seat and its startup slots")
-    output_flag(status)
+    _register_status(commands)
     usage = commands.add_parser("usage", help="inspect opt-in native token usage coverage")
     usage.set_defaults(usage_action="report")
     usage.add_argument("--seat", help="show usage for one configured seat")
@@ -1130,7 +1137,10 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     command = None
     try:
-        args = parser().parse_args(argv)
+        # Only an unambiguous top-level status can skip building unrelated commands.
+        # Keep the full parser for global help, invalid prefixes and nested status actions.
+        status_only = argv[:1] == ["status"] or argv[:2] == ["--json", "status"]
+        args = parser(status_only=status_only).parse_args(argv)
         if args.command == "teams" and args.teams_action == "control":
             from . import control_stdio
 
