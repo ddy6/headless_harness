@@ -112,6 +112,7 @@ def launch(
 
     deployment = deployment_for(repo)
     access = None
+    family_policy = None
     if access_mode is not None:
         if (
             access_mode not in repository_access.MODES
@@ -123,6 +124,9 @@ def launch(
         managed = True
     if deployment and managed and adapter is None:
         with store.connect(deployment.directory, deployment.id, readonly=True) as db:
+            from . import family
+
+            family_policy = family.selected(db, alias)
             desired_access = repository_access.selected(db, repo.worktree, alias)
         if (
             desired_access["default"]
@@ -280,6 +284,13 @@ def launch(
         spec["graph_enrollment"] = pin
         if pin["mode"] in ("participant", "coordinator"):
             spec["managed_graph"] = True
+        if family_policy:
+            family.validate(family_policy, repo, files, alias, spec)
+            if not workspace_write:
+                raise store.StateConflict(
+                    "An approved family needs explicit writable managed startup. Review repository access."
+                )
+            automatic_return = True
         if automatic_return:
             from .managed_delegation import profile_names
 
@@ -500,6 +511,7 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
     transitions = []
     held = []
     settings = {}
+    families = {}
     startup_issues = {}
     writer_builds = {}
     observed_children = {}
@@ -518,7 +530,11 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
                 for r in db.execute("SELECT * FROM observed_settings")
             }
             rows = {r["alias"]: r for r in store.seats(db)}
+            from . import family
+
             for row in rows.values():
+                if (row["spec"] or {}).get("family"):
+                    families[row["alias"]] = family.view(db, row["lineage"], row["epoch"])
                 preferences[row["alias"]] = terminal_settings.report(
                     db, row["lineage"], row["epoch"], row["native_thread"]
                 )
@@ -599,6 +615,7 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
                 "The seat remains held. Inspect the original terminal."
             )
         roots[alias] = {
+            **({"family": families[alias]} if alias in families else {}),
             "graph_enrollment": requested.get("graph_enrollment"),
             "provider": requested.get("provider", "codex"),
             "provider_source": requested.get(

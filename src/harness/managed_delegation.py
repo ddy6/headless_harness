@@ -44,6 +44,10 @@ def role_files(directory, scratch, spec):
         if startup != profile_names(spec, names=tuple(startup)):
             raise store.StateConflict("Recorded native startup roles differ from the launch pins.")
         declared.update(startup)
+    if spec.get("family"):
+        from . import family
+
+        declared[spec["family"]["slot"]] = family.profile(spec)
     result = {}
     for name, profile in declared.items():
         slot = spec["slots"][name]
@@ -63,7 +67,7 @@ def role_files(directory, scratch, spec):
             "approval_policy": "on-request",
             "developer_instructions": text,
         }
-        if startup and name == "copilot":
+        if startup and name == "copilot" and not spec.get("family", {}).get("transfer"):
             # This child inherits the verified writable root profile on the later turn.
             del config["sandbox_mode"]
         path = Path(scratch).resolve(strict=True) / (profile + ".toml")

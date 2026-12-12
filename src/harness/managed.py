@@ -647,7 +647,11 @@ class ManagedMailbox:
                 or not self.transport.admitted_turn(root.thread, params.get("turnId"))
             ):
                 raise ActorUnavailable("Mailbox access requires this root's current managed turn.")
-            if params.get("tool") == TOOL:
+            if params.get("tool") == "harness_family" and self.spec.get("family"):
+                from . import managed_family
+
+                result = managed_family.operate(self, root, params)
+            elif params.get("tool") == TOOL:
                 result = self.operate(root, params.get("arguments"))
             elif self.job_returns is not None and params.get("tool") == "harness_wait":
                 args = params.get("arguments")
@@ -665,7 +669,7 @@ class ManagedMailbox:
                         "phase": row["phase"],
                         "attempt_reserved": bool(row["pushed"]),
                     }
-                elif isinstance(args, dict) and args.get("action") == "report":
+                elif isinstance(args, dict) and args.get("action") in ("report", "close"):
                     result = self.job_returns.report(root, params["turnId"], args)
                 else:
                     result = self.job_returns.prepare(root, params["turnId"], args)
@@ -1366,6 +1370,10 @@ def _run_session(
                 raise store.StateConflict("Unverified previous permission selection.")
             mailbox.selected_root = selected_root
         tools = [spec_tool]
+        if spec.get("family"):
+            from . import managed_family
+
+            tools.append(managed_family.TOOL_SPEC)
         if mailbox.job_returns is not None:
             from .managed_wait import TOOL_SPEC as wait_tool
 

@@ -42,9 +42,14 @@ def validate_name(op):
 def inventory(box):
     transport = box.transport
     root = box.thread
+    expected = {r["child"] for r in box.startup_children}
+    if box.spec.get("family"):
+        from .managed_family import verify_parked
+
+        expected.update(verify_parked(box))
     children = bootstrap.children(transport, root)
     require(
-        set(children) == {r["child"] for r in box.startup_children},
+        set(children) == expected,
         "Inspect the original native child roster.",
     )
     for actor in (root, *children):

@@ -350,6 +350,10 @@ def reserve_launch(
     ):
         raise ValueError("A reservation needs a seat, worktree and resolved revisions.")
     with transaction(db):
+        from . import family
+
+        if family.selected(db, alias) != (spec or {}).get("family"):
+            raise StateConflict("The private family policy changed. Review the launch again.")
         if expected_history is not ...:
             last = db.execute(
                 "SELECT id,epoch,retired FROM lineages WHERE alias=? ORDER BY rowid DESC LIMIT 1",

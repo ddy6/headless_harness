@@ -158,6 +158,13 @@ def _registered(state, row, *, archived, installed_build):
         )
         with store.connect(dep.directory, deployment, readonly=True) as db:
             ledger = db.execute(_ROSTER).fetchall()
+            from . import family
+
+            families = {
+                r["lineage"]: family.view(db, r["lineage"], r["epoch"])
+                for r in ledger
+                if not r["retired"]
+            }
             children = store.startup_bindings(db)
             history = {r["lineage"]: r for r in archive.list_retired(db)}
             statuses = {r["lineage"]: _status(r, deployment, available) for r in ledger}
@@ -181,6 +188,8 @@ def _registered(state, row, *, archived, installed_build):
             if not item["retired"]:
                 live_aliases.add(item["alias"])
                 identity = {key: item[key] for key in ("lineage", "epoch", "role")}
+                if families.get(item["lineage"]):
+                    identity["family"] = families[item["lineage"]]
                 if item["slots"] is not None:
                     startup = store.startup_slots(
                         {"slots": json.loads(item["slots"])}, item, children

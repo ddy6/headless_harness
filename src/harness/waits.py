@@ -271,8 +271,21 @@ def offer_transfer(db, root, cycle, child, target):
         if (
             row["turn"]
             or not row["transfer_allowed"]
-            or row["phase"] != "armed"
-            or row["checked"]
+            or row["pushed"]
+            or not (
+                (
+                    row["phase"] == "armed"
+                    and not row["checked"]
+                    and not _current(db, root).get("family")
+                )
+                or (
+                    row["phase"] == "awaiting-inspection"
+                    and row["checked"]
+                    and row["disposition"] == "parent-busy"
+                    and json.loads(row["check_result"] or "{}").get("state") == "busy"
+                    and _current(db, root).get("family", {}).get("transfer")
+                )
+            )
             or row["owner"] != child
             or row["transfer_target"]
             or target == child
@@ -282,7 +295,14 @@ def offer_transfer(db, root, cycle, child, target):
         binding = _child(db, root, target)
         if (
             not binding
-            or not _has_duty(db, target, "peer-mail")
+            or not (
+                _has_duty(db, target, "peer-mail")
+                or (
+                    spec.get("family", {}).get("transfer")
+                    and binding["slot"] == "copilot"
+                    and binding["ordinal"] == 0
+                )
+            )
             or binding["slot"] not in spec.get("peer_mail_handlers", [])
         ):
             raise store.StateConflict("The transfer requires a verified sibling communicator.")
@@ -290,15 +310,37 @@ def offer_transfer(db, root, cycle, child, target):
             "UPDATE waits SET phase='transfer-unknown',transfer_target=? WHERE id=?",
             (target, cycle),
         )
-        store.event(db, "wait-transfer-offered", root.lineage, root.epoch, {"cycle": cycle})
+        store.event(
+            db,
+            "wait-transfer-offered",
+            root.lineage,
+            root.epoch,
+            {
+                "cycle": cycle,
+                "source": child,
+                "target": target,
+                "check": row["check_result"],
+                "disposition": row["disposition"],
+            },
+        )
 
 
-def accept_transfer(db, root, cycle, target, *, clock, boot, now):
+def accept_transfer(db, root, cycle, target, *, clock, boot, now, receipt=None):
     with store.transaction(db):
         row = _bound(db, root, cycle)
         if (
             row["phase"] not in {"transfer-unknown", "withdrawn", "closed"}
             or (row["phase"] == "transfer-unknown" and row["turn"])
+            or row["pushed"]
+            or (
+                _current(db, root).get("family")
+                and (
+                    not receipt
+                    or row["phase"] != "transfer-unknown"
+                    or type(now) is not int
+                    or now < row["deadline"]
+                )
+            )
             or row["owner"] == target
             or row["transfer_target"] != target
             or (clock, boot) != (row["clock"], row["boot"])
@@ -309,8 +351,18 @@ def accept_transfer(db, root, cycle, target, *, clock, boot, now):
                 "The sibling transfer requires its original live acknowledgment."
             )
         phase = "armed" if row["phase"] == "transfer-unknown" else row["phase"]
+        if phase == "armed":
+            db.execute(
+                "UPDATE waits SET checked=0,check_result=NULL,disposition=NULL WHERE id=?", (cycle,)
+            )
         db.execute("UPDATE waits SET phase=?,owner=? WHERE id=?", (phase, target, cycle))
-        store.event(db, "wait-transfer-accepted", root.lineage, root.epoch, {"cycle": cycle})
+        store.event(
+            db,
+            "wait-transfer-accepted",
+            root.lineage,
+            root.epoch,
+            {"cycle": cycle, "receipt": receipt, "owner": target},
+        )
 
 
 def withdraw(db, root, cycle):
@@ -350,7 +402,7 @@ def inspected(db, root, cycle, result, *, turn, first_action):
         _close_inspection(db, root, row, result, turn)
 
 
-def reported(db, root, cycle, result, *, turn):
+def reported(db, root, cycle, result, *, turn, witness=None):
     """Close from the authenticated parent's report on its acknowledged dispatch turn."""
     with store.transaction(db):
         row = _bound(db, root, cycle)
@@ -366,10 +418,12 @@ def reported(db, root, cycle, result, *, turn):
             or receipt.get("native_turn") != turn
         ):
             raise store.StateConflict("Report the original handle in its confirmed return turn.")
-        return _close_inspection(db, root, row, result, turn, parent_report=True)
+        if _current(db, root).get("family") and not witness:
+            raise store.StateConflict("Require an original first poll receipt.")
+        return _close_inspection(db, root, row, result, turn, parent_report=True, witness=witness)
 
 
-def _close_inspection(db, root, row, result, turn, *, parent_report=False):
+def _close_inspection(db, root, row, result, turn, *, parent_report=False, witness=None):
     if result.status not in ("running", "completed", "failed", "cancelled"):
         raise store.UnresolvedEffect("The owned inspection result is unresolved.")
     detail = {
@@ -381,6 +435,9 @@ def _close_inspection(db, root, row, result, turn, *, parent_report=False):
     event = {"cycle": row["id"], "status": result.status}
     if parent_report:
         detail["source"] = event["source"] = "parent-reported"
+    if witness:
+        detail.update(witness)
+        event.update(witness)
     stamp = store.encoded(detail)
     if row["phase"] == "closed":
         if row["inspection"] != stamp:

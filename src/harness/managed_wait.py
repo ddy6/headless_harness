@@ -46,7 +46,7 @@ class ParentSessions:
         if method == "item/completed":
             # A duplicate or reused handle stays ambiguous for the rest of the turn.
             if self.items.get(handle) == item_id:
-                del self.items[handle]
+                self.items[handle] = None
         elif handle in self.items and self.items[handle] != item_id:
             self.items[handle] = None
         elif len(self.items) < 256:
@@ -137,7 +137,22 @@ class ManagedReturn:
                 return return_clock.ReturnResult(return_clock.ReturnDisposition.CLOSED)
             if row["phase"] != "armed":
                 raise store.StateConflict("Reconcile the original WAIT and receipt.")
-            stamp = read_clock()
+            try:
+                stamp = read_clock()
+                if (
+                    not isinstance(stamp, return_clock.ClockReading)
+                    or type(stamp.monotonic_ns) is not int
+                    or stamp.monotonic_ns < 0
+                ):
+                    raise ValueError("Missing clock")
+            except Exception:
+                outcome = return_clock.ReturnDisposition.CLOCK_UNAVAILABLE
+                waits.finish(db, self.root, self.cycle, caller, outcome)
+                return return_clock.ReturnResult(outcome)
+            if (stamp.clock_source, stamp.boot_id) != (row["clock"], row["boot"]):
+                outcome = return_clock.ReturnDisposition.CLOCK_CHANGED
+                waits.finish(db, self.root, self.cycle, caller, outcome)
+                return return_clock.ReturnResult(outcome)
             if (stamp.clock_source, stamp.boot_id) == (
                 row["clock"],
                 row["boot"],
@@ -184,6 +199,12 @@ class ManagedReturn:
                     f"with action report, cycle {self.cycle}, handle {self.handle} as a string, "
                     "and the observed status (running, completed, failed or cancelled)."
                 )
+                if waits._current(db, self.root).get("family"):
+                    from .native_poll import source
+
+                    prompt += " Use exactly this functions.exec body for that poll. " + source(
+                        self.handle
+                    )
                 try:
                     ticket = transport.begin_idle_turn(
                         self.boundary,
@@ -229,13 +250,19 @@ TOOL_SPEC = {
     "description": (
         "For a running shell returned by this root, prepare with its handle and due_in_seconds. "
         "Send the resulting cycle once to the named reviewer using direct native followup_task and end the turn. "
-        "Only that reviewer may call due after its assigned time. Withdraw ends automatic eligibility. "
+        "Only the assigned owner may call due after its assigned time. Withdraw ends automatic eligibility. "
+        "When an explicit sibling is available and due returns parent-busy without a push, the reviewer may offer once, "
+        "then send one native followup_task to that sibling to accept before due. Never retry or reroute an attempted send. "
+        "For approved families, close a withdrawn unsent return after first polling the original handle. "
         "After polling the original handle first, the returned root can report its observed status."
     ),
     "inputSchema": {
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["prepare", "due", "withdraw", "report"]},
+            "action": {
+                "type": "string",
+                "enum": ["prepare", "due", "withdraw", "report", "offer", "accept", "close"],
+            },
             "handle": {"type": "string"},
             "cycle": {"type": "string"},
             "status": {"type": "string", "enum": ["running", "completed", "failed", "cancelled"]},
@@ -257,17 +284,24 @@ class WaitEnrollment:
         self.assignment_item = None
         self.ambiguous = False
         self.boot = None
+        self.communicator = None
+        self.offer_turn = None
 
     def clock(self):
-        if self.boot is None:
+        if self.boot is None or getattr(self.mailbox, "spec", {}).get("family"):
             import subprocess
             from uuid import UUID
 
             # Managed native enrollment is currently qualified only on macOS.
-            value = subprocess.check_output(
-                ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], text=True, timeout=3
-            ).strip()
-            self.boot = str(UUID(value))
+            try:
+                value = subprocess.check_output(
+                    ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], text=True, timeout=3
+                ).strip()
+                self.boot = str(UUID(value))
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                raise store.StateConflict(
+                    "No verified boot clock. Keep the job with the original parent."
+                ) from exc
         return return_clock.ClockReading("monotonic_ns", self.boot, time.monotonic_ns())
 
     def observe(self, row):
@@ -320,6 +354,12 @@ class WaitEnrollment:
             raise store.StateConflict(
                 "The original enrolled reviewer has no unique startup receipt."
             )
+        policy = spec.get("family", {})
+        if policy:
+            if cutoff is None:
+                cutoff = delay + 120
+            if policy["transfer"]:
+                original += [r for r in box.startup_children if r["slot"] == "copilot"]
         observations = (
             box.transport.ready_participants(original)
             if original
@@ -333,6 +373,19 @@ class WaitEnrollment:
         ]
         if len(candidates) != 1:
             raise store.StateConflict("The pinned original reviewer has not reported READY.")
+        communicator = None
+        if policy.get("transfer"):
+            matches = [
+                p
+                for p in observations
+                if p["profile"] == spec["managed_startup_roles"]["copilot"]
+                and any(r["child"] == p["child"] and r["slot"] == "copilot" for r in original)
+            ]
+            if len(matches) != 1 or matches[0]["child"] == candidates[0]["child"]:
+                raise store.StateConflict(
+                    "The original read-only communicator route is not verified."
+                )
+            communicator = matches[0]
         reviewer = candidates[0]
         verified = binding(root, spec, reviewer, wait_reviewer=True)
         child = verified.child_id
@@ -395,6 +448,8 @@ class WaitEnrollment:
             cutoff=after(cutoff) if cutoff is not None else None,
         )
         self.reviewer = reviewer
+        self.communicator = communicator
+        self.offer_turn = None
         self.assignment_item = None
         self.ambiguous = False
         return {
@@ -408,7 +463,15 @@ class WaitEnrollment:
             "due_ns": after(delay),
             "latest_dispatch_ns": after(cutoff) if cutoff is not None else None,
             "allowance": 1,
+            **({"closeout_poll": self._poll_source(self.grant.handle)} if policy else {}),
+            **({"sibling": self.communicator["task_path"]} if self.communicator else {}),
         }
+
+    @staticmethod
+    def _poll_source(handle):
+        from .native_poll import source
+
+        return source(handle)
 
     def report(self, root, turn, args):
         if set(args) != {"action", "cycle", "handle", "status"} or not all(
@@ -417,17 +480,135 @@ class WaitEnrollment:
             raise ValueError("Supply the WAIT cycle, original handle and observed status.")
         box = self.mailbox
         with box.connect() as db:
+            close = args["action"] == "close"
             if (
                 _endpoint(db, root) != box.endpoint
                 or not box.transport.admitted_turn(root.thread, turn)
-                or box.transport.writer_for(root.thread, turn) != "controller"
+                or not close
+                and box.transport.writer_for(root.thread, turn) != "controller"
             ):
                 raise store.StateConflict("The report requires the original managed return turn.")
             result = waits.OwnedResult(root.thread, "session", args["handle"], args["status"])
-            return waits.reported(db, root, args["cycle"], result, turn=turn)
+            witness = None
+            if box.spec.get("family"):
+                from . import native_poll
+
+                try:
+                    witness = native_poll.verify(
+                        root.thread, turn, result.reference, result.status, report=args
+                    )
+                except (OSError, KeyError, TypeError, ValueError) as exc:
+                    raise store.StateConflict(
+                        "Hold the original WAIT. First poll not verified."
+                    ) from exc
+            if close:
+                with store.transaction(db):
+                    row = waits._bound(db, root, args["cycle"])
+                    if (
+                        not witness
+                        or row["pushed"]
+                        or row["turn"]
+                        or row["job"] != result.reference
+                        or row["phase"] not in {"withdrawn", "awaiting-inspection"}
+                    ):
+                        raise store.StateConflict(
+                            "Withdraw the unattempted return and inspect its own handle first."
+                        )
+                    return waits._close_inspection(db, root, row, result, turn, witness=witness)
+            return waits.reported(db, root, args["cycle"], result, turn=turn, witness=witness)
+
+    def transfer(self, params, participant, action):
+        box = self.mailbox
+        grant = self.grant
+        if (
+            not grant
+            or not self.communicator
+            or self.ambiguous
+            or not self.assignment_item
+            or not box.spec.get("family", {}).get("transfer")
+            or grant.lifetime is not box.transport.lifetime
+            or params["arguments"] != {"action": action, "cycle": grant.cycle}
+            or params["threadId"] != participant["child"]
+            or params["turnId"] == participant["boot_turn"]
+        ):
+            raise store.StateConflict("No verified original sibling route.")
+        target = self.communicator["child"]
+        with box.connect() as db:
+            if _endpoint(db, grant.root) != grant.endpoint:
+                raise store.StateConflict("Original writer changed.")
+            row = waits._bound(db, grant.root, grant.cycle)
+            stamp = self.clock()
+            if not waits._due(
+                row, grant.child, stamp.clock_source, stamp.boot_id, stamp.monotonic_ns
+            ):
+                raise store.StateConflict("No unexpired original return.")
+            if action == "offer" and participant == self.reviewer:
+                waits.offer_transfer(db, grant.root, grant.cycle, grant.child, target)
+                self.offer_turn = params["turnId"]
+                return {
+                    "cycle": grant.cycle,
+                    "offer": self.communicator["task_path"],
+                    "next": "Send this sibling one native follow-up to accept. Do not dispatch or repeat.",
+                }
+            if action == "accept" and participant == self.communicator and self.offer_turn:
+                from .managed_transport import ManagedTransportError
+
+                try:
+                    history = box.transport._request(
+                        "thread/read", {"threadId": grant.child, "includeTurns": True}
+                    )["thread"]
+                    items = [
+                        i
+                        for t in history["turns"]
+                        if t["id"] == self.offer_turn
+                        for i in t["items"]
+                    ]
+                    matches = [
+                        i
+                        for i in items
+                        if i["type"] == "subAgentActivity"
+                        and i.get("kind") == "interacted"
+                        and i.get("agentThreadId") == target
+                        and i.get("id")
+                    ]
+                    if history["id"] != grant.child or len(matches) != 1:
+                        raise store.StateConflict(
+                            "Unconfirmed original sibling handoff. Inspect with the parent."
+                        )
+                except (KeyError, TypeError, ManagedTransportError) as e:
+                    raise store.StateConflict(
+                        "Sibling handoff unresolved. Both senders held."
+                    ) from e
+                stamp = self.clock()
+                waits.accept_transfer(
+                    db,
+                    grant.root,
+                    grant.cycle,
+                    target,
+                    clock=stamp.clock_source,
+                    boot=stamp.boot_id,
+                    now=stamp.monotonic_ns,
+                    receipt={
+                        "item": matches[0]["id"],
+                        "offer_turn": self.offer_turn,
+                        "ack_turn": params["turnId"],
+                        "ack": params["callId"],
+                    },
+                )
+                grant.child = target
+                self.reviewer = participant
+                self.offer_turn = None
+                return {
+                    "cycle": grant.cycle,
+                    "owner": target,
+                    "next": "Call due once before original expiry.",
+                }
+        raise store.StateConflict("Wrong sibling or spent transfer.")
 
     def child_due(self, params, participant):
         args = params.get("arguments")
+        if isinstance(args, dict) and args.get("action") in ("offer", "accept"):
+            return self.transfer(params, participant, args["action"])
         if (
             not self.grant
             or participant != self.reviewer

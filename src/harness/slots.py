@@ -1,6 +1,7 @@
 """One native child reservation per declared slot ordinal and parent generation."""
 
 import json
+from contextlib import nullcontext
 
 from . import store
 
@@ -18,7 +19,7 @@ def _spec(db, root):
 
 
 def request(db, root, name):
-    with store.transaction(db):
+    with nullcontext() if db.in_transaction else store.transaction(db):
         spec = _spec(db, root)
         slot = spec["slots"].get(name)
         if not slot or slot["activation"] != "demand":
@@ -38,6 +39,14 @@ def request(db, root, name):
             )
         )
         ordinal = next((i for i in range(slot["count"]) if i not in occupied), None)
+        if ordinal is None and spec.get("family", {}).get("next_task") and occupied == {0}:
+            previous = db.execute(
+                """SELECT s.id FROM child_slots s JOIN slot_receipts r ON r.intent=s.id AND r.step='archived' AND s.receipt=r.id
+              WHERE s.parent=? AND s.slot=? AND s.ordinal=0 AND s.state='archived'""",
+                (root.thread, name),
+            ).fetchone()
+            if previous:
+                ordinal = 1
         if ordinal is None:
             raise store.StateConflict("All capacity in this slot is occupied or unresolved.")
         intent = store.new_id()
@@ -73,7 +82,7 @@ def _reservation(db, root, intent):
 
 
 def adopt(db, root, intent, child, *, receipt):
-    with store.transaction(db):
+    with nullcontext() if db.in_transaction else store.transaction(db):
         row, slot = _reservation(db, root, intent)
         if (
             row["state"] != "spawn-unknown"
@@ -126,7 +135,7 @@ def adopt(db, root, intent, child, *, receipt):
         )
         db.executemany(
             "INSERT INTO child_duties VALUES(?,?)",
-            [(child["child"], d) for d in child.get("duties", [])],
+            [(child["child"], "scoped-review")],
         )
         db.execute(
             "UPDATE child_slots SET state='ready',child=?,receipt=? WHERE id=?",

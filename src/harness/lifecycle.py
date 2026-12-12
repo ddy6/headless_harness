@@ -124,6 +124,9 @@ def park(db, root, *, summary, next_decision, grants, bounds, proof):
             (root.lineage, root.epoch),
         ).fetchone():
             raise store.UnresolvedEffect("Reconcile reserved native child spawns before parking.")
+        from .family import parked
+
+        parked(db, root)
         jobs.check_park(db, root.lineage, root.epoch)
         handoff = store.new_id()
         db.execute(

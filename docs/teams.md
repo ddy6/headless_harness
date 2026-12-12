@@ -75,3 +75,24 @@ harness teams usage --deployment "$deployment" --seat "$seat" --json | "$probe" 
 ```
 
 On Team, the **Configuration worktree** picker can expose the full selected path as its accessibility value, or a unique folder name as its value and the full path in Help. The probe checks that the picker is operable, the path belongs to this deployment, and the same path appears in expanded **Team details**. It also checks each metric’s accessibility label, seat states and disclosures. On Usage, an empty deployment with **All seats** selected exercises the unavailable rate. Omit `--seat` for that check. Exit 77 means the probe needs a graphical session or Accessibility access and has not inspected the window.
+
+## Bounded task families
+
+A named Codex seat can opt into a private family policy before first launch. Keep the local team manifest, role instructions and worktree choices private. Review the exact checkout, managed workspace grant and role defaults. For example, with an existing name and workspace-write access, run these commands from any directory.
+
+```sh
+harness team family studio --mode optional --dry-run --json
+harness team family studio --mode optional
+harness team launch studio
+harness team status studio --json
+```
+
+Use one startup reviewer with the wait-owner duty and one demand slot of count two with only scoped-review duties. Pin its model and effort. For a second shape use a reviewer, one startup copilot with peer-mail duty and one high-effort scoped-review demand slot of count one. Approve that seat with `harness team family workshop --mode exceptional --next-task --transfer`. Each switch is optional. Transfer also requires the copilot in the approved handler list and sibling_wait_transfer enabled. The original reviewer and a transfer-enabled copilot start read-only. The root model selects no child authority. Select `--mode off` before launch to withdraw the policy. Recheck stale worktrees or changed roles before any fresh launch. Existing generations keep their own enrollment.
+
+The parent calls the managed harness_family tool. Reserve a unique task key before a single clean native spawn with the returned task name, agent type, model and effort. Ask for READY only. Verify ready with that intent. Use begin with that task before one bounded follow-up. Require a completed final response, then complete and accept its digest with park only once work, handles, descendants, claims and effects are settled. A parked optional child can begin another unique task. A task may inherit actual workspace writes despite read-only role configuration. Before assignment, check the observed grant. Harness compares the latest completed task turn’s saved sandbox with the enrolled profile at READY, subsequent task actions and reconnect. Missing or conflicting sandbox evidence blocks the action. Inspect the original task with its parent and keep its reservation. Tasks have no delegated WAIT, account, Git, network, descendant or peer authority. Development, Git synchronization and network grants hold task creation.
+
+Only the owning parent may archive a parked exceptional child. Confirmation does not establish native capacity release. The next-task switch permits one new reservation after confirmed archival. Never repeat a spawn or archive on refusal, interruption or missing evidence. Inspect the original parent, task intent and native result. Keep ambiguous effects held. Use strict team resume for the same generation. At a settled seam use team refresh for a new parent and fixed roster. Retain earlier task records and keys.
+
+The original parent assigns one running shell handle with harness_wait prepare, sends the packet once to the specified reviewer via native followup_task and yields. The reviewer owns the monotonic due time. New family packets expire 120 seconds after due unless the parent specifies an earlier or later valid cutoff. When due, call due once. Only a checked busy parent with zero dispatch attempts and an enrolled sibling permits offer. Send one native follow-up to the named sibling, which acknowledges the original cycle with accept before calling due and before the original expiry. Uncertain transfer holds both. No child terminal input or second dispatch is authorized.
+
+The returned parent runs the exact empty-input poll supplied in the packet as its first tool and reports the observed status. A fresh running result requires a new assignment. On a missed or withdrawn unattempted return, withdraw automatic eligibility, then inspect first on the original parent and use close. Preserve unknown delivery for reconciliation. Keep legacy manual jobs on their original path.

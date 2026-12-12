@@ -766,6 +766,20 @@ def _display_settings(spec, observed=None):
         else "read-only"
         if write is False
         else "Unavailable",
+        **(
+            {
+                "Family": spec["family"]["mode"],
+                "Task ceiling": "workspace-write without network or Git grants",
+                "Guarded return": "reviewer with conditional sibling"
+                if spec["family"]["transfer"]
+                else "reviewer only",
+                "Task allowance": "one archive replacement"
+                if spec["family"]["next_task"]
+                else "declared slots only",
+            }
+            if spec.get("family")
+            else {}
+        ),
         "Graph enrollment": graph.get("mode") or "Unavailable",
         "Graph revision": graph.get("revision") or ("No applied plan" if graph else "Unavailable"),
     }

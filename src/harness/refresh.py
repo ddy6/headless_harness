@@ -161,8 +161,17 @@ def capture(db, proof):
         raise store.StateConflict(
             "Resolve the current permission, model, tier or policy change on the original first. A narrowed profile cannot be widened by refresh."
         )
-    if len(roster) != len(spec["managed_startup_roles"]) or any(
-        c["state"] != "closed" for c in slots
+    from .family import parked
+
+    allowed = parked(db, root) if spec.get("family") else set()
+    if len(roster) != len(spec["managed_startup_roles"]) + len(allowed) or any(
+        c["epoch"] == root.epoch
+        and c["state"] != "closed"
+        and not (
+            spec.get("family")
+            and (c["state"] == "archived" or c["state"] == "ready" and c["child"] in allowed)
+        )
+        for c in slots
     ):
         raise store.StateConflict(
             "Verify all startup roles and close outstanding optional slots with the original parent."

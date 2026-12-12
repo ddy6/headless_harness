@@ -508,13 +508,17 @@ class ManagedTransport:
             args.extend(("-c", child.server_profile_argument(profile)))
         for setting in self.settings:
             args.extend(("--enable", setting))
+        if any(k.startswith("harness_task_") for k in self._role_files):
+            args.extend(("-c", "agents.max_depth=1", "-c", "agents.max_threads=4"))
         for role, snapshot in self._role_files.items():
             if not snapshot.current():
                 raise ManagedTransportError("Managed native role snapshot changed before launch")
             args.extend(
                 (
                     "-c",
-                    f'agents.{role}.description="Managed Harness peer-mail role"',
+                    f'agents.{role}.description="Managed Harness scoped task"'
+                    if role.startswith("harness_task_")
+                    else f'agents.{role}.description="Managed Harness peer-mail role"',
                     "-c",
                     f"agents.{role}.config_file={json.dumps(str(snapshot.path), ensure_ascii=False)}",
                 )
@@ -2674,7 +2678,7 @@ class ManagedTransport:
         elif params.get("tool") == "harness_wait":
             if (
                 set(args) != {"action", "cycle"}
-                or args["action"] != "due"
+                or args["action"] not in {"due", "offer", "accept"}
                 or not _identifier(args["cycle"])
             ):
                 return None

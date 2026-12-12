@@ -29,12 +29,13 @@ struct Seat: Decodable, Identifiable {
         let observed, count: Int
     }
     var startup_slots: [String: StartupSlot]? = nil
+    var family: Preferences? = nil
     var startupSummary: String {
         guard let slots = startup_slots else { return "Readiness unavailable" }
         if slots.isEmpty { return "No required startup slots" }
         return slots.sorted { $0.key < $1.key }.map { name, slot in
             "\(name) · \(slot.observed)/\(slot.count) \(slot.ready)"
-        }.joined(separator: " · ")
+        }.joined(separator: " · ") + (family.map { " · " + $0.summary } ?? "")
     }
     struct Preferences: Decodable, Hashable { let summary: String }
     var terminal_preferences: Preferences? = nil

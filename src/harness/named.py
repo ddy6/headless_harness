@@ -474,6 +474,8 @@ def describe(view):
                 or f"harness team {'resume' if action in ('reattach', 'resume') else 'launch'} {label}"
             )
         )
+    if family := view.get("seat", {}).get("family"):
+        lines.append(family["summary"])
     return "\n".join(lines)
 
 
@@ -520,10 +522,15 @@ def register(commands, output_flag):
         "launch",
         "resume",
         "refresh",
+        "family",
     ):
         parser = actions.add_parser(op)
         if op != "list":
             parser.add_argument("name")
+        if op == "family":
+            parser.add_argument("--mode", choices=("optional", "exceptional", "off"), required=True)
+            parser.add_argument("--transfer", action="store_true")
+            parser.add_argument("--next-task", action="store_true")
         if op == "refresh":
             choice = parser.add_mutually_exclusive_group()
             choice.add_argument("--status", action="store_true")
@@ -550,6 +557,10 @@ def register(commands, output_flag):
 
 
 def dispatch(args):
+    if args.action == "family":
+        from . import family
+
+        return family.configure(args)
     if args.action == "refresh":
         from . import refresh
 

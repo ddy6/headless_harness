@@ -436,6 +436,8 @@ def family(native, spec, record, params, permissions, root_instructions):
         receipts.append(receipt)
 
     start_slot("reviewer", ro)
+    if spec.get("family", {}).get("transfer"):
+        start_slot("copilot", ro)
     reviewer = receipts[0]["child"]
     record("root-policy-attempt", {"root": root, "reviewer": reviewer})
     child_scope = permissions.child_scope or permissions
@@ -463,7 +465,7 @@ def family(native, spec, record, params, permissions, root_instructions):
     check_policy(native, root, None, spec, child_scope)
     check_policy(native, reviewer, root, spec["slots"]["reviewer"], ro)
     record("mixed-policy-confirmed", {"root": root, "reviewer": reviewer, "turn": seen[1]["id"]})
-    if "copilot" in profiles:
+    if "copilot" in profiles and not spec.get("family", {}).get("transfer"):
         start_slot("copilot", child_scope)
     if permissions.child_scope:
         native.transition(root)
@@ -472,11 +474,23 @@ def family(native, spec, record, params, permissions, root_instructions):
     return root, receipts
 
 
+def task_scope(policy):
+    return (
+        not policy.development
+        and not policy.git_sync
+        and not policy.domain_names
+        and policy.child_scope is None
+    )
+
+
 def demand_children(db, original):
-    return [
+    children = [
         dict(row)
         for row in db.execute(
-            """SELECT b.*, s.receipt FROM child_bindings b
+            """SELECT b.*, s.receipt, s.id AS intent, EXISTS(
+        SELECT 1 FROM child_slots a JOIN slot_receipts x ON x.intent=a.id AND x.id=a.receipt
+        WHERE a.parent=b.parent AND a.slot=b.slot AND a.ordinal=0 AND a.state='archived'
+        AND x.step='archived' AND b.ordinal=1) AS replacement FROM child_bindings b
         JOIN child_slots s ON (s.lineage,s.epoch,s.parent,s.child,s.slot,s.ordinal)
           =(b.lineage,b.epoch,b.parent,b.child,b.slot,b.ordinal)
         JOIN slot_receipts r ON r.id=s.receipt AND r.intent=s.id AND r.step='ready'
@@ -484,23 +498,74 @@ def demand_children(db, original):
             (original.lineage, original.epoch, original.thread),
         )
     ]
+    if children:
+        from .family import records
+
+        tasks = records(db, original.lineage, original.epoch)
+        for binding in children:
+            task = tasks.get(binding["intent"])
+            if task and task.get("child") == binding["child"] and task["parent"] == original.thread:
+                binding["grant"] = task.get("grant")
+    return children
 
 
-def demand_policy(native, root, binding, slot, item, permissions, readonly):
+def demand_policy(native, root, binding, slot, item, permissions, readonly, *, family_task=False):
     child = binding["child"]
     require(
         binding["parent"] == root
         and slot.get("activation") == "demand"
-        and 0 <= binding["ordinal"] < slot["count"]
+        and 0 <= binding["ordinal"] < slot["count"] + int(binding.get("replacement", False))
         and (binding["role"], binding["model"], binding["effort"])
         == (slot["role"], slot["model"], slot["effort"])
         and item.get("status", {}).get("type") in ("idle", "notLoaded"),
         "registered idle demand child",
     )
-    return original_child_policy(native, child, slot, permissions, readonly)
+    policy = original_child_policy(native, child, slot, permissions, readonly, task=family_task)
+    if family_task:
+        grant = "read-only" if policy == readonly else "workspace-write"
+        require(binding.get("grant") == grant, "original enrolled task grant")
+    return policy
 
 
-def original_child_policy(native, child, slot, permissions, readonly, *, narrow_root=None):
+def _task_sandbox_matches(context, policy):
+    """Check the saved turn's actual sandbox before accepting a named task grant."""
+    path = str(policy.worktree)
+    sandbox = context.get("sandbox_policy")
+    if (
+        not task_scope(policy)
+        or context.get("cwd", path) != path
+        or context.get("runtime_workspace_roots", [path]) != [path]
+        or not isinstance(sandbox, dict)
+    ):
+        return False
+    if policy.name == ":read-only":
+        return (
+            sandbox.keys() <= {"type", "network_access"}
+            and sandbox.get("type") == "read-only"
+            and sandbox.get("network_access", False) is False
+        )
+    # The compact native workspace record omits empty additional roots.
+    # Do not default unknown fields, missing exclusions or a missing network bit.
+    return (
+        sandbox.keys()
+        <= {
+            "type",
+            "network_access",
+            "writable_roots",
+            "exclude_slash_tmp",
+            "exclude_tmpdir_env_var",
+        }
+        and sandbox.get("type") == "workspace-write"
+        and sandbox.get("network_access") is False
+        and sandbox.get("writable_roots", []) in ([], [path])
+        and sandbox.get("exclude_slash_tmp") is True
+        and sandbox.get("exclude_tmpdir_env_var") is True
+    )
+
+
+def original_child_policy(
+    native, child, slot, permissions, readonly, *, narrow_root=None, task=False, expected_turn=None
+):
     from .codex_compat import Incompatible
     from .codex_downgrade import saved_context
 
@@ -522,6 +587,7 @@ def original_child_policy(native, child, slot, permissions, readonly, *, narrow_
         and last[0].get("status") == "completed"
         and _thread_uuid(context.get("turn_id"))
         and last[0].get("id") == context["turn_id"]
+        and (expected_turn is None or context["turn_id"] == expected_turn)
         and context.get("approval_policy") == "on-request"
         and (context.get("model"), context.get("effort")) == (slot["model"], slot["effort"]),
         "original child turn and effective settings",
@@ -530,15 +596,19 @@ def original_child_policy(native, child, slot, permissions, readonly, *, narrow_
     if narrow_root and narrow_root.matches_profile(profile):
         return narrow_root
     if readonly.matches_profile(profile):
-        return readonly
-    require(
-        isinstance(profile, dict)
-        and profile.get("extends") == ":read-only"
-        and permissions.original_profile(child, profile.get("id"))
-        and (not permissions.development or context.get("approvals_reviewer") == "auto_review"),
-        "original child permission grant",
-    )
-    return permissions
+        policy = readonly
+    else:
+        require(
+            isinstance(profile, dict)
+            and profile.get("extends") == ":read-only"
+            and permissions.original_profile(child, profile.get("id"))
+            and (not permissions.development or context.get("approvals_reviewer") == "auto_review"),
+            "original child permission grant",
+        )
+        policy = permissions
+    if task:
+        require(_task_sandbox_matches(context, policy), "effective task sandbox")
+    return policy
 
 
 def verify(
@@ -554,6 +624,7 @@ def verify(
     selected_root=None,
 ):
     readonly = RootPermissions(permissions.worktree)
+    both_readonly = spec.get("family", {}).get("transfer")
     direct = children(native, root)
     child_scope = permissions.child_scope or permissions
     expected_slots = set(spec["managed_startup_roles"])
@@ -570,7 +641,7 @@ def verify(
         slot = spec["slots"][r["slot"]]
         child = r["child"]
         reviewer = r["slot"] == "reviewer"
-        policy = readonly if reviewer else child_scope
+        policy = readonly if reviewer or both_readonly else child_scope
         require(
             policy.original_profile(child, r["permission_profile"])
             and r["approval_policy"] == "on-request"
@@ -610,7 +681,7 @@ def verify(
                 native, child, spec["slots"][name], child_scope, readonly
             )
             require(
-                previous == (readonly if name == "reviewer" else child_scope),
+                previous == (readonly if name == "reviewer" or both_readonly else child_scope),
                 "original startup grant before network revision",
             )
 
@@ -625,15 +696,30 @@ def verify(
                 direct[r["child"]],
                 child_scope,
                 readonly,
+                family_task=bool(spec.get("family")),
             ),
         )
         for r in demand
     ]
+    if spec.get("family"):
+        from .family import profile
+
+        require(
+            all(
+                (policy == readonly or task_scope(policy))
+                and direct[r["child"]].get("agentRole") == profile(spec)
+                for r, policy in later
+            ),
+            "approved task profiles without network or Git grants",
+        )
     if receiving:
         # A cold child inherits the loaded parent's grant on these native builds.
         reviewer = next(r["child"] for r in receipts if r["slot"] == "reviewer")
         native.restore_readonly_root(root, spec, readonly)
         check_policy(native, reviewer, root, spec["slots"]["reviewer"], readonly)
+        if both_readonly:
+            copilot = next(r["child"] for r in receipts if r["slot"] == "copilot")
+            check_policy(native, copilot, root, spec["slots"]["copilot"], readonly)
         for r, policy in later:
             if policy == readonly:
                 check_policy(native, r["child"], root, spec["slots"][r["slot"]], policy)
@@ -653,7 +739,7 @@ def verify(
     )
     for r in receipts:
         name = r["slot"]
-        policy = readonly if name == "reviewer" else child_scope
+        policy = readonly if name == "reviewer" or both_readonly else child_scope
         check_policy(
             native,
             r["child"],
@@ -684,7 +770,7 @@ def verify(
                 row["child"],
                 root,
                 spec["slots"][slot],
-                readonly if slot == "reviewer" else child_scope,
+                readonly if slot == "reviewer" or both_readonly else child_scope,
             )
         for row, policy in later:
             check_policy(native, row["child"], root, spec["slots"][row["slot"]], policy)

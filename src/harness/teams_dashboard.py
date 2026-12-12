@@ -96,6 +96,8 @@ def _seat_row(seat, preview):
         alias += f"<small><code>{escape(seat['lineage'])}</code> · epoch {escape(str(seat['epoch']))}</small>"
         alias += f"<small>Role · {escape(seat.get('role') or 'Unavailable')}</small>"
         if "archived" not in seat:
+            if family := seat.get("family"):
+                status += f"<small>{escape(family['summary'])}</small>"
             slots = seat.get("startup_slots")
             if slots is None:
                 status += "<small>Startup readiness unavailable</small>"
