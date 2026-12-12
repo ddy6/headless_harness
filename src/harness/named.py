@@ -284,7 +284,18 @@ def _publish(view):
             identity=view["identity"], prior=view["prior"], lineage=gen[0] if gen else None
         )
     else:
+        from . import refresh
+
         entry = entries.pop(view["name"])
+        identity = entry["identity"]
+        directory = discovery._state_directory() / "deployments" / identity["deployment"]
+        if directory.exists():
+            dep = discovery._registered_deployment(
+                discovery._state_directory(), identity["deployment"]
+            )
+            with store.connect(dep.directory, dep.id, readonly=True) as db:
+                row = next((r for r in store.seats(db) if r["alias"] == identity["alias"]), None)
+                refresh.guard_reconnect(db, row)
     if view["action"] != "unlink":
         entries[view["destination"]] = {**entry, "id": secrets.token_hex(16)}
     data["revision"] += 1
@@ -381,6 +392,14 @@ def status(name):
             generation=proof["generation"],
             seat=launch.roster(repo, recover_status=True, seat=target["alias"])["seat"],
         )
+        if proof["generation"]:
+            from . import refresh
+
+            dep = discovery.deployment_for(repo)
+            with store.connect(dep.directory, dep.id, readonly=True) as db:
+                operation = refresh.latest(db, proof["generation"][0])
+                if operation:
+                    result["refresh"] = refresh.project(operation, db)
         _, checked, pin = inspect(key)
         if proof != checked or target != proof["identity"]:
             raise store.StateConflict("Shortcut changed. Refresh status.")
@@ -459,6 +478,11 @@ def describe(view):
 
 
 def render(payload):
+    if "refresh" in payload:
+        from . import refresh
+
+        print(refresh.describe(payload["refresh"]))
+        return
     if "shortcuts" in payload:
         rows = payload["shortcuts"]
         if not rows:
@@ -473,6 +497,10 @@ def render(payload):
     view = payload.get("shortcut", payload.get("result", {}))
     if "identity" in view:
         print(describe(view))
+        if view.get("refresh"):
+            from . import refresh
+
+            print(refresh.describe(view["refresh"]))
     if payload.get("message"):
         print(payload["message"])
     if payload.get("terminal", {}).get("detached"):
@@ -482,10 +510,25 @@ def render(payload):
 def register(commands, output_flag):
     team = commands.add_parser("team", help="manage private launch names")
     actions = team.add_subparsers(dest="action", required=True)
-    for op in ("list", "status", "name", "rename", "unlink", "preview", "launch", "resume"):
+    for op in (
+        "list",
+        "status",
+        "name",
+        "rename",
+        "unlink",
+        "preview",
+        "launch",
+        "resume",
+        "refresh",
+    ):
         parser = actions.add_parser(op)
         if op != "list":
             parser.add_argument("name")
+        if op == "refresh":
+            choice = parser.add_mutually_exclusive_group()
+            choice.add_argument("--status", action="store_true")
+            for key in ("request", "confirm", "cancel"):
+                choice.add_argument("--" + key, metavar="TICKET")
         if op == "rename":
             parser.add_argument("new")
         if op == "name":
@@ -507,6 +550,10 @@ def register(commands, output_flag):
 
 
 def dispatch(args):
+    if args.action == "refresh":
+        from . import refresh
+
+        return refresh.dispatch(args)
     if args.action == "list":
         return {"shortcuts": [status(k) for k in sorted(index()["entries"])]}
     if args.action == "status":

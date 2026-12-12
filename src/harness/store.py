@@ -242,18 +242,44 @@ def _initialize(directory: Path, deployment_id: str) -> None:
         temporary.replace(marker)
 
 
-def check_marker(marker: Path, deployment_id: str) -> bool:
+def _marker_bytes(marker: Path) -> bytes | None:
     try:
         info = marker.lstat()
     except FileNotFoundError:
-        return False
+        return None
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise StateConflict("Unsafe deployment initialization receipt.")
-    if marker.read_bytes() != (encoded({"deployment": deployment_id}) + "\n").encode():
+    return marker.read_bytes()
+
+
+def check_marker(marker: Path, deployment_id: str) -> bool:
+    actual = _marker_bytes(marker)
+    if actual is None:
+        return False
+    if actual != (encoded({"deployment": deployment_id}) + "\n").encode():
         raise StateConflict(
             "The initialization receipt names a different deployment or is damaged."
         )
     return True
+
+
+@contextmanager
+def read_locked_ledger(directory: Path):
+    """Read the ledger under an existing directory lock, including graph-only stores."""
+    marker = _marker_bytes(directory / "initialized.json")
+    if marker is None:
+        if os.path.lexists(directory / "state.sqlite3"):
+            raise StateConflict("Reconcile the missing deployment receipt before applying a graph.")
+        yield None
+        return
+    try:
+        deployment_id = json.loads(marker)["deployment"]
+    except (ValueError, TypeError, KeyError) as exc:
+        raise StateConflict("Damaged deployment initialization receipt.") from exc
+    if not isinstance(deployment_id, str):
+        raise StateConflict("Damaged deployment initialization receipt.")
+    with _connection(directory, deployment_id, readonly=True) as db:
+        yield db
 
 
 @contextmanager

@@ -46,6 +46,13 @@ struct TerminalProposal: Decodable, Equatable {
     var saved_launch_default: String? = nil
 }
 
+struct FamilyRefresh: Decodable {
+    let identity: NamePreview.Proposal.Identity
+    let phase, name, description: String
+    let review, confirmation, operation: String?
+    let cancellable: Bool?
+}
+
 struct NamePreview: Decodable {
     struct Proposal: Decodable {
         struct Identity: Decodable { let deployment, worktree_key, alias, checkout, provider: String }
@@ -234,6 +241,20 @@ actor TerminalControl {
         }
         actions = Set(hello.terminal_actions)
         guard !actions.isEmpty else { throw ReaderError(hello.reason ?? "Terminal controls are unavailable on this host.") }
+    }
+
+    func familyRefresh(_ target: [String:String], name: String, action: String, ticket: String?) throws -> FamilyRefresh {
+        var fields = target
+        fields["name"] = name
+        fields["action"] = action
+        fields["ticket"] = ticket
+        let result: FamilyRefresh = try exchange("team-refresh", fields)
+        let i = result.identity
+        guard i.deployment == target["deployment"], i.worktree_key == target["worktree_key"],
+              i.alias == target["seat"], result.name == name.lowercased() else {
+            throw ReaderError("The named seat changed. Select the original in Teams.")
+        }
+        return result
     }
 
     func previewName(_ target: [String:String], action: String, name: String, new: String) throws -> NamePreview {

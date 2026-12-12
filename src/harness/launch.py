@@ -805,6 +805,9 @@ def resume_managed(
         raise store.StateConflict("Register this deployment before resuming a managed seat.")
     with store.connect(deployment.directory, deployment.id, readonly=True) as db:
         row = next((r for r in store.seats(db) if r["alias"] == alias), None)
+        from . import refresh
+
+        refresh.guard_reconnect(db, row)
     provider = (row["spec"] or {}).get("provider") if row else None
     if provider in OPERATOR_ADAPTERS:
         raise LaunchUnavailable(

@@ -285,6 +285,11 @@ def _selection(deployment, row):
     if (
         row["phase"] == "active" and row["native_thread"] and row["endpoint"] == DISCONNECTED
     ) or row.get("pending_fork_thread"):
+        if row.get("lineage") and row["phase"] == "active":
+            from . import refresh
+
+            with store.connect(deployment.directory, deployment.id, readonly=True) as db:
+                refresh.guard_reconnect(db, row)
         return "resume"
     raise store.UnresolvedEffect(
         "The existing seat requires inspection before opening. Run harness status."

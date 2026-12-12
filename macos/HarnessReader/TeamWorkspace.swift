@@ -490,13 +490,36 @@ private struct NamePanel: View {
     @State private var control: TerminalControl?
     @State private var text = ""
     @State private var preview: NamePreview?
+    @State private var receipt: FamilyRefresh?
     @State private var busy = false
     @State private var errorMessage = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Launch name").font(.title2.bold())
-            if let preview {
+            if let receipt {
+                ScrollView {
+                    Text(verbatim: receipt.description).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(height: 330)
+                HStack {
+                    if receipt.phase == "preview", let review = receipt.review {
+                        Button("Request owner handoff") { refresh("request", review) }
+                    }
+                    if receipt.phase == "review", let token = receipt.confirmation {
+                        Button("Confirm replacement") { refresh("confirm", token) }.buttonStyle(.borderedProminent)
+                    }
+                    if receipt.phase == "verified", let token = receipt.confirmation {
+                        Button("Finish verified transfer") { refresh("confirm", token) }
+                    }
+                    if ["waiting","review"].contains(receipt.phase) || receipt.cancellable == true, let op = receipt.operation {
+                        Button("Cancel refresh") { refresh("cancel", op) }
+                    }
+                    if ["ready","cancelled"].contains(receipt.phase) {
+                        Button("Review new refresh") { refresh("preview") }
+                    }
+                    Button("Read progress") { refresh("status") }
+                }
+            } else if let preview {
                 let p = preview.proposal
                 Text("\(p.identity.alias) · \(p.identity.provider) · \(p.identity.checkout)").textSelection(.enabled)
                 Text(p.settings.keys.sorted().compactMap { p.settings[$0] ?? nil }.joined(separator: " · "))
@@ -507,7 +530,10 @@ private struct NamePanel: View {
                 }
                 Button("Confirm " + p.action) { apply(preview) }.buttonStyle(.borderedProminent)
             } else {
-                if let current { Text("Current name · \(current)") }
+                if let current {
+                    Text("Current name · \(current)")
+                    Button("Team refresh and progress") { refresh("status") }
+                }
                 TextField("Unique launch name", text: $text)
                 HStack {
                     Button("Preview") { review(current == nil ? "name" : "rename") }.disabled(text.isEmpty)
@@ -515,10 +541,29 @@ private struct NamePanel: View {
                 }
             }
             if !errorMessage.isEmpty { Text(errorMessage).foregroundStyle(.secondary) }
-            Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-        }.padding(20).frame(width: 490).disabled(busy)
+            Button(receipt == nil ? "Cancel" : "Close") { dismiss() }.keyboardShortcut(.cancelAction)
+        }.padding(20).frame(width: receipt == nil ? 490 : 640).disabled(busy)
         .interactiveDismissDisabled(busy)
         .onDisappear { control?.close() }
+    }
+
+    private func refresh(_ action: String, _ ticket: String? = nil) {
+        guard let current, !busy else { return }
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                control?.close()
+                let c = try TerminalControl(cli: cli)
+                control = c
+                try await c.connect(version: version, forDomains: true)
+                receipt = try await c.familyRefresh(target, name: current, action: action, ticket: ticket)
+                errorMessage = ""
+            } catch {
+                receipt = nil
+                errorMessage = error.localizedDescription
+            }
+        }
     }
 
     private func review(_ action: String) {

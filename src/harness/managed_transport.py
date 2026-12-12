@@ -76,6 +76,13 @@ _THREAD_READS = {
     "thread/tokenUsage/read",
 }
 _TERMINAL_THREAD_METADATA = {"thread/name/set", "thread/readState/update"}
+_REFRESH_WRITES = {
+    "turn/start",
+    "turn/steer",
+    "thread/settings/update",
+    "config/batchWrite",
+    "config/value/write",
+}
 _OPENING_READS = _GLOBAL_READS | _THREAD_READS | {"initialize", "thread/list"}
 _TURN_INPUT = {
     "input",
@@ -386,6 +393,9 @@ class ManagedTransport:
         self.preference_ready = lambda: True
         self.offered_profiles = set()
         self._selected_tier = {}
+        self.refresh_frozen = False
+        self.refresh_stop = False
+        self.on_refresh_start = None
         self._requested_tier = {}
         self._tier_observation = False
         self._tier_ack = False
@@ -723,6 +733,14 @@ class ManagedTransport:
         )
         with guard, self._state:
             self._check()
+            if (
+                self.refresh_frozen
+                and request.writer != "refresh"
+                and request.method in _REFRESH_WRITES
+            ):
+                raise ManagedRPCError(
+                    request.method, {"code": -32000}, refusal="Finish or cancel the named refresh."
+                )
             if len(self._requests) >= 128:
                 raise ManagedTransportError("Managed Codex has too many in-flight requests")
             if request.method in {"turn/start", "turn/steer", "thread/settings/update"} and (
@@ -820,6 +838,56 @@ class ManagedTransport:
                 and self._turn_opening is None
                 and not self._turn_responses
             )
+
+    def freeze_refresh(self, thread, boundary):
+        with self._state:
+            if not (
+                self.connection_healthy()
+                and self.idle_after(thread, boundary)
+                and not self._requested_tier
+                and not self._server_requests
+                and not any(r.method in _REFRESH_WRITES for r in self._requests.values())
+            ):
+                return False
+            self.refresh_frozen = True
+            return True
+
+    def refresh_turn(self, thread, operation, prompt, *, tier=None):
+        params = {
+            "threadId": thread,
+            "clientUserMessageId": operation,
+            "input": [{"type": "text", "text": prompt}],
+        }
+        # Mirror the original native turn treatment without saving a new
+        # thread preference or guessing that an absent observation is Default.
+        if tier is not None:
+            if tier not in preferences.TIERS:
+                raise ManagedTransportError("Unsupported original service tier.")
+            params["serviceTier"] = tier
+        if not self.refresh_frozen or not self.connection_healthy():
+            raise ManagedTransportError("Refresh lost its verified terminal.")
+        request = _Request("turn/start", self._turn_params("turn/start", params), "refresh")
+        return self.finish_idle_turn(request, self._submit(request))["turn"]["id"]
+
+    def stop_for_refresh(self, thread, boundary):
+        with self._state:
+            if not self.refresh_frozen or not self.freeze_refresh(thread, boundary):
+                raise ManagedTransportError("Refresh lost its idle owner.")
+            self.refresh_stop = True
+            self._grants = False
+        _stop_process(self._tui)
+
+    def refresh_release(self):
+        if not (
+            self.refresh_stop
+            and self._closing.is_set()
+            and all(p and p.poll() is not None for p in (self._server, self._tui))
+            and all(t and not t.is_alive() for t in (self._frontend, self._reader, self._worker))
+        ):
+            raise ManagedTransportError(
+                "Uncertain original writer shutdown. Inspect the same reservation."
+            )
+        return {"frontend": self._tui.pid, "server": self._server.pid, "stopped": True}
 
     def begin_idle_turn(self, boundary, params, *, eligible=None):
         """Serialize the final idle-boundary check and write, without waiting on a native reply."""
@@ -1287,6 +1355,8 @@ class ManagedTransport:
                     with self._state:
                         if not self._frontend_connected and self._failure is None:
                             self.frontend_stop = "exit-before-connect"
+                    if self.refresh_stop:
+                        return 0
                     self._check()
                     if not self._started:
                         raise ManagedTransportError("Managed Codex did not enroll a native thread")
@@ -1457,6 +1527,9 @@ class ManagedTransport:
                         self._send(message)
             return
         if not _request_id(request_id) or not isinstance(method, str):
+            return
+        if self.refresh_frozen and method in _REFRESH_WRITES:
+            self._refuse(front, request_id, "Finish or cancel the named refresh first.")
             return
         initial_method = "thread/resume" if self._resume_id is not None else "thread/start"
         if method == initial_method and not self._starting:
@@ -2303,6 +2376,8 @@ class ManagedTransport:
             if self._opening_effect == "resuming-terminal" and request.method == "thread/resume":
                 self._opening_effect = "verified-family-restore"
         self._front_send(request.front, {"id": request.frontend_id, "result": result})
+        if self.on_refresh_start:
+            self.on_refresh_start()
 
     def _join(self, turn_id):
         request = self._turn_responses.get(turn_id)

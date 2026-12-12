@@ -316,6 +316,7 @@ def _report(db, state):
         **_cursor(db, state),
         "plan": plan,
         "coordinator_binding": _coordinator_owner(db) if state is not None else None,
+        "refresh_hold": _refresh_hold(db) if state is not None else None,
         "seats": sorted({node["seat"] for _, node in _nodes(plan)}) if plan is not None else [],
         "history": [
             {**dict(row), "detail": json.loads(row["detail"])}
@@ -460,16 +461,31 @@ def _after_apply(db, state, old_nodes, new_nodes, revision, *, preview=False):
     _queue(db, revision, new_nodes[index] if len(new_nodes) > index else None, handoff)
 
 
+@contextmanager
+def _plan_lock(directory, expected_revision, *, readonly):
+    """Serialize first plan creation with refresh confirmation, park and completion."""
+    path = Path(directory)
+    with store.ledger_lock(path, readonly=readonly):
+        if expected_revision is None:
+            from . import refresh
+
+            with store.read_locked_ledger(path) as ledger:
+                if ledger is not None:
+                    refresh.guard_first_plan(ledger)
+        yield
+
+
 def preview(directory, clean, expected_revision):
     """Check the same edit guards in a read transaction, without allocating a revision."""
     require_private_path(directory)
-    with _connection(directory) as db:
+    with _plan_lock(directory, expected_revision, readonly=True), _connection(directory) as db:
         if db is not None:
             db.execute("BEGIN")
         state = _state(db) if db is not None else None
         if (state["revision"] if state is not None else None) != expected_revision:
             raise GraphConflict("The graph revision changed. Read a fresh draft.")
         if state is not None:
+            _check_refresh(db)
             _after_apply(db, state, _nodes(_plan(db, state)), _nodes(clean), None, preview=True)
 
 
@@ -483,13 +499,15 @@ def apply(directory, plan, *, expected_revision):
     # A launch pins the applied plan while reserving its generation under the
     # same deployment lock. Take it before opening or creating graph SQLite.
     with (
-        store.ledger_lock(Path(directory), readonly=False),
+        _plan_lock(directory, expected_revision, readonly=False),
         _connection(directory, write=True, create=expected_revision is None) as db,
     ):
         if db is None:
             raise GraphConflict("The graph revision changed. Read a fresh draft.")
         with store.transaction(db):
             state = _state(db, initialize=expected_revision is None)
+            if state is not None:
+                _check_refresh(db)
             previous = state["revision"] if state is not None else None
             if previous != expected_revision:
                 raise GraphConflict("The graph revision changed. Read a fresh draft.")
@@ -514,7 +532,7 @@ def apply(directory, plan, *, expected_revision):
 
 
 @contextmanager
-def _write(directory):
+def _write(directory, *, refresh=None):
     with _connection(directory, write=True) as db:
         if db is None:
             raise GraphError("Apply a graph plan first.")
@@ -522,7 +540,104 @@ def _write(directory):
             state = _state(db)
             if state is None:
                 raise GraphError("Apply a graph plan first.")
+            _check_refresh(db, refresh)
             yield db, state
+
+
+def _refresh_hold(db):
+    row = db.execute(
+        "SELECT kind,detail FROM events WHERE kind IN ('refresh-held','refresh-released') ORDER BY seq DESC LIMIT 1"
+    ).fetchone()
+    return json.loads(row["detail"]) if row and row["kind"] == "refresh-held" else None
+
+
+def _check_refresh(db, operation=None):
+    hold = _refresh_hold(db)
+    owner = hold and hold["operation"]
+    if owner and owner != operation:
+        raise GraphConflict(
+            f"Finish the pending named refresh {owner} for {hold['seat']} before changing graph ownership."
+        )
+    return owner
+
+
+def refresh_snapshot(directory):
+    with _connection(directory) as db:
+        if db is None:
+            return None
+        db.execute("BEGIN")
+        state = _state(db)
+        return _refresh_pin(db, state) if state else None
+
+
+def _refresh_pin(db, state):
+    current = _current(db, state)
+    return {
+        **_cursor(db, state),
+        "coordinator": _coordinator_owner(db),
+        "owner": [current["lineage"], current["epoch"]] if current else None,
+        "designation": _plan(db, state).get("enrollment", {}).get("coordinator"),
+    }
+
+
+def cancel_refresh(directory, pin, operation, seat):
+    """Compensate only this pre-park hold, never transfer the coordinator."""
+    if pin is None:
+        return
+    with _connection(directory, write=True) as db:
+        if db is None:
+            raise GraphConflict("Reconcile the missing original graph before cancellation.")
+        with store.transaction(db):
+            state = _state(db)
+            if state is None:
+                raise GraphConflict("Reconcile the missing original plan before cancellation.")
+            hold = _refresh_hold(db)
+            if not hold or hold["operation"] != operation:
+                # No hold was committed, or cancellation already released ours.
+                return
+            if hold["seat"] != seat or _refresh_pin(db, state) != pin:
+                raise GraphConflict("Reconcile the original graph hold before cancellation.")
+            _event(db, None, "refresh-released", {"operation": operation, "cancelled": True})
+
+
+def refresh_boundary(directory, pin, operation, seat, lineage, epoch, *, finish=False):
+    """Fence delivery and plan writes until the same replacement is verified."""
+    if pin is None:
+        if refresh_snapshot(directory) is not None:
+            raise GraphConflict("The deployment acquired a graph during review.")
+        return
+    with _write(directory, refresh=operation) as (db, state):
+        held = _check_refresh(db, operation)
+        actual = _refresh_pin(db, state)
+        coordinator = pin["coordinator"]
+        transfer = coordinator and coordinator["seat"] == seat
+        if transfer and (coordinator["lineage"], coordinator["epoch"]) != (lineage, epoch):
+            raise GraphConflict("Reconcile the previous coordinator binding.")
+        if finish and not held:
+            if db.execute(
+                """SELECT 1 FROM events WHERE kind='refresh-released'
+                AND json_extract(detail,'$.operation')=? AND json_extract(detail,'$.cancelled') IS NULL""",
+                (operation,),
+            ).fetchone():
+                return
+            raise GraphConflict("Missing graph refresh reservation.")
+        if (
+            actual != pin
+            or state["blocked"]
+            or (pin["current"] and (pin["current"]["phase"] != "queued" or pin["owner"][0]))
+        ):
+            raise GraphConflict("Settle the assigned graph occurrence before replacement.")
+        if finish:
+            if transfer:
+                _event(
+                    db,
+                    None,
+                    "coordinator-bound",
+                    {"seat": seat, "lineage": lineage, "epoch": epoch + 1},
+                )
+            _event(db, None, "refresh-released", {"operation": operation})
+        elif not held:
+            _event(db, None, "refresh-held", {"operation": operation, "seat": seat})
 
 
 def _scope(seat, lineage, epoch):

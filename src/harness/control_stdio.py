@@ -10,6 +10,7 @@ MAX_LINE = 64 * 1024
 _COMMON = {"schema", "id", "op"}
 _FIELDS = {
     "hello": (set(), set()),
+    "team-refresh": ({"deployment", "worktree_key", "seat", "action", "name"}, {"ticket"}),
     "preview-name": ({"deployment", "worktree_key", "seat", "action", "name"}, {"new"}),
     "apply-name": ({"deployment", "worktree_key", "seat", "ticket"}, set()),
     "seat-access": ({"deployment", "worktree_key", "seat"}, set()),
@@ -86,6 +87,12 @@ class Session:
             return self.tickets.perform(request["ticket"]).result()
         if not _short(request["deployment"], 128) or not _short(request["worktree_key"], 128):
             raise ValueError("Choose an exact deployment and configuration worktree from Teams.")
+        if operation == "team-refresh":
+            from . import refresh
+
+            return refresh.control(
+                (request["deployment"], request["worktree_key"], request["seat"]), request
+            )
         if operation.endswith("-name"):
             from . import named
 

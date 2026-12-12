@@ -133,6 +133,10 @@ class ManagedMailbox:
     ):
         self.deployment = deployment
         self.reservation = reservation
+        self.replacement = None
+        self.rollover = None
+        self.controllers = {}
+        self.boundary = None
         self.alias = alias
         self.worktree = worktree
         self.spec = spec
@@ -265,14 +269,19 @@ class ManagedMailbox:
                 )
                 root = self.previous
             else:
-                store.bind_in_transaction(
-                    db,
-                    self.reservation,
-                    parent=thread,
-                    endpoint=self.endpoint,
-                    policy=policy,
-                    children=self.startup_children,
-                )
+                if self.replacement:
+                    from . import managed_refresh
+
+                    managed_refresh.activate(db, self, policy)
+                else:
+                    store.bind_in_transaction(
+                        db,
+                        self.reservation,
+                        parent=thread,
+                        endpoint=self.endpoint,
+                        policy=policy,
+                        children=self.startup_children,
+                    )
                 root = mail.Root(self.reservation["lineage"], self.reservation["epoch"], thread)
             if self.connection_receipt is not None:
                 requested = self.connection_receipt.get("domain_revision", 0)
@@ -315,7 +324,9 @@ class ManagedMailbox:
                 raise ActorUnavailable("Unrecognized managed thread.")
             first = self.root is None
             if first:
-                if self.transport.writer_for(thread, turn) != "terminal":
+                if self.transport.writer_for(thread, turn) != (
+                    "refresh" if self.replacement else "terminal"
+                ):
                     raise ActorUnavailable("The original interactive turn has not been verified.")
                 policy = {
                     **self.permissions.binding(),
@@ -491,6 +502,8 @@ class ManagedMailbox:
 
     def disconnected(self):
         self._close_usage()
+        if self.rollover:
+            return
         if self.root is None:
             stopped = getattr(self.transport, "stopped_frontend", lambda: None)()
             if not isinstance(stopped, dict):
@@ -613,8 +626,14 @@ class ManagedMailbox:
                         self.usage.turn_completed(turn["id"], stamp=stamp, timed=stamp is not None)
                     except (ValueError, OSError, sqlite3.Error):
                         self._close_usage()
-            if self.graph is not None:
-                self.graph.finished_turn(turn)
+            self.boundary = turn["id"] if turn.get("status") == "completed" else None
+            if getattr(self.transport, "refresh_frozen", False):
+                signal_endpoint(self.endpoint, "@refresh")
+            else:
+                if self.graph is not None:
+                    self.graph.finished_turn(turn)
+                if self.spec.get("managed_startup_roles"):
+                    signal_endpoint(self.endpoint, "@refresh")
 
     def tool(self, params):
         try:
@@ -622,6 +641,7 @@ class ManagedMailbox:
                 root = self.root
             if (
                 root is None
+                or getattr(self.transport, "refresh_frozen", False)
                 or params.get("threadId") != root.thread
                 or params.get("namespace") not in (None, "functions")
                 or not self.transport.admitted_turn(root.thread, params.get("turnId"))
@@ -786,6 +806,13 @@ class ManagedMailbox:
             return {"success": False, "contentItems": [{"type": "inputText", "text": str(exc)}]}
 
     def receive(self, message_id):
+        if message_id == "@refresh":
+            from .managed_refresh import handle
+
+            handle(self)
+            return
+        if getattr(self.transport, "refresh_frozen", False):
+            return
         if message_id == "@graph" and self.graph is not None:
             self.graph.check()
             return
@@ -858,11 +885,12 @@ def run(
     previous=None,
     on_writer=None,
     permission_pin=None,
+    controllers=None,
 ):
     from .managed_transport import ManagedTransportError
 
     try:
-        return _run_session(
+        result = _run_session(
             deployment,
             reservation,
             alias,
@@ -872,7 +900,30 @@ def run(
             previous,
             on_writer,
             permission_pin,
+            **({"controllers": controllers} if controllers else {}),
         )
+        while isinstance(result, ManagedMailbox):
+            from . import managed_refresh
+
+            owner = result
+            try:
+                op, spec = managed_refresh.released(owner)
+                result = _run_session(
+                    deployment,
+                    op["reservation"],
+                    alias,
+                    worktree,
+                    spec,
+                    [spec["provider_build"]["entry"]],
+                    None,
+                    on_writer,
+                    replacement=op,
+                    controllers=owner.controllers,
+                )
+            except Exception as error:
+                managed_refresh.failure(owner, error)
+                raise
+        return result
     except ManagedTransportError as error:
         raise store.UnresolvedEffect(f"Managed terminal connection stopped: {error}") from error
 
@@ -925,7 +976,18 @@ def seat_lock(directory, lineage):
 
 
 def _run_session(
-    deployment, reservation, alias, worktree, spec, argv, previous, on_writer, permission_pin=None
+    deployment,
+    reservation,
+    alias,
+    worktree,
+    spec,
+    argv,
+    previous,
+    on_writer,
+    permission_pin=None,
+    *,
+    replacement=None,
+    controllers=None,
 ):
     from . import codex_compat, development, host
     from .managed_transport import ManagedTransport
@@ -940,6 +1002,19 @@ def _run_session(
 
     with ExitStack() as stack:
         stack.enter_context(seat_lock(deployment.directory, reservation["lineage"]))
+        if replacement:
+            from . import managed_refresh
+
+            managed_refresh.validate_name(replacement)
+            with store.connect(deployment.directory, deployment.id, readonly=True) as db:
+                from . import lifecycle, refresh
+
+                lifecycle._candidate(db, refresh.root_of(replacement["proof"]), reservation)
+                if (
+                    refresh.latest(db, reservation["lineage"]) != replacement
+                    or domains.desired(db) != replacement["pin"]["domains"]
+                ):
+                    raise store.StateConflict("Refresh or domain choice changed after release.")
         grant = None
         dev_mode = spec.get("managed_development") is True
         if previous and spec.get("managed_workspace_write") is True:
@@ -1043,6 +1118,19 @@ def _run_session(
             if grant and "repository_access" in grant and grant.get("from", {}).get("profile"):
                 prior_profiles.add((previous.thread, grant["from"]["profile"]))
             permissions = replace(permissions, prior_actor_profiles=tuple(prior_profiles))
+        if replacement:
+            from dataclasses import replace
+
+            # The native profile name changes with the epoch. Compare the full
+            # workspace policy under the old identity before any native launch.
+            old = replacement["pin"]["policy"]
+            normalized = replace(permissions, name=old["profile"], base_name=None)
+            if {
+                "approval": "on-request",
+                "actor_mode": MODE,
+                **normalized.binding(),
+            } != old or build != replacement["pin"]["build"]:
+                raise store.StateConflict("The saved refresh permission scope or host changed.")
         if grant and grant["to"] != permissions.binding():
             raise store.StateConflict("The authorized permission scope changed before reconnect.")
         resume_id = previous.thread if previous else None
@@ -1062,7 +1150,7 @@ def _run_session(
                 permission_grant=grant,
             )
         restore_settings = settings
-        thread_choice = prefs.get("thread", {})
+        thread_choice = replacement["pin"]["settings"] if replacement else prefs.get("thread", {})
         tier = thread_choice.get("serviceTier")
         substitute = spec.get("_substitute")
         if substitute:
@@ -1136,6 +1224,18 @@ def _run_session(
             permissions=permissions,
             on_writer=bound_writer,
         )
+        mailbox.replacement = replacement
+        # Only an in-process host adapter can supply a qualified job controller.
+        # Never import controller code from a project or a client request.
+        mailbox.controllers = {
+            k: v
+            for k, v in (controllers or {}).items()
+            if v.controller_id == k
+            and v.confined is True
+            and v.fenced is True
+            and callable(getattr(v, "fence", None))
+            and callable(getattr(v, "inspect", None))
+        }
         stack.callback(mailbox.disconnected)
         options = {}
         spec_tool = TOOL_SPEC
@@ -1161,7 +1261,13 @@ def _run_session(
                 "available enrolled handler. Use the returned slot for a native follow-up carrying "
                 "the claim IDs. A child can only read or acknowledge its assigned claims."
             )
-        attempt = {"attempt": store.new_id(), "build": build, "compatibility": compatibility}
+        attempt = {
+            "attempt": store.new_id(),
+            "build": build,
+            "compatibility": compatibility,
+            "refresh_v1": True,
+            "refresh_controllers": sorted(mailbox.controllers),
+        }
         attempt.update(
             domain_revision=domain_policy["revision"],
             writer_pid=os.getpid(),
@@ -1201,6 +1307,8 @@ def _run_session(
             )
         )
         mailbox.transport = transport
+        if replacement:
+            terminal_settings.verify_available(transport, settings, tier)
         if previous:
             try:
                 terminal_settings.verify_available(transport, settings, tier)
@@ -1361,6 +1469,11 @@ def _run_session(
             transport.root_permissions = selected_root
         if previous:
             transport.family_restored()
+        if replacement:
+            # Native restoration selects the attested mixed profiles before any
+            # frontend can attach. Only verification may start the first turn.
+            transport.refresh_frozen = True
+            transport.on_refresh_start = lambda: signal_endpoint(mailbox.endpoint, "@refresh")
         reader, closer = socket.socketpair()
         stack.enter_context(reader)
         stack.enter_context(closer)
@@ -1384,6 +1497,8 @@ def _run_session(
         finally:
             closer.sendall(b"x")
             worker.join()
+        if mailbox.rollover:
+            return mailbox
         if code or mailbox.root is None:
             raise store.UnresolvedEffect(
                 "Managed terminal stopped before a verified clean exit. Inspect harness status."

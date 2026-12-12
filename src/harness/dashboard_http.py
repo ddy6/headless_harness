@@ -188,6 +188,7 @@ def server(*, controls=True):
                     "preview",
                     "confirm",
                     "preview-domains",
+                    "team-refresh",
                     "seat-access",
                     "preview-access",
                     "apply-access",
@@ -244,7 +245,18 @@ def server(*, controls=True):
                 values = dict(pairs)
                 if len(values) != len(pairs):
                     raise ValueError("Duplicate form field.")
-                if parts[3].endswith("-access"):
+                if parts[3] == "team-refresh":
+                    from . import refresh
+
+                    if set(values) not in (
+                        {"alias", "name", "action"},
+                        {"alias", "name", "action", "ticket"},
+                    ):
+                        raise ValueError("Invalid named refresh request.")
+                    view = refresh.control((*target, values["alias"]), values)
+                    document = dashboard_forms.refresh_page(view)
+                    status = 200
+                elif parts[3].endswith("-access"):
                     from . import repository_access as access
 
                     repo = teams.selected_worktree(*target)

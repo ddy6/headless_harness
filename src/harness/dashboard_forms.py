@@ -58,6 +58,44 @@ def _form(op, base, inputs, button, *, action="preview"):
     )
 
 
+def _refresh_form(alias, name, action, label, ticket=None):
+    fields = _hidden("alias", alias) + _hidden("name", name) + _hidden("action", action)
+    if ticket:
+        fields += _hidden("ticket", ticket)
+    return (
+        '<form method="post" action="team-refresh">'
+        + fields
+        + "<button>"
+        + escape(label)
+        + "</button></form>"
+    )
+
+
+def refresh_page(view):
+    def button(action, label, key=None):
+        return _refresh_form(
+            view["identity"]["alias"], view["name"], action, label, view[key] if key else None
+        )
+
+    content = (
+        '<article><pre style="white-space:pre-wrap;overflow-wrap:anywhere">'
+        + escape(view["description"])
+        + "</pre></article>"
+    )
+    phase = view["phase"]
+    if phase == "preview":
+        content += button("request", "Request owner handoff", "review")
+    if phase == "review":
+        content += button("confirm", "Confirm replacement", "confirmation")
+    if phase == "verified":
+        content += button("confirm", "Finish verified transfer", "confirmation")
+    if phase in ("waiting", "review") or view.get("cancellable"):
+        content += button("cancel", "Cancel refresh", "operation")
+    if phase in ("ready", "cancelled"):
+        content += button("preview", "Review a new refresh")
+    return page("Refresh " + view["name"], content + button("status", "Read progress"), back="./")
+
+
 def manage(repo, role=None):
     view = dashboard_config.workspace(repo)
     team, raw, base = view["team"], view["raw"], view["base"]
@@ -115,6 +153,7 @@ def manage(repo, role=None):
                         "rename", base, seat + _input("new", "New launch name"), "Review rename"
                     )
                     + _form("unlink", base, seat, "Review unlink")
+                    + _refresh_form(alias, key, "status", "Team refresh and progress")
                 )
             else:
                 shortcuts = _form(

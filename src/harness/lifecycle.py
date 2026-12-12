@@ -2,6 +2,7 @@
 
 import json
 import secrets
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 from . import jobs, store, waits
@@ -112,7 +113,7 @@ def park(db, root, *, summary, next_decision, grants, bounds, proof):
     )
     if len(details.encode()) > 16384:
         raise ValueError("Handoff exceeds 16 KiB.")
-    with store.transaction(db):
+    with nullcontext() if db.in_transaction else store.transaction(db):
         row = generation(db, root, "active")
         _proof(db, root, row, proof, "parked")
         inventory = _inventory(db, root)
@@ -159,7 +160,7 @@ def resume(db, root, proof):
 def prepare_successor(db, root, handoff, *, spec, config_digest, worktree):
     if not spec.get("role_revision") or not config_digest or not worktree:
         raise ValueError("The candidate requires its resolved launch specification.")
-    with store.transaction(db):
+    with nullcontext() if db.in_transaction else store.transaction(db):
         generation(db, root, "parked")
         _unreserved(db, root.lineage)
         parked = db.execute(
@@ -259,87 +260,91 @@ def cancel_candidate(db, root, reservation, *, absent_intent, absence_receipt):
         store.event(db, "successor-cancelled", root.lineage, root.epoch, {"intent": row["id"]})
 
 
-def activate(
+def activate(db, root, reservation, **evidence):
+    with store.transaction(db):
+        activate_in_transaction(db, root, reservation, **evidence)
+
+
+def activate_in_transaction(
     db, root, reservation, *, proof, parent, endpoint, policy, children, controller_proofs, adoption
 ):
-    with store.transaction(db):
-        previous = generation(db, root, "parked")
-        _proof(db, root, previous, proof, "released", reservation["intent"])
-        candidate = _candidate(db, root, reservation)
-        if not parent or parent == root.thread or not endpoint or not policy:
-            raise store.StateConflict("A verified new top-level writer is required.")
-        spec = json.loads(candidate["spec"])
-        if adoption != {
-            "intent": candidate["id"],
-            "parent": parent,
-            "top_level": True,
-            "config_digest": candidate["config_digest"],
-            "role_revision": spec["role_revision"],
-            "worktree": candidate["worktree"],
-        }:
-            raise store.StateConflict("The actual candidate does not match its pinned launch.")
-        expected = {
-            (name, i): (slot["role"], slot["model"], slot["effort"])
-            for name, slot in spec["slots"].items()
-            if slot["activation"] == "startup"
-            for i in range(slot["count"])
-        }
-        actual = {(c["slot"], c["ordinal"]): (c["role"], c["model"], c["effort"]) for c in children}
-        if expected != actual or len(actual) != len(children):
-            raise store.StateConflict("The candidate needs verified READY for each startup slot.")
-        epoch = candidate["epoch"]
-        db.execute("UPDATE lineages SET epoch=? WHERE id=?", (epoch, root.lineage))
-        db.execute(
-            "UPDATE generations SET phase='superseded' WHERE lineage=? AND epoch=?",
-            (root.lineage, root.epoch),
-        )
-        db.execute(
-            """INSERT INTO generations(lineage,epoch,phase,config_digest,role_revision,worktree)
-           VALUES(?,?,'reserved',?,?,?)""",
-            (
-                root.lineage,
-                epoch,
-                candidate["config_digest"],
-                spec["role_revision"],
-                candidate["worktree"],
-            ),
-        )
-        db.execute(
-            "INSERT INTO launch_intents VALUES(?,?,?,?,'attempted')",
-            (candidate["id"], root.lineage, epoch, candidate["nonce_hash"]),
-        )
-        db.execute(
-            "INSERT INTO launch_specs VALUES(?,?,NULL)", (candidate["id"], candidate["spec"])
-        )
-        store.bind_in_transaction(
-            db, reservation, parent=parent, endpoint=endpoint, policy=policy, children=children
-        )
-        fenced = {
-            r[0]
-            for r in db.execute(
-                "SELECT job FROM controller_transfers WHERE intent=? AND state='unknown'",
-                (candidate["id"],),
-            )
-        }
-        if fenced != set(controller_proofs):
-            raise store.UnresolvedEffect(
-                "The controller receipts must match the original reserved transfers."
-            )
-        jobs.transfer_jobs(db, root.lineage, root.epoch, epoch, controller_proofs)
-        db.execute(
-            "UPDATE controller_transfers SET state='transferred' WHERE intent=?", (candidate["id"],)
-        )
-        db.execute(
-            "UPDATE transitions SET phase='activated',receipt=? WHERE id=?",
-            (proof.receipt, candidate["id"]),
-        )
-        store.event(
-            db,
-            "successor-activated",
+    if not db.in_transaction:
+        raise store.StateConflict("Activation must share the admission transaction.")
+    previous = generation(db, root, "parked")
+    _proof(db, root, previous, proof, "released", reservation["intent"])
+    candidate = _candidate(db, root, reservation)
+    if not parent or parent == root.thread or not endpoint or not policy:
+        raise store.StateConflict("A verified new top-level writer is required.")
+    spec = json.loads(candidate["spec"])
+    if adoption != {
+        "intent": candidate["id"],
+        "parent": parent,
+        "top_level": True,
+        "config_digest": candidate["config_digest"],
+        "role_revision": spec["role_revision"],
+        "worktree": candidate["worktree"],
+    }:
+        raise store.StateConflict("The actual candidate does not match its pinned launch.")
+    expected = {
+        (name, i): (slot["role"], slot["model"], slot["effort"])
+        for name, slot in spec["slots"].items()
+        if slot["activation"] == "startup"
+        for i in range(slot["count"])
+    }
+    actual = {(c["slot"], c["ordinal"]): (c["role"], c["model"], c["effort"]) for c in children}
+    if expected != actual or len(actual) != len(children):
+        raise store.StateConflict("The candidate needs verified READY for each startup slot.")
+    epoch = candidate["epoch"]
+    db.execute("UPDATE lineages SET epoch=? WHERE id=?", (epoch, root.lineage))
+    db.execute(
+        "UPDATE generations SET phase='superseded' WHERE lineage=? AND epoch=?",
+        (root.lineage, root.epoch),
+    )
+    db.execute(
+        """INSERT INTO generations(lineage,epoch,phase,config_digest,role_revision,worktree)
+       VALUES(?,?,'reserved',?,?,?)""",
+        (
             root.lineage,
             epoch,
-            {"previous": root.epoch, "handoff": candidate["handoff"]},
+            candidate["config_digest"],
+            spec["role_revision"],
+            candidate["worktree"],
+        ),
+    )
+    db.execute(
+        "INSERT INTO launch_intents VALUES(?,?,?,?,'attempted')",
+        (candidate["id"], root.lineage, epoch, candidate["nonce_hash"]),
+    )
+    db.execute("INSERT INTO launch_specs VALUES(?,?,NULL)", (candidate["id"], candidate["spec"]))
+    store.bind_in_transaction(
+        db, reservation, parent=parent, endpoint=endpoint, policy=policy, children=children
+    )
+    fenced = {
+        r[0]
+        for r in db.execute(
+            "SELECT job FROM controller_transfers WHERE intent=? AND state='unknown'",
+            (candidate["id"],),
         )
+    }
+    if fenced != set(controller_proofs):
+        raise store.UnresolvedEffect(
+            "The controller receipts must match the original reserved transfers."
+        )
+    jobs.transfer_jobs(db, root.lineage, root.epoch, epoch, controller_proofs)
+    db.execute(
+        "UPDATE controller_transfers SET state='transferred' WHERE intent=?", (candidate["id"],)
+    )
+    db.execute(
+        "UPDATE transitions SET phase='activated',receipt=? WHERE id=?",
+        (proof.receipt, candidate["id"]),
+    )
+    store.event(
+        db,
+        "successor-activated",
+        root.lineage,
+        epoch,
+        {"previous": root.epoch, "handoff": candidate["handoff"]},
+    )
 
 
 def retire(db, root, *, proof, decline_messages):
