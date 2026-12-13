@@ -188,22 +188,133 @@ def _stamp(event):
     return value
 
 
+_YIELDED = re.compile(
+    r"Script running with cell ID ([A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)*)\n"
+    r"Wall time [0-9]+(?:\.[0-9]+)? seconds\nOutput:\n"
+)
+
+
+def _collects(call, cell):
+    if call.get("name") != "wait" or not isinstance(call.get("arguments"), str):
+        return False
+    args = json.loads(call["arguments"], object_pairs_hook=native_poll._unique)
+    return (
+        isinstance(args, dict)
+        and args.get("cell_id") == cell
+        and set(args) <= {"cell_id", "yield_time_ms", "max_tokens", "terminate"}
+        and args.get("terminate", False) is False
+        and all(
+            type(args[k]) is int and args[k] > 0
+            for k in ("yield_time_ms", "max_tokens")
+            if k in args
+        )
+    )
+
+
+def _timer_script(call, cycle):
+    """Only a single literal timer call can account for a yielded exec."""
+    body = native_poll._exec_input(call)
+    if body.startswith("// @exec:"):
+        header, _, body = body.partition("\n")
+        settings = json.loads(
+            header.removeprefix("// @exec:"), object_pairs_hook=native_poll._unique
+        )
+        if not (
+            isinstance(settings, dict)
+            and set(settings) <= {"yield_time_ms", "max_output_tokens"}
+            and all(type(n) is int and n > 0 for n in settings.values())
+        ):
+            return False
+    # Accept the stock inline and local-result forms. Never evaluate tool input.
+    action = r"""(?:"action"|'action'|action)\s*:\s*(?:"timer"|'timer')"""
+    value = re.escape(cycle)
+    token = rf"""(?:"cycle"|'cycle'|cycle)\s*:\s*(?:"{value}"|'{value}')"""
+    params = rf"(?:{action}\s*,\s*{token}|{token}\s*,\s*{action})"
+    invocation = rf"await\s+tools\.harness_wait\(\s*\{{\s*{params}\s*,?\s*\}}\s*\)"
+    local = rf"(?:const|let|var)\s+(?P<result>[a-zA-Z_]\w*)\s*=\s*{invocation}(?:\s*;|\n)\s*"
+    for prefix, expression in (("", invocation), (local, "(?P=result)")):
+        for output in (expression, rf"JSON\.stringify\(\s*{expression}\s*\)"):
+            if re.fullmatch(prefix + rf"text\(\s*{output}\s*\);?", body):
+                return True
+    return False
+
+
+def _timer_exchange(rows, cycle):
+    """One authenticated exec, optionally collected in order on its own host cell."""
+    if not rows or len(rows) % 2:
+        return False
+    cell = None
+    seen = set()
+    for pos in range(0, len(rows), 2):
+        call, result = rows[pos : pos + 2]
+        kind = "custom_tool_call" if pos == 0 else "function_call"
+        ident = call.get("call_id")
+        if (
+            call.get("type") != kind
+            or call.get("namespace") not in (None, "functions")
+            or not isinstance(ident, str)
+            or not ident.strip()
+            or ident in seen
+            or result.get("type") != kind + "_output"
+            or result.get("call_id") != ident
+            or any(
+                key in frame
+                for frame in (call, result)
+                for key in ("error", "terminated", "timed_out")
+            )
+        ):
+            return False
+        seen.add(ident)
+        if pos == 0:
+            if call.get("name") != "exec" or (len(rows) > 2 and not _timer_script(call, cycle)):
+                return False
+        elif not _collects(call, cell):
+            return False
+        output = result.get("output")
+        if pos + 2 == len(rows):
+            # Older uninterrupted tool pairs can omit the result body. A wait cannot.
+            if not pos and "output" not in result:
+                return True
+            return (
+                isinstance(output, list)
+                and len(output) == 2
+                and all(
+                    isinstance(block, dict)
+                    and block.get("type") == "input_text"
+                    and isinstance(block.get("text"), str)
+                    for block in output
+                )
+                and re.fullmatch(
+                    r"Script completed\nWall time [0-9]+(?:\.[0-9]+)? seconds\nOutput:\n",
+                    output[0]["text"],
+                )
+                is not None
+                and json.loads(output[1]["text"], object_pairs_hook=native_poll._unique)
+                == {"final": final(cycle)}
+            )
+        yielded = _YIELDED.fullmatch(output) if isinstance(output, str) else None
+        if not yielded or (cell is not None and cell != yielded[1]):
+            return False
+        cell = yielded[1]
+    return False
+
+
 def _timer_history(child, grant, assigned, finished):
-    """Join the authenticated timer callback to the sole tool in that child turn."""
-    receipt = None
+    """Join the sole reserved timer to one directed input and its bounded tool history."""
+    tools = []
     latest = finished
-    called = incoming = False
+    incoming = replied = False
     for event in child:
         p = event["payload"]
         kind = p.get("type")
         if event["type"] == "event_msg":
             if kind in ("task_started", "turn_started"):
                 return (
-                    called
-                    and incoming
+                    incoming
                     and p.get("turn_id") == grant.timer_turn
                     and p.get("root_turn_id") == grant.origin
                     and assigned <= _stamp(event) <= latest
+                    and _timer_exchange(tools[::-1], grant.cycle)
                 )
             if kind in ("turn_aborted", "task_complete", "turn_complete", "user_message"):
                 return False
@@ -212,7 +323,8 @@ def _timer_history(child, grant, assigned, finished):
         meta = p.get("internal_chat_message_metadata_passthrough", {})
         stamp = _stamp(event)
         if (
-            not isinstance(meta, dict)
+            incoming
+            or not isinstance(meta, dict)
             or meta.get("turn_id", grant.timer_turn) != grant.timer_turn
             or stamp > latest
         ):
@@ -220,32 +332,18 @@ def _timer_history(child, grant, assigned, finished):
         latest = stamp
         if kind == "agent_message":
             if (
-                incoming
-                or not called
-                or meta.get("turn_id") != grant.timer_turn
+                meta.get("turn_id") != grant.timer_turn
                 or p.get("author") != "/root"
                 or p.get("recipient") != "/root/reviewer"
             ):
                 return False
             incoming = True
-            continue
-        if kind == "message" and p.get("role") == "assistant" and receipt is None:
-            continue
-        ident = p.get("call_id")
-        if not isinstance(ident, str) or not ident.strip():
-            return False
-        if kind == "custom_tool_call_output" and receipt is None:
-            receipt = ident
-        elif (
-            kind == "custom_tool_call"
-            and not called
-            and ident == receipt
-            and p.get("namespace") in (None, "functions")
-            and p.get("name") == "exec"
-        ):
-            called = True
+        elif kind == "message" and p.get("role") == "assistant":
+            if tools or replied:
+                return False
+            replied = True
         else:
-            return False
+            tools.append(p)
     return False
 
 
@@ -268,7 +366,7 @@ def _assignment_boundary(parent, grant, assignment_id, assigned):
     return False
 
 
-def matches_assignment(p, grant, assignment_id, *, corroborate=None):
+def matches_assignment(p, grant, assignment_id, *, corroborate=None, continued=False):
     meta = p.get("internal_chat_message_metadata_passthrough")
     if not (
         p.get("type") == "function_call"
@@ -288,7 +386,7 @@ def matches_assignment(p, grant, assignment_id, *, corroborate=None):
         return False
     message = args["message"]
     if message == assignment(grant.cycle):
-        return True
+        return not continued or (corroborate is not None and corroborate())
     # Recognize only framing. Never decrypt, persist or authenticate by ciphertext.
     return (
         corroborate is not None
@@ -412,6 +510,30 @@ def trace(grant, turn, assignment_id, report, *, verified_pair=None):
             break
     else:
         raise store.StateConflict("Missing child completion.")
+    # A visible assignment proves its text, never the identity of a yielded cell.
+    # Bound the extra evidence to the same indexed reviewer turn.
+    timer_turn = []
+    for event in child_events:
+        timer_turn.append(event)
+        if event["type"] == "event_msg" and event["payload"].get("type") in (
+            "task_started",
+            "turn_started",
+        ):
+            break
+    tools = [
+        e["payload"]
+        for e in reversed(timer_turn)
+        if e["type"] == "response_item"
+        and e["payload"].get("type")
+        in ("custom_tool_call", "custom_tool_call_output", "function_call", "function_call_output")
+    ]
+    continued = bool(tools) and not (
+        len(tools) == 2
+        and tools[0].get("name") in ("exec", "harness_wait")
+        and tools[1].get("type") == tools[0]["type"] + "_output"
+        and tools[0].get("call_id") == tools[1].get("call_id")
+        and (tools[0]["name"] == "harness_wait" or isinstance(tools[1].get("output"), list))
+    )
     native = grant.mode == hybrid.NATIVE
     if not native:
         check(grant.mode == hybrid.OPEN and turn == grant.boundary, "Mailbox wait ended.")
@@ -421,16 +543,18 @@ def trace(grant, turn, assignment_id, report, *, verified_pair=None):
 
     def match(event):
         def corroborate():
-            # A protected call needs both the live writer's interaction and completion
+            # Protected and continued calls need both the live writer's interaction and completion
             # and the original timer turn in the independently indexed child history.
             return (
                 verified_pair == (assignment_id, grant.child, grant.timer_turn)
                 and bool(grant.origin)
                 and _assignment_boundary(parent, grant, assignment_id, _stamp(event))
-                and _timer_history(child_events, grant, _stamp(event), finished)
+                and _timer_history(timer_turn, grant, _stamp(event), finished)
             )
 
-        return matches_assignment(event["payload"], grant, assignment_id, corroborate=corroborate)
+        return matches_assignment(
+            event["payload"], grant, assignment_id, corroborate=corroborate, continued=continued
+        )
 
     for event in parent:
         p = event["payload"]

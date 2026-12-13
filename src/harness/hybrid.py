@@ -34,7 +34,9 @@ ASSIGN = (
 REVIEWER = (
     "For a Harness timer assignment the local call replaces all chunked sleeps and guarded checks. "
     "Call harness_wait once with action timer and the assigned "
-    "cycle. This single local wait owns the deadline. Return its final text verbatim once. "
+    'cycle using text(await tools.harness_wait({action:"timer",cycle:"<cycle>"})). '
+    "This single local wait owns the deadline. If exec yields, use functions.wait only on "
+    "that same cell until complete. Return its final text verbatim once. "
     "Do no other work, progress messages, polling, pushes, transfers or handle inspection. "
     "On refusal report held once. Do not retry."
 )

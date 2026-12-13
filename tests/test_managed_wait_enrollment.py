@@ -421,9 +421,9 @@ def hybrid_box(start, monkeypatch):
     return box, now
 
 
-def reserve_hybrid(box, mode):
+def reserve_hybrid(box, mode, delay=5):
     box.transport.mode = mode
-    args = dict(action="prepare", handle=HANDLE, due_in_seconds=5)
+    args = dict(action="prepare", handle=HANDLE, due_in_seconds=delay)
     packet = result(callback(box, TOOL, args))
     assert packet["mode"] == mode and packet["allowance"] == 1
     assert not callback(box, TOOL, args)["success"]
@@ -712,18 +712,216 @@ def test_return_order_and_result(hybrid_box, monkeypatch, tmp_path, mode, protec
     )
 
 
+@pytest.mark.parametrize("mode", ["open", "native"])
+@pytest.mark.parametrize(
+    "delay,count,outcome",
+    [
+        (46, 1, "completed"),
+        (120, 2, "running"),
+        (300, 5, "failed"),
+        (600, 10, "completed"),
+        (600, 60, "running"),
+    ],
+)
+@pytest.mark.parametrize("visible", [False, True])
+def test_timer_continuations(
+    hybrid_box, monkeypatch, tmp_path, mode, delay, count, outcome, visible
+):
+    check_timer_report(
+        hybrid_box,
+        monkeypatch,
+        tmp_path,
+        mode,
+        outcome,
+        protected=True,
+        delay=delay,
+        continuations=count,
+        visible=visible,
+    )
+
+
+@pytest.mark.parametrize("mode", ["open", "native"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "extra-code-in-timer",
+        "stale-timer",
+        "wrong-cell",
+        "changed-cell",
+        "malformed",
+        "interim-output",
+        "termination",
+        "boolean-time",
+        "other-tool",
+        "namespace",
+        "unsupported",
+        "duplicate-key",
+        "missing-yield",
+        "orphan",
+        "overlap",
+        "reused",
+        "missing-id",
+        "wrong-id",
+        "foreign-turn",
+        "backward",
+        "extra-call",
+        "mixed-input",
+        "early-message",
+        "unfinished",
+        "stale",
+        "ambiguous",
+        "extra-output",
+        "conflicting-error",
+        "duplicate-completion",
+        "duplicate-final",
+        "wrong-actor",
+        "wrong-target",
+        "duplicate-interaction",
+        "mixed-child",
+        "wrong-poll",
+    ],
+)
+@pytest.mark.parametrize("visible", [False, True])
+def test_unproven_timer_continuation(hybrid_box, monkeypatch, tmp_path, mode, fault, visible):
+    check_timer_report(
+        hybrid_box,
+        monkeypatch,
+        tmp_path,
+        mode,
+        fault,
+        protected=True,
+        delay=120,
+        continuations=2,
+        visible=visible,
+    )
+
+
+def yield_timer(child, cycle, count, fault, entry):
+    # The callback and grant are real. Only the host's indexed frames are simulated.
+    output = "Script running with cell ID g2:2\nWall time 31.0 seconds\nOutput:\n"
+    completed = [
+        dict(type="input_text", text="Script completed\nWall time 15.0 seconds\nOutput:\n"),
+        dict(type="input_text", text=json.dumps({"final": "WAIT_READY " + cycle})),
+    ]
+    child[2]["payload"]["input"] = (
+        'text(await tools.harness_wait({action:"timer",cycle:"' + cycle + '"}))\n'
+    )
+    if count > 2:
+        child[2]["payload"]["input"] = (
+            "const result = await tools.harness_wait("
+            + json.dumps(dict(action="timer", cycle=cycle))
+            + "); text(JSON.stringify(result));"
+        )
+    if count == 60:
+        child[2]["payload"]["input"] = (
+            '// @exec: {"yield_time_ms":10000}\n' + child[2]["payload"]["input"]
+        )
+    first = child[3]["payload"]
+    first["output"] = output
+    for index in range(count):
+        uid = f"continuation-{index}"
+        child[-2:-2] = [
+            entry(
+                "function_call",
+                namespace="functions",
+                name="wait",
+                call_id=uid,
+                arguments=json.dumps(dict(cell_id="g2:2", yield_time_ms=60000)),
+            ),
+            entry(
+                "function_call_output",
+                call_id=uid,
+                output=completed if index == count - 1 else output,
+            ),
+        ]
+    for item in child[4:-2]:
+        item["timestamp"] = 2
+    call, receipt = (item["payload"] for item in child[-4:-2])
+    if fault == "extra-code-in-timer":
+        child[2]["payload"]["input"] += "text(1)"
+    elif fault == "stale-timer":
+        child[2]["payload"]["input"] = child[2]["payload"]["input"].replace(cycle, "old")
+    elif fault == "wrong-cell":
+        call["arguments"] = '{"cell_id":"g2:1"}'
+    elif fault == "changed-cell":
+        child[5]["payload"]["output"] = output.replace("g2:2", "g2:3")
+    elif fault == "malformed":
+        first["output"] = output.replace("g2:2", "")
+    elif fault == "interim-output":
+        first["output"] += "result"
+    elif fault == "termination":
+        call["arguments"] = '{"cell_id":"g2:2","terminate":true}'
+    elif fault == "boolean-time":
+        call["arguments"] = '{"cell_id":"g2:2","yield_time_ms":true}'
+    elif fault == "other-tool":
+        call["name"] = "exec"
+    elif fault == "namespace":
+        call["namespace"] = "other"
+    elif fault == "unsupported":
+        call["arguments"] = '{"cell_id":"g2:2","extra":true}'
+    elif fault == "duplicate-key":
+        call["arguments"] = '{"cell_id":"g2:3","cell_id":"g2:2"}'
+    elif fault == "missing-yield":
+        first["output"] = completed
+    elif fault == "orphan":
+        child.pop(-4)
+    elif fault == "overlap":
+        child[5], child[6] = child[6], child[5]
+    elif fault == "reused":
+        call["call_id"] = receipt["call_id"] = "timer"
+    elif fault == "missing-id":
+        call.pop("call_id")
+        receipt.pop("call_id")
+    elif fault == "wrong-id":
+        receipt["call_id"] = "other"
+    elif fault == "foreign-turn":
+        call["internal_chat_message_metadata_passthrough"] = {"turn_id": "old"}
+    elif fault == "backward":
+        child[5]["timestamp"] = 3
+    elif fault == "extra-call":
+        child.insert(4, child[2])
+    elif fault == "mixed-input":
+        child.insert(4, child[1])
+    elif fault == "early-message":
+        child.insert(4, child[-2])
+    elif fault == "unfinished":
+        receipt["output"] = output
+    elif fault == "stale":
+        completed[1]["text"] = '{"final":"WAIT_READY old"}'
+    elif fault == "ambiguous":
+        completed[1]["text"] = '{"final":"old",' + completed[1]["text"][1:]
+    elif fault == "extra-output":
+        completed.append(completed[-1])
+    elif fault == "conflicting-error":
+        receipt["error"] = "interrupted"
+    elif fault == "duplicate-completion":
+        child.insert(-2, child[-3])
+    elif fault == "duplicate-final":
+        child.insert(-1, child[-2])
+
+
 def check_timer_report(
-    hybrid_box, monkeypatch, tmp_path, mode, outcome, *, protected=False, case=None
+    hybrid_box,
+    monkeypatch,
+    tmp_path,
+    mode,
+    outcome,
+    *,
+    protected=False,
+    case=None,
+    delay=5,
+    continuations=0,
+    visible=False,
 ):
     from harness import hybrid, native_poll
     from harness import native_return as nr
 
     box, now = hybrid_box
     t = box.transport
-    args = reserve_hybrid(box, mode)
+    args = reserve_hybrid(box, mode, delay)
     cycle = args["cycle"]
     marker = result(callback(box, TOOL, args, child=True))["final"]
-    assert marker == nr.final(cycle) and now[0] == 5000000100
+    assert marker == nr.final(cycle) and now[0] == delay * 10**9 + 100
     active = t.active = "return" if mode == "native" else ORIGINAL
     if mode == "native":
         t.writer_for = lambda thread, turn: "completion"
@@ -802,6 +1000,11 @@ def check_timer_report(
         ]
         for item in child[1:-1]:
             item["timestamp"] = 2
+        if continuations:
+            yield_timer(child, cycle, continuations, outcome, entry)
+            if visible:
+                body["message"] = nr.assignment(cycle)
+                assignment["arguments"] = json.dumps(body)
         if outcome == "late-tool":
             child[2]["timestamp"] = 4
         if outcome == "missing-input":
