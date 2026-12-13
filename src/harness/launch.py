@@ -9,7 +9,7 @@ from functools import cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from . import host, maintenance, presence, store, terminal_settings
+from . import host, hybrid, maintenance, presence, store, terminal_settings
 from .actor import ACTOR_MODE
 from .config import (
     OPERATOR_ADAPTERS,
@@ -328,7 +328,8 @@ def launch(
                     "An approved family needs explicit writable managed startup. Review repository access."
                 )
             automatic_return = True
-        if automatic_return:
+        enroll = hybrid.configure(spec, resolved, guarded=automatic_return, delegated=delegate_mail)
+        if enroll:
             from .managed_delegation import profile_names
 
             reviewer = spec["slots"].get("reviewer", {})
@@ -378,6 +379,7 @@ def launch(
             "argv": preview,
             "actor_mode": supervisor.MODE if managed else ACTOR_MODE,
             "managed": managed,
+            "wait_policy": hybrid.view(spec),
             "wake_mode": "guarded-dispatch"
             if automatic_return and not managed_problem
             else "manual",
@@ -556,6 +558,7 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
     transitions = []
     held = []
     settings = {}
+    wait_views = {}
     families = {}
     coordination = {}
     startup_issues = {}
@@ -580,6 +583,7 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
 
             coordination = lanes.views(db)
             for row in rows.values():
+                wait_views[row["alias"]] = hybrid.view(row["spec"] or {}, db, row)
                 if (row["spec"] or {}).get("family"):
                     families[row["alias"]] = family.view(db, row["lineage"], row["epoch"])
                 preferences[row["alias"]] = terminal_settings.report(
@@ -705,6 +709,7 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
             "unresolved_effect_count": uncertain.get(current["lineage"], 0) if current else 0,
             "next_action": next_action,
         }
+        roots[alias]["wait_policy"] = wait_views.get(alias, hybrid.view(requested))
         provider = requested.get("provider")
         if provider in OPERATOR_ADAPTERS:
             roots[alias].update(
@@ -780,7 +785,7 @@ def roster(repo: Repository, *, recover_status: bool = False, seat: str | None =
             detached = current["endpoint"] == "managed-mail:disconnected"
             roots[alias]["mail_channel"] = "disconnected" if detached else "recorded"
             if requested.get("managed_wait_reviewer") and not detached:
-                roots[alias]["wake_mode"] = "guarded-dispatch"
+                roots[alias]["wake_mode"] = roots[alias]["wait_policy"]["effective"]
             if detached:
                 roots[alias]["next_action"] = (
                     f"Reconnect the same thread with harness resume {alias} --managed."

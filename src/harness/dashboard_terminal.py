@@ -28,6 +28,7 @@ _DISPLAY_SETTINGS = (
     ("graph_revision", "Graph revision"),
 )
 _ACCESS_DETAILS = (
+    ("wait_summary", "WAIT"),
     ("seat_https_hosts", "Seat HTTPS hosts"),
     ("root_permission", "Root permission"),
     ("saved_launch_default", "Saved launch default"),

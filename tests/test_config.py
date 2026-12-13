@@ -63,7 +63,8 @@ def test_preset_compiles_declared_roles_routes_and_child_capacity(preset):
         "by_role": {"engineer": ["integrator"], "integrator": ["engineer"]}
     }
     assert compiled["catalog_source"] == "bundled-fixture"
-    assert compiled["digest"] == "b0a9287a1b54f7bda43e8dd1480dd7645705253a038f1a073e62b6ea394fffbe"
+    assert compiled["defaults"]["wake"] == "auto"
+    assert compiled["digest"] == "0be52230d2917d99ba87400b0640901fbc2130018bc74aa6e89fa9c58fff1776"
     assert (
         engine["role_revision"]
         == "9a50a034b66322c032c8c5f9281933cb9111e9148d2f80b6789888f536cc0f8b"

@@ -15,9 +15,15 @@ struct ControlChecks {
         try await helper.connect(version: "harness fixture")
         let target = try await helper.preview(deployment: "one", key: "linked", seat: "engine", access: .readOnly)
         let receipt = try await helper.confirm(target)
+        try check(target.proposal.wait_summary == nil && receipt.proposal.wait_summary == nil,
+                  "Legacy preview invented a WAIT policy.")
         try check(receipt.state == "window_requested" && receipt.proposal.role == "engineer", "Wrong terminal receipt.")
         let repeatReceipt = try await helper.confirm(target)
         try check(repeatReceipt.message == receipt.message, "Duplicate receipt changed.")
+        let live = try await helper.preview(deployment: "live", key: "linked", seat: "engine", access: .inherited)
+        let attached = try await helper.confirm(live)
+        try check(live.proposal.wait_summary == "WAIT auto → native · parent · command · idle"
+                  && attached.proposal == live.proposal, "Reattach lost the current WAIT summary.")
         for provider in ["claude", "qwen"] {
             let proposal = try await helper.preview(deployment: provider, key: "linked", seat: "engine",
                                                     access: .operatorControlled)
@@ -86,7 +92,7 @@ struct ControlChecks {
             var result: [String: Any]
             switch op {
             case "hello":
-                result = ["protocol": 1, "cli_version": "fixture", "terminal_actions": ["launch"]]
+                result = ["protocol": 1, "cli_version": "fixture", "terminal_actions": ["launch", "reattach"]]
             case "preview-terminal":
                 let deployment = q["deployment"] as? String ?? ""
                 if deployment == "eof" { return }
@@ -101,6 +107,11 @@ struct ControlChecks {
                     "role": "engineer", "access": q["access"] ?? "read-only", "generation": ["state": "new"]
                 ]
                 if ["claude", "qwen"].contains(deployment) { proposal["provider"] = deployment }
+                if deployment == "live" {
+                    proposal["action"] = "reattach"
+                    proposal["generation"] = ["state": "current"]
+                    proposal["wait_summary"] = "WAIT auto → native · parent · command · idle"
+                }
                 if deployment == "wrong-access" {
                     proposal["provider"] = "claude"
                     proposal["access"] = "workspace-write"

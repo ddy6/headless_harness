@@ -1885,3 +1885,100 @@ def test_unmatched_layer_read_keeps_saved_default_without_inferred_winner(tmp_pa
         read["origins"].clear()
     terminal_settings.observe_default(receipt, read, path)
     assert receipt == {"state": "ok", "version": "u1", "saved": {"service_tier": "fast"}}
+
+
+@pytest.mark.parametrize(
+    "fault", ["ok", "busy", "other", "missing", "permission", "race", "input", "stale"]
+)
+def test_graph_boundary_on_only_the_initial_ready(tmp_path, monkeypatch, fault):
+    from harness import hybrid, wake
+
+    b = ChildBroker(tmp_path)
+    prior = "root-checkpoint"
+    b.wake_options = {wake.OVERRIDE: True}
+    b._scope["modelProvider"] = "fixture"
+    b.boot["id"] = str(uuid4())
+    b.event("turn/completed", turn={"id": prior, "status": "completed"})
+    assert not b.idle_after(b.thread, prior)
+    b.event("turn/started", turn={"id": "ready", "rootTurnId": prior})
+    end = dict(
+        id="ready",
+        rootTurnId=prior,
+        status="completed",
+        items=[dict(type="userMessage" if fault == "input" else "agentMessage")],
+    )
+    b.event("turn/completed", turn=end)
+    if fault == "busy":
+        b.child_status = "active"
+    if fault == "other":
+        b.boot["items"][0]["text"] = "Other work"
+    if fault == "stale":
+        b.child_parent = str(uuid4())
+    if fault == "permission":
+        b.permission_pending = b.family_permissions
+    records = []
+    signals = []
+    monkeypatch.setattr(wake, "owns", lambda t: True)
+    monkeypatch.setattr(hybrid, "record", lambda box, mode: records.append(mode))
+    old = b._request
+
+    def rpc(method, params):
+        if method == "experimentalFeature/list":
+            return {
+                "data": [
+                    dict(name=k, enabled=(k != wake.FLAG or params["threadId"] == b.thread))
+                    for k in (wake.FLAG, "multi_agent_v2", "multi_agent_v2_dynamic_tools")
+                ]
+            }
+        if method == "thread/loaded/list":
+            return {"data": [b.thread, b.child]}
+        if method == "thread/turns/list":
+            if params["threadId"] == b.child:
+                return {"data": [b.boot]}
+            if fault == "race":
+                b.event("turn/started", turn={"id": "operator"})
+            item = dict(
+                id="subagent-completed-" + b.boot["id"], agentThreadId=b.child, kind="completed"
+            )
+            return {
+                "data": [
+                    end,
+                    dict(id=prior, status="completed", items=[] if fault == "missing" else [item]),
+                ]
+            }
+        return old(method, params)
+
+    monkeypatch.setattr(b, "_request", rpc)
+    box = SimpleNamespace(
+        transport=b,
+        thread=b.thread,
+        root=object(),
+        previous=None,
+        usage=None,
+        connection_receipt=None,
+        active_turn=None,
+        boundary=prior,
+        job_returns=None,
+        graph=SimpleNamespace(finished_turn=signals.append),
+        spec={
+            "wait_policy": "auto",
+            "managed_wait_reviewer": ROLE,
+            "slots": {"reviewer": {"model": "luna", "effort": "medium"}},
+        },
+    )
+    row = dict(method="turn/completed", params=dict(threadId=b.thread, turn=end))
+    assert not b.idle_after(b.thread, "ready")
+    managed.ManagedMailbox.event(box, row)
+    managed.ManagedMailbox.event(box, row)
+    assert not b.writer_for(b.thread, "ready") and not b.admitted_turn(b.thread, "ready")
+    assert b.idle_after(b.thread, "ready") == (fault == "ok")
+    assert len(signals) == len(records) == int(fault in {"ok", "permission"})
+    if fault == "ok":
+        params = dict(threadId=b.thread, input=[dict(type="text", text="authorized")])
+        request, _ = b.begin_idle_turn("ready", params)
+        b.event("turn/started", turn={"id": "work"})
+        b.native_reply({"turn": {"id": "work"}})
+        b.drain_actions()
+        assert request.joined_turn == "work"
+        assert b.committed[-1] == (b.thread, "work", "controller")
+        assert not b.idle_after(b.thread, "ready")

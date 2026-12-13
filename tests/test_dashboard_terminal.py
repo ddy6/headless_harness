@@ -127,6 +127,7 @@ def test_read_only_description_and_stale_configuration(fixture):
         "Role": "engineer",
         "Graph enrollment": "off",
         "Graph revision": "No applied plan",
+        "WAIT": "WAIT manual → manual · parent · command · idle · Keep the original handle for manual inspection.",
     }
     assert not (deployment.directory / "terminal-open").exists()
     manifest = repo.worktree / ".harness/team.toml"
@@ -276,6 +277,7 @@ def test_resume_only_exact_disconnected_generation(fixture, monkeypatch):
         "Workspace access": "workspace-write",
         "Graph enrollment": "participant",
         "Graph revision": "original",
+        "WAIT": "WAIT manual → manual · parent · command · idle · writer disconnected · Keep the original handle for manual inspection.",
     }
     assert (
         "fresh launch" in dashboard_terminal.describe(repo, "engine", access="read-only")["reason"]

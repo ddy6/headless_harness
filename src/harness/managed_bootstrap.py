@@ -246,6 +246,7 @@ def check_policy(
     slot,
     policy,
     *,
+    resume=None,
     cold_readonly=False,
     select_revision=False,
     select_profile=False,
@@ -269,7 +270,13 @@ def check_policy(
         params["permissions"] = policy.name
     elif select_profile or (select_revision and policy.domain_revision):
         params["permissions"] = policy.name
-    view = native._request("thread/resume", params)
+    options = getattr(native, "wake_options", None)
+    if parent is None and isinstance(options, dict) and options:
+        from .wake import OVERRIDE
+
+        require(set(options) == {OVERRIDE} and type(options[OVERRIDE]) is bool, "wake policy")
+        params["config"] = dict(options)
+    view = resume(params) if resume else native._request("thread/resume", params)
     require(
         view["thread"].get("id") == thread
         and view["thread"].get("parentThreadId") == parent
@@ -843,6 +850,7 @@ def verify_legacy_children(
     *,
     root_settings,
     selected_root=None,
+    subscription=None,
 ):
     """Account for the whole family before the historical writer accepts operator work."""
     with store.connect(directory, deployment_id, readonly=True) as db:
@@ -900,6 +908,10 @@ def verify_legacy_children(
             )
 
     check_inventory(direct)
+    if spec.get("wait_policy") and getattr(native, "executable_digest", None):
+        from .wake import exclusive
+
+        exclusive(native, [root, *direct])
     # Restoring a parent can affect what the receiving server reports for its children.
     # Read each original grant before loading the parent, then check it on the receiver.
     readonly = RootPermissions(permissions.worktree)
@@ -917,12 +929,20 @@ def verify_legacy_children(
             "original root grant before network revision",
         )
     model, effort = root_settings
+    resume = None
+    if subscription is not None:
+        (reviewer,) = observed["reviewer"]
+
+        def resume(params):
+            return subscription.restore(reviewer, params)
+
     check_policy(
         native,
         root,
         None,
         {"model": model, "effort": effort},
         selected_root or permissions,
+        resume=resume,
         select_revision=True,
         select_profile=selected_root is not None,
     )

@@ -625,8 +625,16 @@ class ManagedMailbox:
                 self._record_root_settings(self.thread)
         elif row.get("method") == "turn/completed":
             turn = params.get("turn") or {}
+            if not self.active_turn:
+                from .wake import startup_boundary
+
+                if startup_boundary(self, turn):
+                    self.boundary = turn["id"]
+                    if self.graph is not None:
+                        self.graph.finished_turn(turn)
+                return
             with self.lock:
-                if not self.active_turn or turn.get("id") != self.active_turn:
+                if turn.get("id") != self.active_turn:
                     return
                 self.active_turn = None
                 self.turn_started = None
@@ -641,7 +649,10 @@ class ManagedMailbox:
             if getattr(self.transport, "refresh_frozen", False):
                 signal_endpoint(self.endpoint, "@refresh")
             else:
-                if self.graph is not None:
+                if (
+                    self.graph is not None
+                    and self.transport.writer_for(self.thread, turn["id"]) != "completion"
+                ):
                     self.graph.finished_turn(turn)
                 if self.spec.get("managed_startup_roles"):
                     signal_endpoint(self.endpoint, "@refresh")
@@ -658,6 +669,32 @@ class ManagedMailbox:
                 or not self.transport.admitted_turn(root.thread, params.get("turnId"))
             ):
                 raise ActorUnavailable("Mailbox access requires this root's current managed turn.")
+            if self.job_returns and self.spec.get("wait_policy"):
+                from . import waits
+
+                with self.connect() as db:
+                    pending = waits.open_for(db, root)
+                action = (
+                    (params.get("arguments") or {}).get("action")
+                    if isinstance(params.get("arguments"), dict)
+                    else None
+                )
+                if pending and params.get("tool") != "harness_wait":
+                    raise ActorUnavailable("Inspect the original WAIT before other work.")
+                if self.transport.writer_for(root.thread, params["turnId"]) == "completion" and (
+                    params.get("tool") != "harness_wait"
+                    or not (
+                        action == "report"
+                        and pending
+                        or action == "prepare"
+                        and not pending
+                        and self.job_returns.reconciled
+                        == (params["turnId"], params["arguments"].get("handle"))
+                    )
+                ):
+                    raise ActorUnavailable(
+                        "Completion turns are reserved for original job inspection."
+                    )
             if params.get("tool") == "harness_family" and self.spec.get("family"):
                 from . import managed_family
 
@@ -675,6 +712,7 @@ class ManagedMailbox:
 
                     with self.connect() as db:
                         row = withdraw(db, root, args["cycle"])
+                    self.job_returns.stop_timer(args["cycle"])
                     result = {
                         "cycle": row["id"],
                         "phase": row["phase"],
@@ -1360,6 +1398,8 @@ def _run_session(
                 "role_files": role_files(deployment.directory, directory, spec),
                 "on_child_tool": mailbox.child_tool,
             }
+        if spec.get("wait_policy") == "auto":
+            options["single_level"] = True
         if spec.get("managed_mail_handlers"):
             spec_tool = copy.deepcopy(TOOL_SPEC)
             spec_tool["inputSchema"]["properties"]["action"]["enum"].append("checkpoint")
@@ -1414,6 +1454,14 @@ def _run_session(
             )
         )
         mailbox.transport = transport
+        subscription = None
+        from . import wake
+
+        if spec.get("wait_policy"):
+            transport.wake_options = wake.options(transport, spec)
+            if previous and transport.wake_options:
+                # A READY proof cannot be carried across a private writer restart.
+                transport.wake_options = {wake.OVERRIDE: False}
         if replacement:
             terminal_settings.verify_available(transport, settings, tier)
         if previous:
@@ -1513,6 +1561,11 @@ def _run_session(
                 if receipt.get("stage") != "verified" or receipt.get("root") != resume_id:
                     raise store.UnresolvedEffect("Reconcile the original managed startup family.")
                 mailbox.startup_children = receipt["children"]
+                if spec.get("wait_policy"):
+                    wake.exclusive(
+                        transport,
+                        [resume_id, *(r["child"] for r in mailbox.startup_children + demand)],
+                    )
             else:
                 if resume_id:
                     raise store.StateConflict(
@@ -1531,6 +1584,10 @@ def _run_session(
                         deployment.directory, deployment.id, reservation, stage, detail
                     )
 
+                if spec.get("wait_policy") in {"auto", "open"}:
+                    from . import hybrid
+
+                    text += "\n" + hybrid.guidance() + " " + hybrid.ASSIGN
                 with bootstrap.SetupTransport(
                     argv[0],
                     worktree,
@@ -1561,6 +1618,16 @@ def _run_session(
         elif previous:
             from .managed_bootstrap import verify_legacy_children
 
+            if (
+                spec.get("wait_policy") in {"auto", "open"}
+                and transport.wake_options == {wake.OVERRIDE: False}
+                and spec.get("managed_wait_reviewer")
+                and [s for s, slot in spec["slots"].items() if slot["activation"] == "startup"]
+                == ["reviewer"]
+            ):
+                subscription = wake.ReceivingSubscription(
+                    mailbox, stack, path, build["entry_sha256"]
+                )
             observed = verify_legacy_children(
                 transport,
                 previous,
@@ -1569,6 +1636,7 @@ def _run_session(
                 deployment.id,
                 permissions,
                 root_settings=restore_settings,
+                **({"subscription": subscription} if subscription else {}),
                 **({"selected_root": selected_root} if selected_root is not None else {}),
             )
             attempt["observed_startup_children"] = observed
@@ -1600,7 +1668,7 @@ def _run_session(
             code = transport.run_new_tui(
                 argv=argv,
                 start_params=start_params,
-                on_started=mailbox.started,
+                on_started=subscription.started if subscription else mailbox.started,
                 **extra,
             )
             if code == 0 and mailbox.root is not None:
@@ -1617,6 +1685,8 @@ def _run_session(
     return {
         "alias": alias,
         "actor_mode": MODE,
-        "wake_mode": "guarded-dispatch" if mailbox.job_returns is not None else "manual",
+        "wake_mode": "guarded-dispatch"
+        if mailbox.job_returns is not None and not spec.get("wait_policy")
+        else "manual",
         "terminal_exit": code,
     }

@@ -1088,6 +1088,8 @@ def render(payload: dict, machine: bool) -> None:
                 f"{name:<12} {root['role']}  {root['phase']}  binding {root['binding']}",
                 file=stream,
             )
+            if wait := root.get("wait_policy"):
+                print(wait["summary"], file=stream)
             if prefs := root.get("terminal_preferences"):
                 print(prefs["summary"], file=stream)
             if builds := root.get("connected_builds"):
@@ -1105,6 +1107,8 @@ def render(payload: dict, machine: bool) -> None:
         )
         print(f"Worktree: {row['worktree']}", file=stream)
         print(f"Provider: {row['provider']} ({row['provider_source']})", file=stream)
+        if wait := row.get("wait_policy"):
+            print(wait["summary"], file=stream)
         if prefs := row.get("terminal_preferences"):
             print(prefs["summary"], file=stream)
         if builds := row.get("connected_builds"):
@@ -1197,6 +1201,8 @@ def render(payload: dict, machine: bool) -> None:
             f"Children: {spec['native_slot_cap']} requested   Policy: {payload['policy_source']}   Return: {payload['wake_mode']}",
             file=stream,
         )
+        if wait := payload.get("wait_policy"):
+            print(wait["summary"], file=stream)
         if payload.get("workspace_mode"):
             print(f"Workspace access: {payload['workspace_mode']}", file=stream)
             if payload.get("managed"):

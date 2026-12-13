@@ -42,6 +42,7 @@ struct TerminalReview: View {
                         Divider()
                         if let provider = p.provider { ReportField("Provider", value: provider) }
                         ReportField("Workspace access", value: p.access ?? "Unavailable")
+                        if let wait = p.wait_summary { ReportField("WAIT", value: wait) }
                         if let hosts = p.seat_https_hosts { ReportField("Seat HTTPS hosts", value: hosts) }
                         if let permission = p.root_permission { ReportField("Root permission", value: permission) }
                         if let saved = p.saved_launch_default { ReportField("Saved launch default", value: saved) }

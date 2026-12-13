@@ -674,7 +674,14 @@ def _running_return(row, turn):
         row["phase"] == "closed"
         and row["checked"] == row["pushed"] == 1
         and row["turn"] == turn
-        and row["disposition"] in (None, "push-delivered")  # receipt may precede finish
+        and (
+            row["disposition"] in (None, "push-delivered")
+            or row["disposition"] in ("native-final", "open-final")
+            and isinstance(receipt, dict)
+            and receipt.get("mode") == row["disposition"].split("-")[0]
+            and receipt.get("child_turn") == receipt.get("id")
+            and row["owner"] == row["original_child"]
+        )
         and isinstance(receipt, dict)
         and receipt.get("state") == "delivered"
         and receipt.get("native_turn") == turn

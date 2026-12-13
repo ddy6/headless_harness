@@ -8,12 +8,13 @@ from threading import Event, Thread
 
 import pytest
 from test_dashboard_terminal import fixture as fixture
-from test_dashboard_terminal import reserve, state
+from test_dashboard_terminal import proof, reserve, state
 from test_discovery import add_commit, git
 from test_maintenance import retire
 
 import harness
 from harness import control_stdio, dashboard_terminal, launch, mail, managed, store, teams
+from harness import terminal_open as opener
 from harness.cli import main
 from harness.confirmations import Confirmations
 
@@ -179,6 +180,7 @@ def test_preview_is_read_only_and_receipt_replays_without_private_pin(fixture):
         "model": "gpt-6.2-sol",
         "effort": "xhigh",
         "access": "read-only",
+        "wait_summary": "WAIT manual → manual · parent · command · idle · Keep the original handle for manual inspection.",
         "graph_enrollment": "off",
         "graph_revision": None,
         "generation": {"state": "new", "lineage": None, "thread": None, "epoch": None},
@@ -195,6 +197,55 @@ def test_preview_is_read_only_and_receipt_replays_without_private_pin(fixture):
     _, attempt = state(deployment)
     assert attempt["token"] not in json.dumps(receipt) and windows[0][3] not in json.dumps(receipt)
     assert receipt["receipt_reference"] == "window:" + store.fingerprint(windows[0][3])
+
+
+def test_reattach_reviews_only_current_writer_capability_and_rechecks_on_confirm(fixture):
+    repo, deployment, tmux, windows = fixture
+    opener.open_terminal(repo, "engine", detach=True)
+    endpoint = managed.ENDPOINT_PREFIX + "/tmp/fixture"
+    owner = reserve(repo, deployment, endpoint, spec={"wait_policy": "auto"})
+    directory, ticket = state(deployment)
+    lineage = owner["lineage"]
+    writer = dict(lineage=lineage, epoch=1, thread="fixture-native", endpoint=endpoint)
+
+    def observe(address, mode):
+        with store.connect(deployment.directory, deployment.id) as db, store.transaction(db):
+            store.event(
+                db,
+                "wait-capability",
+                lineage,
+                1,
+                {"endpoint": store.fingerprint(address), "mode": mode},
+            )
+
+    with proof(directory, ticket, writer), managed.seat_lock(deployment.directory, lineage):
+        observe(endpoint + "-old", "native")
+        session = negotiated()
+        prior = preview(session, repo, deployment)
+        assert "awaiting verified writer" in prior["proposal"]["wait_summary"]
+        observe(endpoint, "native")
+        live = preview(session, repo, deployment, "3")
+        proposal = live["proposal"]
+        assert proposal["action"] == "reattach"
+        assert proposal["wait_summary"] == (
+            "WAIT auto → native · parent · command · idle · "
+            "Use one bounded call. Verify the reviewer at WAIT preparation."
+        )
+        assert (
+            proposal["wait_summary"]
+            == dashboard_terminal.describe(repo, "engine")["details"]["WAIT"]
+        )
+        assert endpoint not in json.dumps(proposal)
+        with store.connect(deployment.directory, deployment.id, readonly=True) as db:
+            assert not store.pending_returns(db)
+        observe(endpoint, "open")
+        receipt = reply(session, "confirm", "4", ticket=live["ticket"])
+        assert receipt["state"] == "refused" and receipt["proposal"] == proposal
+        assert (
+            "WAIT auto → open"
+            in preview(session, repo, deployment, "5")["proposal"]["wait_summary"]
+        )
+        assert len(tmux.creates) == 1 and not windows
 
 
 def test_stale_configuration_refusal_is_cached_for_original_proposal(fixture):

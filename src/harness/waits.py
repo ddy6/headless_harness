@@ -58,6 +58,7 @@ def prepare(
     expires=None,
     cycle_id=None,
     continuation=None,
+    delivery=None,
 ):
     """Prepare one native assignment. A missing cutoff leaves eligibility tied to cycle state."""
     if (
@@ -119,6 +120,20 @@ def prepare(
             raise store.StateConflict(
                 "This cycle or parent already has a reserved WAIT."
             ) from error
+        if delivery is not None:
+            if (
+                spec.get("wait_policy") not in ("auto", "open")
+                or delivery["mode"] not in ("open", "native")
+                or spec["wait_policy"] == "open"
+                and delivery["mode"] != "open"
+                or result.kind != "session"
+                or expires is None
+            ):
+                raise store.StateConflict("Missing managed timer enrollment.")
+            db.execute(
+                "UPDATE waits SET transfer_allowed=0,check_result=? WHERE id=?",
+                (store.encoded(delivery), cycle_id),
+            )
         if continuation is not None:
             from . import lanes
 
@@ -157,6 +172,7 @@ def assigned(db, root, cycle, child, receipt):
         if (
             row["phase"] not in {"assignment-unknown", "withdrawn", "closed"}
             or row["assignment"] is not None
+            or row["check_result"] is not None
             or row["original_child"] != child
             or row["owner"] != child
         ):
@@ -194,6 +210,7 @@ def begin_check(db, root, cycle, child, *, clock, boot, now):
         if (
             row["turn"]
             or row["phase"] != "armed"
+            or row["check_result"] is not None
             or row["checked"]
             or not _due(row, child, clock, boot, now)
         ):
@@ -381,10 +398,18 @@ def accept_transfer(db, root, cycle, target, *, clock, boot, now, receipt=None):
         )
 
 
+def _timer(row):
+    return bool(
+        row["check_result"] and json.loads(row["check_result"]).get("mode") in ("native", "open")
+    )
+
+
 def withdraw(db, root, cycle):
     """End automated eligibility. Preserve the original job and any send already reserved."""
     with store.transaction(db):
         row = _bound(db, root, cycle)
+        if _timer(row) and row["phase"] == "final-pending":
+            raise store.StateConflict("A final may already have been sent. Do not reroute.")
         if row["phase"] not in {"withdrawn", "closed"}:
             db.execute("UPDATE waits SET phase='withdrawn' WHERE id=?", (cycle,))
             store.event(db, "wait-withdrawn", root.lineage, root.epoch, {"cycle": cycle})
@@ -396,6 +421,8 @@ def record_turn(db, root, cycle, turn):
         raise ValueError("Missing return turn receipt.")
     with store.transaction(db):
         row = _bound(db, root, cycle)
+        if _timer(row):
+            raise store.StateConflict("Only a verified reviewer final can return this cycle.")
         if row["turn"] == turn:
             return
         if row["phase"] == "closed" or row["turn"]:
@@ -409,7 +436,8 @@ def inspected(db, root, cycle, result, *, turn, first_action):
     with store.transaction(db):
         row = _bound(db, root, cycle)
         if (
-            first_action is not True
+            _timer(row)
+            or first_action is not True
             or (result.parent, result.kind, result.reference, turn)
             != (root.thread, row["job_kind"], row["job"], row["turn"])
             or not turn
@@ -424,7 +452,8 @@ def reported(db, root, cycle, result, *, turn, witness=None):
         row = _bound(db, root, cycle)
         receipt = json.loads(row["push_receipt"] or "{}")
         if (
-            not turn
+            _timer(row)
+            or not turn
             or (result.parent, result.kind, result.reference, turn)
             != (root.thread, row["job_kind"], row["job"], row["turn"])
             or row["phase"] not in ("push-unknown", "awaiting-inspection", "closed")

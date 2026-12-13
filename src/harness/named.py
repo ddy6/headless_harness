@@ -488,6 +488,8 @@ def describe(view):
     if generation := view.get("generation"):
         lines.append(f"  {generation[0]} · epoch {generation[1]} · {generation[2] or 'unbound'}")
     for key, value in (view.get("settings") or {}).items():
+        if key == "WAIT" and view.get("seat", {}).get("wait_policy"):
+            continue
         lines.append(f"  {key} · {value}")
     if reason := view.get("blocker"):
         lines.append("  " + reason)
@@ -501,6 +503,8 @@ def describe(view):
                 or f"harness team {'resume' if action in ('reattach', 'resume') else 'launch'} {label}"
             )
         )
+    if wait := view.get("seat", {}).get("wait_policy"):
+        lines.append(wait["summary"])
     if lanes := view.get("seat", {}).get("coordination"):
         lines.append(lanes["summary"])
     if family := view.get("seat", {}).get("family"):

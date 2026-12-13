@@ -41,6 +41,7 @@ struct TerminalProposal: Decodable, Equatable {
     var upgrade_deferred: Bool? = nil
     var running_build: CodexBuild? = nil
     var launch_name: String? = nil
+    var wait_summary: String? = nil
     var seat_https_hosts: String? = nil
     var root_permission: String? = nil
     var saved_launch_default: String? = nil

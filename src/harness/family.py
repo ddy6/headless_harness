@@ -184,15 +184,14 @@ def view(db, lineage, epoch):
         "conditional sibling" if policy["transfer"] else "reviewer only"
     )
     for child in fixed:
-        summary += f" · {child['slot']} {child['child']} under {child['parent']} {child['permission_profile']}"
+        summary += f" · {child['slot']} {child['permission_profile']}"
     for task in tasks:
-        summary += (
-            f" · {task['phase']} {task.get('child', 'unverified')} {task.get('grant', 'pending')}"
-        )
+        summary += f" · {task['phase']} {task.get('grant', 'pending')}"
     if any(t["phase"] == "archive-denied" for t in tasks):
         action = "Archive refused. Do not repeat it. Reconcile at the original parent."
     if current:
-        summary += f" WAIT {current['owner']} {current['phase']} {current['disposition'] or ''}"
+        role = "reviewer" if current["owner"] == current["original_child"] else "communicator"
+        summary += f" WAIT {role} {current['phase']} {current['disposition'] or ''}"
     prior = [
         dict(r)
         for r in db.execute(

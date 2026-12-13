@@ -67,6 +67,10 @@ def role_files(directory, scratch, spec):
             "approval_policy": "on-request",
             "developer_instructions": text,
         }
+        if name == "reviewer" and spec.get("wait_policy") in {"auto", "open"}:
+            from .hybrid import REVIEWER
+
+            config["developer_instructions"] += "\n\n" + REVIEWER
         if startup and name == "copilot" and not spec.get("family", {}).get("transfer"):
             # This child inherits the verified writable root profile on the later turn.
             del config["sandbox_mode"]

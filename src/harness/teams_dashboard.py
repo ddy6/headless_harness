@@ -98,6 +98,8 @@ def _seat_row(seat, preview):
         if "archived" not in seat:
             if lanes := seat.get("coordination"):
                 status += f"<small>{escape(lanes['summary'])}</small>"
+            if wait := seat.get("wait_policy"):
+                status += f"<small>{escape(wait['summary'])}</small>"
             if family := seat.get("family"):
                 status += f"<small>{escape(family['summary'])}</small>"
             slots = seat.get("startup_slots")

@@ -29,11 +29,12 @@ struct Seat: Decodable, Identifiable {
         let observed, count: Int
     }
     var startup_slots: [String: StartupSlot]? = nil
+    var wait_policy: Preferences? = nil
     var family: Preferences? = nil
     var coordination: Preferences? = nil
     var startupSummary: String {
         let owners = coordination.map { " · " + $0.summary } ?? ""
-        return slotSummary + owners
+        return slotSummary + owners + (wait_policy.map { " · " + $0.summary } ?? "")
     }
     private var slotSummary: String {
         guard let slots = startup_slots else { return "Readiness unavailable" }

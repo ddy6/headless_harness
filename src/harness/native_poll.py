@@ -52,23 +52,26 @@ def verify(parent, turn, handle, status, *, report=None):
             raise store.StateConflict("Missing native poll boundary.")
     actions.reverse()
     if len(actions) == 3:
-        call = actions.pop()
-        direct = call.get("type") == "function_call" and call.get("name") == "harness_wait"
-        wrapped = call.get("type") == "custom_tool_call" and call.get("name") == "exec"
-        body = call.get("input", "")
-        prefix = "const r = await tools.harness_wait("
-        end = "); text(JSON.stringify(r));"
-        check(
-            call.get("namespace") in (None, "functions")
-            and (direct or wrapped and body.startswith(prefix) and body.endswith(end)),
-            "Unexpected action between the first poll and report.",
-        )
-        received = json.loads(
-            call["arguments"] if direct else body[len(prefix) : -len(end)],
-            object_pairs_hook=_unique,
-        )
-        check(report and received == report, "Poll belongs to a different parent report.")
+        verify_report(actions.pop(), report)
     return project(actions, handle, status)
+
+
+def verify_report(call, report):
+    direct = call.get("type") == "function_call" and call.get("name") == "harness_wait"
+    wrapped = call.get("type") == "custom_tool_call" and call.get("name") == "exec"
+    body = call.get("input", "")
+    prefix = "const r = await tools.harness_wait("
+    end = "); text(JSON.stringify(r));"
+    check(
+        call.get("namespace") in (None, "functions")
+        and (direct or wrapped and body.startswith(prefix) and body.endswith(end)),
+        "Unexpected action between the first poll and report.",
+    )
+    received = json.loads(
+        call["arguments"] if direct else body[len(prefix) : -len(end)],
+        object_pairs_hook=_unique,
+    )
+    check(report and received == report, "Poll belongs to a different parent report.")
 
 
 def project(actions, handle, status):

@@ -7,6 +7,7 @@ from harness import launch, managed, managed_delegation, return_clock, store, wa
 from harness.cli import main
 from harness.discovery import deployment_for, discover
 from harness.managed_wait import TOOL
+from harness.wake import route as verified_route
 
 ROOT = "8a877cd6-e351-414c-879d-e093335b0c31"
 REVIEWER = "4dfbe1bb-9af7-4357-ae00-4052125c5af4"
@@ -384,3 +385,381 @@ def test_only_returned_parent_can_report_the_original_job(start, monkeypatch):
             ).fetchone()[0]
             == 1
         )
+
+
+@pytest.fixture
+def hybrid_box(start, monkeypatch):
+    from types import SimpleNamespace
+
+    from harness import wake
+
+    build = launch.host.codex_build
+    monkeypatch.setattr(
+        launch.host, "codex_build", lambda report: {**build(report), "entry_sha256": "1" * 64}
+    )
+    box = start()
+    assert box.spec["wait_policy"] == "auto"
+    t = box.transport
+    t.return_origin = lambda turn: turn
+    t.connection_healthy = lambda: True
+    t.consumed_completion = lambda turn: None
+    now = [100]
+    t._closing = SimpleNamespace(
+        wait=lambda seconds: now.__setitem__(0, now[0] + round(1e9 * seconds))
+    )
+    monkeypatch.setattr(
+        box.job_returns, "clock", lambda: return_clock.ClockReading("monotonic_ns", "test", now[0])
+    )
+    t.timer_interrupted = lambda stop, delay: stop.is_set() or t._closing.wait(delay)
+    monkeypatch.setattr(wake, "route", lambda b, r: t.mode)
+    observe(
+        box, "item/started", {"type": "commandExecution", "id": COMMAND_ITEM, "processId": HANDLE}
+    )
+    return box, now
+
+
+def reserve_hybrid(box, mode):
+    box.transport.mode = mode
+    args = dict(action="prepare", handle=HANDLE, due_in_seconds=5)
+    packet = result(callback(box, TOOL, args))
+    assert packet["mode"] == mode and packet["allowance"] == 1
+    assert not callback(box, TOOL, args)["success"]
+    interacted(box)
+    if mode == "native":
+        finish_parent(box)
+    return dict(action="timer", cycle=packet["cycle"])
+
+
+@pytest.mark.parametrize("stage", ["prepare", "timer", "report"])
+@pytest.mark.parametrize("fault", ["parent-on", "child-on", "lost", "loop"])
+def test_paged_open_requires_wake_off_through_report(hybrid_box, monkeypatch, stage, fault):
+    from harness import wake
+
+    box, now = hybrid_box
+    t = box.transport
+    monkeypatch.setattr(wake, "route", verified_route)
+    monkeypatch.setattr(wake, "owns", lambda transport: transport is t)
+    t.single_level = False
+    t.wake_options = {wake.OVERRIDE: False}
+    pages = []
+    current = "prepare"
+
+    def rpc(method, params):
+        assert method == "experimentalFeature/list"
+        actor = params["threadId"]
+        if "cursor" not in params:
+            return {
+                "data": [
+                    dict(name="multi_agent_v2", enabled=True),
+                    dict(name="multi_agent_v2_dynamic_tools", enabled=True),
+                ],
+                "nextCursor": "more",
+            }
+        assert params["cursor"] == "more"
+        pages.append((current, actor))
+        if current == stage and fault == "lost":
+            raise OSError("unavailable")
+        if current == stage and fault == "loop":
+            return {"data": [], "nextCursor": "more"}
+        enabled = current == stage and (actor, fault) in {
+            (ROOT, "parent-on"),
+            (REVIEWER, "child-on"),
+        }
+        return {"data": [dict(name=wake.FLAG, enabled=enabled)]}
+
+    t._request = rpc
+    prepare_args = dict(action="prepare", handle=HANDLE, due_in_seconds=5)
+    if stage == current:
+        assert not callback(box, TOOL, prepare_args)["success"]
+        with box.connect() as db:
+            assert not waits.open_for(db, box.root)
+        assert pages and not t.submissions
+        return
+    args = reserve_hybrid(box, "open")
+    current = "timer"
+    response = callback(box, TOOL, args, child=True)
+    assert response["success"] == (stage == "report")
+    assert now[0] == 5000000100
+    if stage == "report":
+        current = "report"
+        report = dict(action="report", cycle=args["cycle"], handle=HANDLE, status="completed")
+        assert not callback(box, TOOL, report)["success"]
+    assert (stage, ROOT) in pages
+    if fault == "child-on":
+        assert (stage, REVIEWER) in pages
+    assert not callback(box, TOOL, args, child=True)["success"]
+    assert not callback(box, TOOL, prepare_args)["success"]
+    with box.connect() as db:
+        row = waits.packet(db, args["cycle"])
+        assert row["phase"] == ("held" if stage == "timer" else "final-pending")
+        assert row["checked"] == 1 and not row["pushed"] and not row["transfer_allowed"]
+        assert row["owner"] == REVIEWER and not t.submissions
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "busy",
+        "early",
+        "expired",
+        "boot",
+        "disconnect",
+        "ambiguous",
+        "withdrawn",
+        "changed",
+        "different",
+        "duplicate",
+        "stale",
+    ],
+)
+def test_timer_no_retry(hybrid_box, case, monkeypatch):
+    box, now = hybrid_box
+    args = reserve_hybrid(box, "native")
+    cycle = args["cycle"]
+    t = box.transport
+    assert not callback(box, TOOL, dict(args, action="due"), child=True)["success"]
+    if case == "busy":
+        t.active = "typing"
+    if case == "early":
+        t._closing.wait = lambda seconds: False
+    if case == "expired":
+        now[0] += 126 * 10**9
+    if case == "boot":
+        monkeypatch.setattr(
+            box.job_returns,
+            "clock",
+            lambda: return_clock.ClockReading("monotonic_ns", "different", now[0]),
+        )
+    if case == "disconnect":
+        t.connection_healthy = lambda: False
+    if case == "ambiguous":
+        interacted(box, "another")
+    if case == "different":
+        args = dict(args, cycle="invalid")
+    if case == "stale":
+        t.lifetime = object()
+    with box.connect() as db:
+        if case == "withdrawn":
+            waits.withdraw(db, box.root, cycle)
+        if case == "changed":
+            db.execute("UPDATE waits SET deadline=deadline+1")
+        with pytest.raises(store.StateConflict):
+            waits.record_turn(db, box.root, cycle, "copied")
+    response = callback(box, TOOL, args, child=True)
+    assert response["success"] == (case == "duplicate"), response
+    assert not callback(box, TOOL, args, child=True)["success"]
+    with box.connect() as db:
+        row = waits.packet(db, cycle)
+        assert row["owner"] == REVIEWER and not row["pushed"] and not row["transfer_allowed"]
+        assert row["phase"] != "closed" and not t.submissions
+        if case == "duplicate":
+            with pytest.raises(store.StateConflict):
+                waits.withdraw(db, box.root, cycle)
+        if case in {"busy", "early"}:
+            assert row["phase"] == "held"
+
+
+@pytest.mark.parametrize("mode", ["native", "open"])
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "running",
+        "completed",
+        "failed",
+        "wrong-poll",
+        "input",
+        "progress",
+        "other",
+        "late",
+        "missing",
+        "copied",
+        "wrong-assignment",
+        "foreign-session",
+        "extra-frame",
+        "wrong-frame-turn",
+        "other-instruction",
+        "misplaced-frame",
+        "after-poll",
+        "wrong-report",
+    ],
+)
+def test_timer_one_witness(hybrid_box, monkeypatch, mode, outcome):
+    from harness import hybrid, native_poll
+    from harness import native_return as nr
+
+    box, now = hybrid_box
+    t = box.transport
+    args = reserve_hybrid(box, mode)
+    cycle = args["cycle"]
+    marker = result(callback(box, TOOL, args, child=True))["final"]
+    assert marker == nr.final(cycle) and now[0] == 5000000100
+    active = t.active = "return" if mode == "native" else ORIGINAL
+    if mode == "native":
+        t.writer_for = lambda thread, turn: "completion"
+        box.admitted(ROOT, active)
+    if outcome == "late":
+        now[0] += 120 * 10**9
+    status = outcome if outcome in ("running", "failed") else "completed"
+    report = dict(action="report", cycle=cycle, handle=HANDLE, status=status)
+
+    def event(kind, stamp=4, **attrs):
+        return dict(type="event_msg", timestamp=stamp, payload=dict(type=kind, **attrs))
+
+    def entry(kind, **attrs):
+        return dict(type="response_item", timestamp=5, payload=dict(type=kind, **attrs))
+
+    def call(name, uid, **kw):
+        return entry(
+            "function_call",
+            name=name,
+            namespace="collaboration",
+            arguments=json.dumps(kw),
+            call_id=uid,
+            internal_chat_message_metadata_passthrough={"turn_id": ORIGINAL},
+        )
+
+    child = [event("task_complete", 3, turn_id=REVIEW, last_agent_message=marker)]
+    history = [
+        call(
+            "followup_task",
+            ASSIGNMENT_ITEM,
+            target="/root/reviewer",
+            message="wrong" if outcome == "wrong-assignment" else nr.assignment(cycle),
+        ),
+        entry("function_call_output", call_id=ASSIGNMENT_ITEM, output=""),
+    ]
+    if mode == "native":
+        history.extend(
+            [
+                event("task_complete", 2, turn_id=ORIGINAL),
+                event("task_started", turn_id=active, root_turn_id=ORIGINAL),
+            ]
+        )
+    else:
+        history.extend(
+            [
+                call("wait_agent", "wait", timeout_ms=125000),
+                entry("function_call_output", call_id="wait", output='{"timed_out":false}'),
+            ]
+        )
+    history.append(
+        entry(
+            "agent_message",
+            author="/root/other" if outcome == "other" else "/root/reviewer",
+            recipient="/root",
+            internal_chat_message_metadata_passthrough={"turn_id": active},
+            content=[
+                dict(
+                    type="input_text",
+                    text="Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/reviewer\nPayload:\n"
+                    + marker,
+                )
+            ],
+        )
+    )
+    if outcome in {"input", "progress"}:
+        history.append(entry("message", role="user" if outcome == "input" else "assistant"))
+    data = (
+        {"session_id": int(HANDLE)}
+        if status == "running"
+        else {"exit_code": int(status == "failed")}
+    )
+    history.extend(
+        [
+            entry(
+                "custom_tool_call",
+                name="exec",
+                call_id="poll",
+                input=native_poll.source("9" if outcome == "wrong-poll" else HANDLE),
+            ),
+            entry(
+                "custom_tool_call_output",
+                call_id="poll",
+                output=[
+                    dict(
+                        type="input_text",
+                        text="Script completed\nWall time 0.01 seconds\nOutput:\n",
+                    ),
+                    dict(type="input_text", text=json.dumps(dict(data, output="private"))),
+                ],
+            ),
+        ]
+    )
+
+    def frame(state):
+        return entry(
+            "message",
+            role="developer",
+            internal_chat_message_metadata_passthrough={
+                "turn_id": "old" if outcome == "wrong-frame-turn" else active
+            },
+            content=[dict(type="input_text", text=f"<command_sessions>{state}</command_sessions>")],
+        )
+
+    before = frame(
+        "exited; poll to collect " + ("99999" if outcome == "foreign-session" else HANDLE)
+    )
+    if outcome == "other-instruction":
+        before["payload"]["content"][0]["text"] += "more"
+    position = -3 if (mode == "native") != (outcome == "misplaced-frame") else -2
+    history.insert(position, before)
+    if outcome == "extra-frame":
+        history.insert(-2, before)
+    history.append(
+        frame("running " + HANDLE if status == "running" or outcome == "after-poll" else "none")
+    )
+    args = report if outcome != "wrong-report" else dict(report, cycle="other")
+    history.append(
+        entry(
+            "custom_tool_call",
+            namespace="functions",
+            name="exec",
+            call_id="report",
+            input="const r = await tools.harness_wait("
+            + json.dumps(args)
+            + "); text(JSON.stringify(r));",
+        )
+    )
+    monkeypatch.setattr(
+        nr, "events", lambda ident: reversed(child if ident == REVIEWER else history)
+    )
+    items = [
+        dict(type="subAgentActivity", kind=k, agentThreadId=REVIEWER, id=i)
+        for k, i in [("interacted", ASSIGNMENT_ITEM), ("completed", "subagent-completed-" + REVIEW)]
+    ]
+    if outcome == "missing":
+        items.pop()
+    if outcome == "copied":
+        child[0]["payload"]["turn_id"] = "earlier"
+    turns = [
+        dict(
+            id=active,
+            status="inProgress",
+            items=[] if mode == "native" else items,
+            rootTurnId=ORIGINAL,
+        )
+    ]
+    if mode == "native":
+        turns.append(dict(id=ORIGINAL, status="completed", items=items))
+    t._request = lambda m, p: {"data": turns}
+
+    def invoke(arguments):
+        return box.tool(dict(tool=TOOL, threadId=ROOT, turnId=active, arguments=arguments))
+
+    with box.connect() as db:
+        seat = db.execute("SELECT * FROM generations").fetchone()
+        view = hybrid.view(box.spec, db, seat)
+        assert view["effective"] == mode and view["owner"] == "reviewer"
+        assert not any(v in json.dumps(view) for v in (ROOT, REVIEWER, cycle))
+    response = invoke(report)
+    assert response["success"] == (outcome == status), response
+    assert not invoke(report)["success"]
+    with box.connect() as db:
+        row = waits.packet(db, cycle)
+        assert row["checked"] == 1 and row["pushed"] == int(response["success"])
+        assert "private" not in str(row["inspection"])
+        assert (row["phase"] == "closed") == response["success"]
+    if status == "running":
+        again = result(invoke(dict(action="prepare", handle=HANDLE, due_in_seconds=10)))
+        assert again["cycle"] != cycle and again["due_ns"] == now[0] + 10**10
+    assert not t.submissions

@@ -1,0 +1,438 @@
+"""One reviewer timer. Authority comes from the admitted writer and indexed native history."""
+
+import json
+import os
+from pathlib import Path
+
+from . import codex_downgrade as history
+from . import hybrid, native_poll, store, waits, wake
+from .family import check
+
+
+def assignment(cycle):
+    return f"Call harness_wait once with action timer and cycle {cycle}. Reply only with its final text."
+
+
+def final(cycle):
+    return "WAIT_READY " + cycle
+
+
+def delivery(mode, turn, item, now):
+    return {"mode": mode, "boundary": turn, "item": item, "start": now}
+
+
+def sealed(row):
+    return store.fingerprint(
+        store.encoded(
+            [
+                row[k]
+                for k in (
+                    "id",
+                    "lineage",
+                    "epoch",
+                    "parent",
+                    "original_child",
+                    "owner",
+                    "job_kind",
+                    "job",
+                    "clock",
+                    "boot",
+                    "deadline",
+                    "expires",
+                    "check_result",
+                )
+            ]
+        )
+    )
+
+
+def reserve(enrollment, params):
+    grant = enrollment.grant
+    box = enrollment.mailbox
+    with box.connect() as db, store.transaction(db):
+        row = current(db, enrollment)
+        stamp = enrollment.clock()
+        check(
+            row["phase"] == "assignment-unknown"
+            and not row["checked"]
+            and not row["assignment"]
+            and row["expires"] > stamp.monotonic_ns >= grant.start
+            and (row["clock"], row["boot"]) == (stamp.clock_source, stamp.boot_id),
+            "Keep the original timer. Do not assign again.",
+        )
+        db.execute(
+            "UPDATE waits SET phase='timing',assignment=?,checked=1 WHERE id=?",
+            (enrollment.assignment_item, grant.cycle),
+        )
+        store.event(
+            db,
+            "wait-timer-reserved",
+            grant.root.lineage,
+            grant.root.epoch,
+            {"cycle": grant.cycle, "turn": params["turnId"], "mode": grant.mode},
+        )
+        return (row["deadline"] - stamp.monotonic_ns) / 1e9
+
+
+def current(db, enrollment):
+    from .managed_wait import _endpoint
+
+    grant, box = enrollment.grant, enrollment.mailbox
+    row = waits._bound(db, grant.root, grant.cycle)
+    check(
+        grant.lifetime is box.transport.lifetime
+        and box.transport.connection_healthy()
+        and box.root == grant.root
+        and _endpoint(db, grant.root) == grant.endpoint
+        and not enrollment.ambiguous
+        and sealed(row) == grant.seal
+        and row["owner"] == grant.child
+        and waits._has_duty(db, grant.child, "wait-owner")
+        and not row["transfer_allowed"],
+        "Reconcile on the original writer.",
+    )
+    return row
+
+
+def timer(enrollment, params):
+    delay = reserve(enrollment, params)
+    try:
+        return _sleep(enrollment, params, delay)
+    except (store.StateConflict, OSError, ValueError, RuntimeError):
+        grant = enrollment.grant
+        with enrollment.mailbox.connect() as db, store.transaction(db):
+            if db.execute(
+                "UPDATE waits SET phase='held' WHERE id=? AND phase='timing' AND pushed=0",
+                (grant.cycle,),
+            ).rowcount:
+                store.event(
+                    db,
+                    "wait-timer-held",
+                    grant.root.lineage,
+                    grant.root.epoch,
+                    {"cycle": grant.cycle},
+                )
+        raise
+
+
+def _sleep(enrollment, params, delay):
+    grant, box = enrollment.grant, enrollment.mailbox
+    # Sleep in the authenticated child RPC, never on the broker's serial event queue.
+    if box.transport.timer_interrupted(grant.stop, max(0, delay)):
+        raise store.StateConflict("Writer closed or timer withdrawn. Inspect the original cycle.")
+    check(wake.route(box, enrollment.reviewer) == grant.mode, "Return capability changed.")
+    with box.connect() as db, store.transaction(db):
+        row = current(db, enrollment)
+        now = enrollment.clock()
+        check(
+            row["phase"] == "timing"
+            and not row["pushed"]
+            and row["assignment"] == enrollment.assignment_item
+            and waits._due(row, grant.child, now.clock_source, now.boot_id, now.monotonic_ns),
+            "Timer expired, withdrawn or invalid. Do not dispatch.",
+        )
+        eligible = (
+            box.transport.idle_after(grant.root.thread, grant.boundary)
+            if grant.mode == hybrid.NATIVE
+            else box.transport.admitted_turn(grant.root.thread, grant.boundary)
+        )
+        check(eligible, "Parent boundary changed. Hold the original cycle.")
+        grant.timer_turn = params["turnId"]
+        receipt = {
+            "state": "unknown",
+            "mode": grant.mode,
+            "child_turn": grant.timer_turn,
+            "ready_ns": now.monotonic_ns,
+        }
+        db.execute(
+            "UPDATE waits SET phase='final-pending',push_receipt=? WHERE id=?",
+            (store.encoded(receipt), grant.cycle),
+        )
+        store.event(
+            db,
+            "wait-final-pending",
+            grant.root.lineage,
+            grant.root.epoch,
+            {"cycle": grant.cycle, "mode": grant.mode},
+        )
+        return {"final": final(grant.cycle)}
+
+
+def events(thread):
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve(strict=True)
+    with history._open_rollout(home, thread) as (stream, size):
+        header = json.loads(stream.readline(history._MAX_CONTEXT_RECORD + 1))
+        check(
+            header["type"] == "session_meta" and header["payload"]["id"] == thread,
+            "Missing original thread.",
+        )
+        for index, row in enumerate(history._events_from_end(stream, stream.tell(), size)):
+            check(index < 512, "Native return evidence exceeded its bound.")
+            yield row
+
+
+def matches_assignment(p, grant, assignment_id):
+    return (
+        p.get("type") == "function_call"
+        and p.get("name") == "followup_task"
+        and p.get("namespace") == "collaboration"
+        and p.get("call_id") == assignment_id
+        and p.get("internal_chat_message_metadata_passthrough", {}).get("turn_id") == grant.boundary
+        and json.loads(p["arguments"], object_pairs_hook=native_poll._unique)
+        == {"message": assignment(grant.cycle), "target": "/root/reviewer"}
+    )
+
+
+def _previous(parent, grant, assignment_id, finished):
+    ended = False
+    output = False
+    for event in parent:
+        p = event["payload"]
+        if event["type"] == "event_msg":
+            if p.get("type") in {"task_complete", "turn_complete"}:
+                check(
+                    not ended and p["turn_id"] == grant.boundary and event["timestamp"] <= finished,
+                    "Reviewer finished before the parent ended.",
+                )
+                ended = True
+            check(
+                p.get("type")
+                not in {"user_message", "task_started", "turn_started", "turn_aborted"},
+                "Interrupted parent assignment.",
+            )
+        if event["type"] != "response_item" or p.get("type") in {"reasoning", "additional_tools"}:
+            continue
+        if ended and not output and p.get("type") == "message" and p.get("role") == "assistant":
+            continue
+        if (
+            ended
+            and not output
+            and p.get("type") == "function_call_output"
+            and p.get("call_id") == assignment_id
+        ):
+            output = True
+            continue
+        check(
+            ended and output and matches_assignment(p, grant, assignment_id),
+            "Assignment was not the last action of the original parent.",
+        )
+        return
+    raise store.StateConflict("Missing original assignment.")
+
+
+def _session_frame(row, turn, states):
+    """Only the brokered command-session annotation, never free-form developer text."""
+    if row.get("type") != "message" or row.get("role") != "developer":
+        return False
+    meta = row.get("internal_chat_message_metadata_passthrough") or {}
+    check(
+        meta.get("turn_id", turn) == turn
+        and any(
+            row.get("content")
+            == [{"type": "input_text", "text": f"<command_sessions>{state}</command_sessions>"}]
+            for state in states
+        ),
+        "Unexpected host message during original collection.",
+    )
+    return True
+
+
+def trace(grant, turn, assignment_id, report):
+    """Authenticate the final independently of client labels, prompt text and tool arguments."""
+    child = grant.child
+    marker = final(grant.cycle)
+    for event in events(child):
+        p = event["payload"]
+        if event["type"] == "event_msg" and p.get("type") in (
+            "task_complete",
+            "turn_complete",
+            "task_started",
+            "turn_started",
+            "turn_aborted",
+        ):
+            check(
+                p["type"] in ("task_complete", "turn_complete")
+                and p.get("turn_id") == grant.timer_turn
+                and p.get("last_agent_message") == marker,
+                "Original reviewer has no matching final.",
+            )
+            finished = event["timestamp"]
+            break
+    else:
+        raise store.StateConflict("Missing child completion.")
+    native = grant.mode == hybrid.NATIVE
+    rows = []
+    parent = events(grant.root.thread)
+    for event in parent:
+        p = event["payload"]
+        if event["type"] == "event_msg" and p.get("type") in ("task_started", "turn_started"):
+            check(p["turn_id"] == turn, "Wrong parent turn.")
+            if native:
+                check(
+                    turn != grant.boundary
+                    and p["root_turn_id"] == grant.origin
+                    and finished <= event["timestamp"],
+                    "Not a post-completion wake.",
+                )
+            else:
+                check(turn == grant.boundary, "Mailbox wait ended.")
+            break
+        if event["type"] == "event_msg":
+            check(
+                p.get("type")
+                not in {"user_message", "turn_aborted", "task_complete", "turn_complete"},
+                "Interrupted return turn.",
+            )
+        if event["type"] == "response_item" and p.get("type") not in (
+            "reasoning",
+            "additional_tools",
+        ):
+            if (
+                not native
+                and p.get("type") == "function_call"
+                and p.get("call_id") == assignment_id
+            ):
+                check(
+                    matches_assignment(p, grant, assignment_id),
+                    "Wrong open-turn assignment.",
+                )
+                break
+            rows.append(p)
+            check(len(rows) <= 12, "Unexpected activity before collection.")
+    else:
+        raise store.StateConflict("Missing return boundary.")
+    rows.reverse()
+    if native:
+        _previous(parent, grant, assignment_id, finished)
+    else:
+        check(
+            len(rows) >= 6
+            and rows[0].get("type") == "function_call_output"
+            and rows[0].get("call_id") == assignment_id
+            and rows[1].get("type") == "function_call"
+            and rows[1].get("namespace") == "collaboration"
+            and rows[1].get("name") == "wait_agent"
+            and rows[2].get("type") == "function_call_output"
+            and rows[1].get("call_id") == rows[2].get("call_id")
+            and json.loads(rows[2]["output"]).get("timed_out") is False,
+            "No matching open wait.",
+        )
+        rows = rows[3:]
+    # The host refreshes the session list on entry to a post-turn wake.
+    # An open mailbox instead receives that frame after the reviewer's final.
+    running = "running " + grant.handle
+    exited = "exited; poll to collect " + grant.handle
+    if native and rows and _session_frame(rows[0], turn, (running, exited)):
+        rows.pop(0)
+    msg = rows.pop(0) if rows else {}
+    check(
+        msg.get("internal_chat_message_metadata_passthrough", {}).get("turn_id") == turn,
+        "Reviewer final belongs to another turn.",
+    )
+    if msg:
+        expected = (
+            "Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/reviewer\nPayload:\n"
+            + marker
+        )
+        check(
+            msg.get("type") == "agent_message"
+            and msg.get("author") == "/root/reviewer"
+            and msg.get("recipient") == "/root"
+            and msg.get("content") == [{"type": "input_text", "text": expected}],
+            "Only the original reviewer final may return.",
+        )
+    else:
+        raise store.StateConflict("Missing reviewer final.")
+    if not native and rows and _session_frame(rows[0], turn, (running, exited)):
+        rows.pop(0)
+    after = (running, exited) if report["status"] == "running" else ("none",)
+    if len(rows) > 2 and _session_frame(rows[2], turn, after):
+        rows.pop(2)
+    if len(rows) == 3:
+        native_poll.verify_report(rows.pop(), report)
+    return native_poll.project(rows, grant.handle, report["status"])
+
+
+def verify_connection(enrollment, turn, report):
+    grant, box = enrollment.grant, enrollment.mailbox
+    check(
+        grant
+        and grant.timer_turn
+        and grant.cycle == report["cycle"]
+        and grant.handle == report["handle"],
+        "No matching timer.",
+    )
+    check(wake.route(box, enrollment.reviewer) == grant.mode, "Return capability changed.")
+    with box.connect() as db:
+        row = current(db, enrollment)
+        check(
+            row["phase"] == "final-pending" and row["assignment"] == enrollment.assignment_item,
+            "This final is not pending.",
+        )
+    parent = box.transport._request(
+        "thread/turns/list", {"threadId": grant.root.thread, "limit": 2, "itemsView": "full"}
+    )["data"]
+    check(
+        parent and parent[0]["id"] == turn and parent[0]["status"] == "inProgress",
+        "Original return is not active.",
+    )
+    if grant.mode == hybrid.NATIVE:
+        check(
+            len(parent) == 2
+            and parent[1]["id"] == grant.boundary
+            and parent[1]["status"] == "completed"
+            and parent[0].get("rootTurnId") == grant.origin
+            and not parent[0].get("clientTurnId")
+            and not any(i["type"] == "userMessage" for i in parent[0]["items"]),
+            "Do not consume operator or unrelated input.",
+        )
+    items = parent[-1 if grant.mode == hybrid.NATIVE else 0]["items"]
+    evidence = [
+        (i["kind"], i["agentThreadId"], i["id"])
+        for i in items
+        if i.get("type") == "subAgentActivity" and i.get("kind") in ("interacted", "completed")
+    ]
+    check(
+        evidence[-2:]
+        == [
+            ("interacted", grant.child, row["assignment"]),
+            ("completed", grant.child, "subagent-completed-" + grant.timer_turn),
+        ],
+        "Missing the matching native interaction and completion.",
+    )
+    return trace(grant, turn, row["assignment"], report)
+
+
+def close(enrollment, turn, report):
+    grant, box = enrollment.grant, enrollment.mailbox
+    try:
+        witness = verify_connection(enrollment, turn, report)
+    except store.StateConflict:
+        raise
+    except (KeyError, IndexError, OSError, ValueError, TypeError) as exc:
+        raise store.StateConflict(
+            "Hold for original inspection. Return evidence incomplete."
+        ) from exc
+    with box.connect() as db, store.transaction(db):
+        row = current(db, enrollment)
+        stamp = enrollment.clock()
+        receipt = json.loads(row["push_receipt"] or "{}")
+        check(
+            row["phase"] == "final-pending"
+            and not row["turn"]
+            and not row["pushed"]
+            and receipt.get("child_turn") == grant.timer_turn
+            and stamp.monotonic_ns >= receipt["ready_ns"]
+            and waits._due(row, grant.child, stamp.clock_source, stamp.boot_id, stamp.monotonic_ns)
+            and box.transport.admitted_turn(grant.root.thread, turn),
+            "Original return expired, changed or already consumed.",
+        )
+        receipt.update(state="delivered", id=grant.timer_turn, native_turn=turn)
+        db.execute(
+            "UPDATE waits SET turn=?,pushed=1,disposition=?,push_receipt=? WHERE id=?",
+            (turn, grant.mode + "-final", store.encoded(receipt), grant.cycle),
+        )
+        result = waits.OwnedResult(grant.root.thread, "session", grant.handle, report["status"])
+        return waits._close_inspection(
+            db, grant.root, row, result, turn, parent_report=True, witness=witness
+        )

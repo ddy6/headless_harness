@@ -3,7 +3,7 @@ team = "mixed-dev"
 
 [defaults]
 reviewer = "luna"
-wake = "single-parent"
+wake = "auto"
 mail = "durable-notice"
 peer_mail_handlers = ["reviewer"]
 

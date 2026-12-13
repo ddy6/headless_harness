@@ -161,9 +161,12 @@ def _registered(state, row, *, archived, installed_build):
         )
         with store.connect(dep.directory, deployment, readonly=True) as db:
             ledger = db.execute(_ROSTER).fetchall()
-            from . import family, lanes
+            from . import family, hybrid, lanes
 
             coordination = lanes.views(db)
+            wait_views = {
+                r["lineage"]: hybrid.view(r["spec"] or {}, db, r) for r in store.seats(db)
+            }
             families = {
                 r["lineage"]: family.view(db, r["lineage"], r["epoch"])
                 for r in ledger
@@ -193,6 +196,8 @@ def _registered(state, row, *, archived, installed_build):
             if not item["retired"]:
                 live_aliases.add(item["alias"])
                 identity = {key: item[key] for key in ("lineage", "epoch", "role")}
+                if item["lineage"] in wait_views:
+                    identity["wait_policy"] = wait_views[item["lineage"]]
                 if item["lineage"] in coordination:
                     identity["coordination"] = coordination[item["lineage"]]
                 if families.get(item["lineage"]):

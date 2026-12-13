@@ -1,9 +1,10 @@
 """Resolve a running shell handle on the original managed turn."""
 
 import json
+import threading
 import time
 
-from . import mail, return_clock, store, waits
+from . import hybrid, mail, native_return, return_clock, store, waits
 from .managed_transport import GraphTurnBusy
 
 
@@ -118,6 +119,8 @@ class ManagedReturn:
         cutoff=None,
         deployment=None,
         continuation=None,
+        mode=hybrid.GUARDED,
+        origin=None,
     ):
         result = sessions.running(transport, root.thread, turn, handle)
         with connect() as db:
@@ -142,10 +145,24 @@ class ManagedReturn:
                 deadline=due,
                 expires=cutoff,
                 continuation=continuation,
+                delivery=native_return.delivery(
+                    mode, turn, sessions.items[handle], clock.monotonic_ns
+                )
+                if mode in (hybrid.OPEN, hybrid.NATIVE)
+                else None,
             )
-            return cls(root, child, turn, endpoint, transport, packet)
+            grant = cls(root, child, turn, endpoint, transport, packet)
+            grant.mode = mode
+            if mode in (hybrid.NATIVE, hybrid.OPEN):
+                grant.origin, grant.start = origin, clock.monotonic_ns
+                grant.timer_turn = None
+                grant.stop = threading.Event()
+                grant.seal = native_return.sealed(packet)
+            return grant
 
     def due(self, connect, transport, *, caller, cycle, assignment_receipt, read_clock):
+        if getattr(self, "mode", hybrid.GUARDED) != hybrid.GUARDED:
+            raise store.StateConflict("This cycle cannot dispatch a guarded turn.")
         if (caller, cycle) != (self.child, self.cycle) or transport.lifetime is not self.lifetime:
             raise store.StateConflict("This callback does not own the original WAIT.")
         with connect() as db:
@@ -272,7 +289,9 @@ TOOL_SPEC = {
     "description": (
         "For a running shell returned by this root, prepare with its handle and due_in_seconds. "
         "For an enrolled lane producer include lane and use 120, 300 then 600 seconds, reconciling each return first. "
-        "Send the resulting cycle once to the named reviewer using direct native followup_task and end the turn. "
+        "Use only the returned route. For a timer give its exact assignment once via followup_task, "
+        "end the native turn or wait_agent once for open mode. The reviewer calls timer once and returns its final text. "
+        "For guarded mode assign due once and end the turn. "
         "Only the assigned owner may call due after its assigned time. Withdraw ends automatic eligibility. "
         "When an explicit sibling is available and due returns parent-busy without a push, the reviewer may offer once, "
         "then send one native followup_task to that sibling to accept before due. Never retry or reroute an attempted send. "
@@ -284,7 +303,16 @@ TOOL_SPEC = {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["prepare", "due", "withdraw", "report", "offer", "accept", "close"],
+                "enum": [
+                    "prepare",
+                    "timer",
+                    "due",
+                    "withdraw",
+                    "report",
+                    "offer",
+                    "accept",
+                    "close",
+                ],
             },
             "handle": {"type": "string"},
             "cycle": {"type": "string"},
@@ -308,11 +336,16 @@ class WaitEnrollment:
         self.assignment_item = None
         self.ambiguous = False
         self.boot = None
+        self.reconciled = None
         self.communicator = None
         self.offer_turn = None
 
     def clock(self):
-        if self.boot is None or getattr(self.mailbox, "spec", {}).get("family"):
+        if (
+            self.boot is None
+            or getattr(self.mailbox, "spec", {}).get("family")
+            or getattr(self.mailbox, "spec", {}).get("wait_policy")
+        ):
             import subprocess
             from uuid import UUID
 
@@ -455,6 +488,22 @@ class WaitEnrollment:
                     db.execute(
                         "INSERT OR IGNORE INTO child_duties VALUES(?,?)", (child, "wait-owner")
                     )
+        from . import wake
+
+        mode = wake.route(box, reviewer)
+        origin = None
+        if mode != hybrid.GUARDED:
+            hybrid.record(box, mode)
+            if mode == hybrid.MANUAL:
+                raise store.StateConflict(
+                    "No qualified return. Keep the handle for manual inspection."
+                )
+            if mode == hybrid.OPEN and delay > 3300:
+                raise store.StateConflict("Open wait exceeds its bound. Use manual inspection.")
+            cutoff = cutoff if cutoff is not None else delay + 120
+            if cutoff > 86400 or mode == hybrid.OPEN and cutoff > 3600:
+                raise store.StateConflict("Timer exceeds its bound. Use manual inspection.")
+            origin = box.transport.return_origin(turn)
         clock = self.clock()
 
         def after(seconds):
@@ -498,6 +547,21 @@ class WaitEnrollment:
                 )
         else:
             sessions = self.sessions
+            if self.reconciled == (turn, args.get("handle")):
+                import copy
+
+                from . import lanes
+
+                with box.connect() as db:
+                    prior = native_return.current(db, self)
+                    if (
+                        not lanes._running_return(prior, turn)
+                        or prior["original_child"] != child
+                        or (prior["clock"], prior["boot"]) != (clock.clock_source, clock.boot_id)
+                    ):
+                        raise store.StateConflict("Inspect the original running handle first.")
+                    sessions = copy.copy(self.sessions)
+                    sessions.items = {prior["job"]: json.loads(prior["check_result"])["item"]}
         self.grant = ManagedReturn.prepare(
             box.connect,
             sessions,
@@ -511,12 +575,34 @@ class WaitEnrollment:
             cutoff=after(cutoff) if cutoff is not None else None,
             deployment=box.deployment,
             continuation=continuation,
+            mode=mode,
+            origin=origin,
         )
+        self.reconciled = None
         self.reviewer = reviewer
         self.communicator = communicator
         self.offer_turn = None
         self.assignment_item = None
         self.ambiguous = False
+        if mode in (hybrid.NATIVE, hybrid.OPEN):
+            return {
+                "mode": mode,
+                "cycle": self.grant.cycle,
+                "reviewer": reviewer["task_path"],
+                "assignment": native_return.assignment(self.grant.cycle),
+                "poll": self._poll_source(self.grant.handle),
+                "allowance": 1,
+                "due_ns": after(delay),
+                "latest_dispatch_ns": after(cutoff),
+                "next": "End turn immediately after followup_task."
+                if mode == hybrid.NATIVE
+                else "Use one interruptible wait_agent. Inspect only after matching final.",
+                **(
+                    {"timeout_ms": min(3600000, max(10000, cutoff * 1000))}
+                    if mode == hybrid.OPEN
+                    else {}
+                ),
+            }
         return {
             "cycle": self.grant.cycle,
             "reviewer": reviewer["task_path"],
@@ -544,6 +630,17 @@ class WaitEnrollment:
         ):
             raise ValueError("Supply the WAIT cycle, original handle and observed status.")
         box = self.mailbox
+        if (
+            args["action"] == "report"
+            and self.grant
+            and getattr(self.grant, "mode", hybrid.GUARDED) in {hybrid.NATIVE, hybrid.OPEN}
+        ):
+            result = native_return.close(self, turn, args)
+            if args["status"] == "running":
+                self.reconciled = (turn, args["handle"])
+            if self.grant.mode == hybrid.NATIVE:
+                box.transport.consumed_completion(turn)
+            return result
         with box.connect() as db:
             close = args["action"] == "close"
             if (
@@ -555,7 +652,7 @@ class WaitEnrollment:
                 raise store.StateConflict("The report requires the original managed return turn.")
             result = waits.OwnedResult(root.thread, "session", args["handle"], args["status"])
             witness = None
-            if box.spec.get("family"):
+            if box.spec.get("family") or box.spec.get("wait_policy"):
                 from . import native_poll
 
                 try:
@@ -571,6 +668,14 @@ class WaitEnrollment:
                     row = waits._bound(db, root, args["cycle"])
                     if (
                         not witness
+                        or box.spec.get("wait_policy")
+                        and (
+                            not self.grant
+                            or self.grant.lifetime is not box.transport.lifetime
+                            or self.grant.cycle != args["cycle"]
+                            or box.transport.writer_for(root.thread, turn) != "terminal"
+                            or native_return.sealed(row) != self.grant.seal
+                        )
                         or row["pushed"]
                         or row["turn"]
                         or row["job"] != result.reference
@@ -581,6 +686,14 @@ class WaitEnrollment:
                         )
                     return waits._close_inspection(db, root, row, result, turn, witness=witness)
             return waits.reported(db, root, args["cycle"], result, turn=turn, witness=witness)
+
+    def stop_timer(self, cycle):
+        if (
+            self.grant
+            and self.grant.cycle == cycle
+            and self.grant.mode in (hybrid.OPEN, hybrid.NATIVE)
+        ):
+            self.grant.stop.set()
 
     def transfer(self, params, participant, action):
         box = self.mailbox
@@ -681,11 +794,19 @@ class WaitEnrollment:
             or params.get("turnId") == participant.get("boot_turn")
             or self.ambiguous
             or not self.assignment_item
-            or args != {"action": "due", "cycle": self.grant.cycle}
+            or args
+            != {
+                "action": "due"
+                if getattr(self.grant, "mode", hybrid.GUARDED) == hybrid.GUARDED
+                else "timer",
+                "cycle": self.grant.cycle,
+            }
         ):
             raise store.StateConflict(
                 "This reviewer callback has no matching direct WAIT assignment."
             )
+        if args["action"] == "timer":
+            return native_return.timer(self, params)
         result = self.grant.due(
             self.mailbox.connect,
             self.mailbox.transport,

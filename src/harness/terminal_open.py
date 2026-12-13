@@ -751,12 +751,15 @@ def _bound_target(repo, row):
     return open_target(path)
 
 
-def _display_settings(spec, observed=None):
+def _display_settings(spec, observed=None, *, db=None, seat=None):
     effective = {**spec, **(observed or {})}
+    from . import hybrid
+
     graph = spec.get("graph_enrollment") or {}
     write = spec.get("managed_workspace_write")
     return {
         **({"Provider": spec["provider"]} if spec.get("provider") in OPERATOR_ADAPTERS else {}),
+        "WAIT": hybrid.view(spec, db, seat)["summary"],
         "Role": spec.get("role") or "Unavailable",
         "Model": effective.get("model") or "Unavailable",
         "Effort": effective.get("effort") or "Unavailable",
@@ -902,10 +905,12 @@ def _decision(
             settings["Seat HTTPS hosts"] = ", ".join(hosts) or "none"
     else:
         admitted, saved = {}, {}
-        if (row["spec"] or {}).get("provider", "codex") == "codex":
-            from .repository_access import selected
+        spec = row["spec"] or {}
+        with store.connect(deployment.directory, deployment.id, readonly=True) as db:
+            settings = _display_settings(spec, row["observed_settings"], db=db, seat=row)
+            if spec.get("provider", "codex") == "codex":
+                from .repository_access import selected
 
-            with store.connect(deployment.directory, deployment.id, readonly=True) as db:
                 saved = selected(db, repo.worktree, alias)
                 if action == "reattach":
                     admitted = store.writer_admission(db, row["lineage"], row["epoch"])
@@ -913,7 +918,6 @@ def _decision(
         if action == "resume":
             candidate, fallback, reason = launch.resume_hosts(deployment, row)
         target = _bound_target(repo, row)
-        settings = _display_settings(row["spec"] or {}, row["observed_settings"])
         _existing_access(settings, row, action, admitted, saved)
     from . import domains
 

@@ -270,6 +270,9 @@ class _Request:
 @dataclass
 class _Turn:
     sequence: int
+    origin: str | None = None
+    spontaneous: bool = False
+    ready_boundary: bool = False
     writer: str | None = None
     admitted: bool = False
     submitted_tier: dict = field(default_factory=dict)
@@ -368,6 +371,7 @@ class ManagedTransport:
         executable_digest=None,
         usage_enabled=None,
         on_startup_issue=None,
+        single_level=False,
     ):
         if not Path(codex).is_absolute() or not Path(worktree).is_absolute():
             raise ValueError("Managed Codex executable and worktree must be absolute")
@@ -425,6 +429,12 @@ class ManagedTransport:
         self._usage_clock_closed = False
         self._usage_end = None
         self.lifetime = object()
+        self.single_level = single_level
+        self.wake_options = {}
+        self.wake_proof = None
+        self._timer = threading.Lock()
+        self._sleeper = None
+        self._unclaimed = 0
         self._state = threading.Condition()
         self._write_lock = threading.Lock()
         self._actions = queue.Queue(maxsize=256)
@@ -510,6 +520,8 @@ class ManagedTransport:
             args.extend(("--enable", setting))
         if any(k.startswith("harness_task_") for k in self._role_files):
             args.extend(("-c", "agents.max_depth=1", "-c", "agents.max_threads=4"))
+        elif self.single_level:
+            args.extend(("-c", "agents.max_depth=1"))
         for role, snapshot in self._role_files.items():
             if not snapshot.current():
                 raise ManagedTransportError("Managed native role snapshot changed before launch")
@@ -603,8 +615,21 @@ class ManagedTransport:
             self._grants = False
             self._state.notify_all()
 
+    def timer_interrupted(self, stop, delay):
+        with self._state:
+            if not self._grants or self._closing.is_set() or self._sleeper is not None:
+                return True
+            self._sleeper = stop
+        try:
+            return stop.wait(delay)
+        finally:
+            with self._state:
+                self._sleeper = None
+
     def _fail(self, message):
         with self._state:
+            if self._sleeper is not None:
+                self._sleeper.set()
             first = self._failure is None
             if first:
                 self._failure = message
@@ -834,9 +859,17 @@ class ManagedTransport:
                 and self.permission_pending is None
                 and self._thread == thread
                 and turn
-                and turn.admitted
                 and turn.completed
-                and turn.writer
+                and ((turn.admitted and turn.writer) or turn.ready_boundary)
+                # An enabled startup is not yet a safe dispatch point. Its reviewer
+                # can still cause a native turn while a controller write is in flight.
+                and not (
+                    self.wake_options.get("features.wake_on_agent_messages")
+                    and len(self._turns) == 1
+                    and turn.writer == "terminal"
+                    and any(c.spawn.turn == boundary for c in self._children.values())
+                )
+                and not self._server_requests
                 and next(reversed(self._turns)) == boundary
                 and self._active_turn is None
                 and self._turn_opening is None
@@ -1323,6 +1356,7 @@ class ManagedTransport:
         self._launch_used = True
         self._resume_id = resume_thread_id
         self._start_params, self._on_started = self._fixed_start(start_params), on_started
+        self._start_params["config"].update(self.wake_options)
         self._approved_tools = {
             (tool.get("namespace"), tool["name"])
             for tool in self._start_params.get("dynamicTools", [])
@@ -2396,6 +2430,7 @@ class ManagedTransport:
                 if k in request.params
             }
             turn.writer = request.writer
+            self._unclaimed = 0
             turn.usage_stamp = self._usage_stamp()
             request.joined_turn = turn_id
             for child in self._children.values():
@@ -2482,7 +2517,23 @@ class ManagedTransport:
                     self._turn_responses.pop(old_id, None)
                 if len(self._turn_responses) > 128:
                     raise wire.WireError("too many unjoined native turns")
-                self._turns[turn_id] = _Turn(self._sequence)
+                current = _Turn(self._sequence)
+                self._turns[turn_id] = current
+                current.origin = params["turn"].get("rootTurnId") or turn_id
+                current.spontaneous = bool(
+                    self.wake_options.get("features.wake_on_agent_messages")
+                    and self._grants
+                    and self._front
+                    and not self.refresh_frozen
+                    and self._active_turn is None
+                    and self._turn_opening is None
+                    and not self._turn_responses
+                    and current.origin != turn_id
+                )
+                if current.spontaneous:
+                    self._unclaimed += 1
+                    if self._unclaimed > 1:
+                        raise wire.WireError("Unrelated automatic turns. Hold this private writer.")
                 self._active_turn = turn_id
                 self._join(turn_id)
             elif turn is not None and method == "turn/completed":
@@ -2628,7 +2679,28 @@ class ManagedTransport:
                 result = self._invoke_hook(refused, self.on_tool, params)
         elif self.on_child_tool is not None:
             participant = self._verify_child_tool(params)
-            if participant is not None:
+            if (
+                participant is not None
+                and params.get("tool") == "harness_wait"
+                and params["arguments"].get("action") == "timer"
+            ):
+                if self._timer.acquire(blocking=False):
+
+                    def finish():
+                        try:
+                            answer = self._invoke_hook(
+                                refused, self.on_child_tool, params, participant.projection()
+                            )
+                            if not self._closing.is_set():
+                                self._send({"id": request_id, "result": answer})
+                        except (OSError, ManagedTransportError):
+                            self._fail("Uncertain timer response. Do not replay.")
+                        finally:
+                            self._timer.release()
+
+                    self._daemon(finish)
+                    return
+            elif participant is not None:
                 result = self._invoke_hook(
                     refused, self.on_child_tool, params, participant.projection()
                 )
@@ -2684,7 +2756,7 @@ class ManagedTransport:
         elif params.get("tool") == "harness_wait":
             if (
                 set(args) != {"action", "cycle"}
-                or args["action"] not in {"due", "offer", "accept"}
+                or args["action"] not in {"due", "offer", "accept", "timer"}
                 or not _identifier(args["cycle"])
             ):
                 return None
@@ -2771,6 +2843,75 @@ class ManagedTransport:
             and participant.lifetime is self.lifetime
         )
 
+    def startup_completion(self, parent, prior, turn_id, profile):
+        """Observe the original idle READY. This turn can never submit work."""
+        with self._state:
+            if not (
+                self._grants
+                and self._thread == parent
+                and profile in self._role_files
+                and not self._resume_id
+                and not self._child_overflow
+                and self._unclaimed == 1
+                and len(self._children) == 1
+                and list(self._turns) == [prior, turn_id]
+                and self.wake_observed(prior, turn_id)
+                and self._turns[prior].writer == "terminal"
+                and not self._turns[turn_id].ready_boundary
+                and self._active_turn is None
+                and not self._turn_opening
+                and not self._turn_responses
+            ):
+                return None
+            ident, child = next(iter(self._children.items()))
+            spawn = child.spawn
+            snapshot = self._role_files[profile]
+            if (
+                child.ambiguous
+                or child.active
+                or not child.spawn_joined
+                or spawn.turn != prior
+                or spawn.task_path != "/root/reviewer"
+                or (snapshot.model, snapshot.effort) != (spawn.model, spawn.effort)
+                or not snapshot.current()
+            ):
+                return None
+            return (ident, child.sequence)
+
+    def certify_startup(self, parent, prior, turn_id, profile, observed):
+        with self._state:
+            if not observed or self.startup_completion(parent, prior, turn_id, profile) != observed:
+                return False
+            self._turns[turn_id].ready_boundary = True
+            return True
+
+    def consumed_completion(self, turn):
+        with self._state:
+            if self.writer_for(self._thread, turn) == "completion" and self._active_turn == turn:
+                self._unclaimed = 0
+
+    def return_origin(self, turn):
+        with self._state:
+            if not self.admitted_turn(self._thread, turn):
+                raise ManagedTransportError("Original writer changed.")
+            return self._turns[turn].origin
+
+    def wake_observed(self, original, resumed):
+        with self._state:
+            start = self._turns.get(original)
+            end = self._turns.get(resumed)
+            return bool(
+                start
+                and start.admitted
+                and start.completed
+                and end
+                and end.completed
+                and end.spontaneous
+                and end.writer is None
+                and end.origin == original
+                and start.sequence < end.sequence
+            )
+
     def _verify_tool(self, params):
         thread_id, turn_id, call_id = (params.get(key) for key in ("threadId", "turnId", "callId"))
         if not all(_identifier(value) for value in (thread_id, turn_id, call_id)):
@@ -2784,6 +2925,20 @@ class ManagedTransport:
                 if turn is not None:
                     if turn.completed or call_id in turn.seen_calls:
                         return False
+                    if (
+                        turn.writer is None
+                        and turn.spontaneous
+                        and self._turn_opening is None
+                        and not self._turn_responses
+                        and params.get("tool") == "harness_wait"
+                        and isinstance(params.get("arguments"), dict)
+                        and params["arguments"].get("action") == "report"
+                        and call_id in turn.calls
+                        and turn.calls[call_id] == _tool_identity(params)
+                    ):
+                        # Only a report can enter this restricted turn. The mailbox authenticates
+                        # native history and first inspection before granting any further work.
+                        turn.writer = "completion"
                     if turn.writer is not None and call_id in turn.calls:
                         if (
                             self._active_turn != turn_id

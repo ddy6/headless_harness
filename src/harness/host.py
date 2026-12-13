@@ -371,6 +371,16 @@ def launch_argv(
             "reviewer binding is unverified, retain the original job handle, leave the guarded WAIT "
             "unassigned and report manual return to the operator. On manual return inspect the original handle first."
         )
+    from . import hybrid
+
+    if spec.get("wait_policy") in ("auto", "open"):
+        return_guidance = hybrid.ASSIGN
+        if spec["wait_policy"] == "auto" and len(packet["startup_slots"]) == 1:
+            return_guidance += (
+                " For the sole startup reviewer request READY after a one-second local delay. "
+                "End the parent turn after the spawn. On a separate READY return only acknowledge readiness and finish."
+            )
+    return_guidance = hybrid.guidance() + " " + return_guidance
     if spec.get("fork"):
         return_guidance += (
             " This is the first turn of a separate Harness lineage. Treat the copied conversation"
