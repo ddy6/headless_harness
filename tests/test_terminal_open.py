@@ -50,10 +50,11 @@ class Tmux:
 
 
 @pytest.fixture
-def installed(tmp_path, monkeypatch, capsys):
+def installed(tmp_path, monkeypatch, capsys, trust_checkout):
     project = tmp_path / "project"
     subprocess.run(["git", "init", "-q", project], check=True)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    trust_checkout(project)
     monkeypatch.chdir(project)
     assert main(["init", "--json"]) == 0
     capsys.readouterr()
@@ -62,7 +63,9 @@ def installed(tmp_path, monkeypatch, capsys):
     tmux = Tmux()
     monkeypatch.setattr(opener, "_Tmux", lambda deploy: tmux)
     monkeypatch.setattr(opener, "_wait_boot", lambda *args: None)
-    monkeypatch.setattr(launch, "launch", lambda *args, **kwargs: {"cli_available": True})
+    monkeypatch.setattr(
+        launch, "launch", lambda *args, **kwargs: {"cli_available": True, "worktree": str(project)}
+    )
     return repo, deployment, tmux
 
 
@@ -103,6 +106,18 @@ def test_cli_open_and_duplicate_unverified_start(installed, capsys):
     assert ticket["options"] == {"workspace_write": True}
     assert (directory / "current.json").stat().st_mode & 0o077 == 0
     assert main(["open", "engine", "--detach", "--json"]) == 5
+    assert len(tmux.created) == 1
+
+
+def test_missing_trust_does_not_leave_a_pending_ticket(installed, trust_checkout):
+    repo, deployment, tmux = installed
+    launch.terminal_settings.user_config(None).unlink()
+    with pytest.raises(launch.LaunchUnavailable, match="project trust"):
+        opener.open_terminal(repo, "engine", detach=True)
+    assert tmux.created == []
+    assert not (deployment.directory / "terminal-open/engine/current.json").exists()
+    trust_checkout(repo.worktree)
+    opener.open_terminal(repo, "engine", detach=True)
     assert len(tmux.created) == 1
 
 

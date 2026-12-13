@@ -190,10 +190,13 @@ def test_web_stdio_same_target_and_stale_confirmation(env, tmp_path):
     assert named.resolve("audit")[0] == repo
 
 
-def test_first_use_uses_guarded_ticket_and_rechecks_before_worker(env, tmp_path, monkeypatch):
+def test_first_use_uses_guarded_ticket_and_rechecks_before_worker(
+    env, tmp_path, monkeypatch, trust_checkout
+):
     from test_terminal_open import Tmux
 
     p = checkout(tmp_path / "project")
+    trust_checkout(p)
     env(p, "init", "--name", "core", "--seat", "engine")
     tmux = Tmux()
     monkeypatch.setattr(terminal_open, "_Tmux", lambda dep: tmux)
@@ -427,12 +430,15 @@ def test_redundant_default_can_arrive_between_ack_and_event(tmp_path, monkeypatc
     assert path.read_bytes() == body
 
 
-def test_simultaneous_first_open_pending_attachment_and_lineage(env, tmp_path, monkeypatch):
+def test_simultaneous_first_open_pending_attachment_and_lineage(
+    env, tmp_path, monkeypatch, trust_checkout
+):
     from threading import Event
 
     from test_terminal_open import PANE, Tmux, reserve
 
     p = checkout(tmp_path / "project")
+    trust_checkout(p)
     env(p, "init", "--name", "core", "--seat", "engine")
     tmux = Tmux()
     monkeypatch.setattr(terminal_open, "_Tmux", lambda dep: tmux)

@@ -172,12 +172,14 @@ def events(thread):
 
 
 def matches_assignment(p, grant, assignment_id):
+    meta = p.get("internal_chat_message_metadata_passthrough")
     return (
         p.get("type") == "function_call"
         and p.get("name") == "followup_task"
         and p.get("namespace") == "collaboration"
         and p.get("call_id") == assignment_id
-        and p.get("internal_chat_message_metadata_passthrough", {}).get("turn_id") == grant.boundary
+        and isinstance(meta, dict)
+        and meta.get("turn_id") == grant.boundary
         and json.loads(p["arguments"], object_pairs_hook=native_poll._unique)
         == {"message": assignment(grant.cycle), "target": "/root/reviewer"}
     )
@@ -237,6 +239,37 @@ def _session_frame(row, turn, states):
     return True
 
 
+def _open_exchange(rows, assignment_id, turn):
+    """Join the assignment output to one successful, distinct mailbox exchange."""
+    check(len(rows) >= 6, "Incomplete open wait.")
+    assigned, call, result = rows[:3]
+    wait_id = call.get("call_id")
+    check(
+        assigned.get("type") == "function_call_output"
+        and assigned.get("call_id") == assignment_id
+        and call.get("type") == "function_call"
+        and call.get("namespace") == "collaboration"
+        and call.get("name") == "wait_agent"
+        and isinstance(wait_id, str)
+        and wait_id.strip()
+        and wait_id != assignment_id
+        and result.get("type") == "function_call_output"
+        and result.get("call_id") == wait_id,
+        "No matching open wait.",
+    )
+    for item in (assigned, call, result):
+        meta = item.get("internal_chat_message_metadata_passthrough", {})
+        check(isinstance(meta, dict) and meta.get("turn_id", turn) == turn, "Wrong mailbox turn.")
+    receipt = json.loads(result["output"], object_pairs_hook=native_poll._unique)
+    check(
+        isinstance(receipt, dict)
+        and receipt.get("timed_out") is False
+        and set(receipt) <= {"timed_out", "message"}
+        and receipt.get("message", "Wait completed.") == "Wait completed.",
+        "Missing or ambiguous mailbox completion.",
+    )
+
+
 def trace(grant, turn, assignment_id, report):
     """Authenticate the final independently of client labels, prompt text and tool arguments."""
     child = grant.child
@@ -261,21 +294,23 @@ def trace(grant, turn, assignment_id, report):
     else:
         raise store.StateConflict("Missing child completion.")
     native = grant.mode == hybrid.NATIVE
+    if not native:
+        check(grant.mode == hybrid.OPEN and turn == grant.boundary, "Mailbox wait ended.")
+    check(isinstance(assignment_id, str) and assignment_id.strip(), "Missing assignment ID.")
     rows = []
     parent = events(grant.root.thread)
     for event in parent:
         p = event["payload"]
         if event["type"] == "event_msg" and p.get("type") in ("task_started", "turn_started"):
             check(p["turn_id"] == turn, "Wrong parent turn.")
-            if native:
-                check(
-                    turn != grant.boundary
-                    and p["root_turn_id"] == grant.origin
-                    and finished <= event["timestamp"],
-                    "Not a post-completion wake.",
-                )
-            else:
-                check(turn == grant.boundary, "Mailbox wait ended.")
+            # OPEN must have stopped at the actual assignment, never its orphan output.
+            check(native, "Missing open-turn assignment.")
+            check(
+                turn != grant.boundary
+                and p["root_turn_id"] == grant.origin
+                and finished <= event["timestamp"],
+                "Not a post-completion wake.",
+            )
             break
         if event["type"] == "event_msg":
             check(
@@ -305,18 +340,7 @@ def trace(grant, turn, assignment_id, report):
     if native:
         _previous(parent, grant, assignment_id, finished)
     else:
-        check(
-            len(rows) >= 6
-            and rows[0].get("type") == "function_call_output"
-            and rows[0].get("call_id") == assignment_id
-            and rows[1].get("type") == "function_call"
-            and rows[1].get("namespace") == "collaboration"
-            and rows[1].get("name") == "wait_agent"
-            and rows[2].get("type") == "function_call_output"
-            and rows[1].get("call_id") == rows[2].get("call_id")
-            and json.loads(rows[2]["output"]).get("timed_out") is False,
-            "No matching open wait.",
-        )
+        _open_exchange(rows, assignment_id, turn)
         rows = rows[3:]
     # The host refreshes the session list on entry to a post-turn wake.
     # An open mailbox instead receives that frame after the reviewer's final.

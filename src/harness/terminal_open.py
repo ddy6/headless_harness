@@ -680,6 +680,10 @@ def _ticket(deployment, repo, alias, directory, kind, options, row, pin, *, deta
                 }
         else:
             provider = pin["settings"].get("Provider", "codex")
+        if provider == "codex":
+            from .launch import require_project_trust
+
+            require_project_trust(Path(pin["target"][0] if pin else preview["worktree"]))
     if provider == "codex" and options.get("managed"):
         options = {key: value for key, value in options.items() if key != "managed"}
     fallback = pin.get("fallback_build") if pin else None

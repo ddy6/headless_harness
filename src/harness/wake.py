@@ -84,8 +84,7 @@ def owns(transport):
     return True
 
 
-def route(box, reviewer):
-    """Verify the actual READY wake on this pinned writer, before reserving any cycle."""
+def _capability(box, reviewer):
     t = box.transport
     if box.spec.get("wait_policy") not in (hybrid.AUTO, hybrid.OPEN):
         return hybrid.GUARDED
@@ -114,37 +113,58 @@ def route(box, reviewer):
         if not t._scope.get("modelProvider"):
             return hybrid.MANUAL
         threads = t._request("thread/loaded/list", {})
-        if threads.get("nextCursor") or set(threads["data"]) != {root, child}:
+        if (
+            threads.get("nextCursor")
+            or len(threads["data"]) != 2
+            or set(threads["data"]) != {root, child}
+        ):
             return hybrid.MANUAL
-        if t.wake_proof == (root, child, reviewer["boot_turn"], t.lifetime):
-            return hybrid.NATIVE
-        # An observed initial READY completion after parent exit is the behavioral probe.
-        # Never create a probe child or ask an existing reviewer to send a test message.
-        turns = t._request(
-            "thread/turns/list", {"threadId": root, "limit": 32, "itemsView": "full"}
-        )["data"]
-        for newer, prior in zip(turns, turns[1:]):
-            if prior["id"] != reviewer["spawn_turn"]:
-                continue
-            if (
-                newer["status"] == prior["status"] == "completed"
-                and newer.get("rootTurnId") == prior["id"]
-                and newer.get("clientTurnId") is None
-                and newer["items"]
-                and all(i["type"] in {"agentMessage", "reasoning"} for i in newer["items"])
-                and any(
-                    i.get("agentThreadId") == child
-                    and i.get("kind") == "completed"
-                    and i["id"] == "subagent-completed-" + reviewer["boot_turn"]
-                    for i in prior["items"]
-                )
-                and t.wake_observed(prior["id"], newer["id"])
-            ):
-                t.wake_proof = (root, child, reviewer["boot_turn"], t.lifetime)
-                return hybrid.NATIVE
-        return hybrid.MANUAL
+        return hybrid.NATIVE
     except (KeyError, ValueError, TypeError, ManagedTransportError, OSError, store.StateConflict):
         return hybrid.MANUAL
+
+
+def route(box, reviewer):
+    """A later job must never mint proof from history after a failed startup."""
+    mode = _capability(box, reviewer)
+    if mode == hybrid.NATIVE:
+        t = box.transport
+        proof = (box.thread, reviewer["child"], reviewer["boot_turn"], t.lifetime)
+        if t.wake_proof != proof:
+            return hybrid.MANUAL
+    return mode
+
+
+def _ready_return(t, root, child, boot, prior, ack):
+    page = t._request("thread/turns/list", {"threadId": root, "limit": 3, "itemsView": "full"})
+    newer, original = page["data"]
+    messages = [i for i in newer["items"] if i["type"] != "reasoning"]
+    completions = [
+        i
+        for i in original["items"]
+        if i["type"] == "subAgentActivity" and i.get("kind") == "completed"
+    ]
+    return (
+        not page.get("nextCursor")
+        and all(
+            row.get("itemsView") == "full" and row.get("error") is None for row in (original, newer)
+        )
+        and len({ack, prior, boot["id"]}) == 3
+        and newer["id"] == ack
+        and original["id"] == prior
+        and newer["status"] == original["status"] == "completed"
+        and newer.get("rootTurnId") == prior
+        and newer.get("clientTurnId") is None
+        and len(messages) == 1
+        and messages[0]["type"] == "agentMessage"
+        and isinstance(messages[0].get("text"), str)
+        and bool(messages[0]["text"].strip())
+        and len(completions) == 1
+        and completions[0].get("agentThreadId") == child
+        and completions[0].get("agentPath") == "/root/reviewer"
+        and completions[0]["id"] == "subagent-completed-" + boot["id"]
+        and t.wake_observed(prior, ack)
+    )
 
 
 def startup_boundary(box, turn):
@@ -171,16 +191,26 @@ def startup_boundary(box, turn):
             return False
         page = t._request("thread/turns/list", {"threadId": child, "limit": 2, "itemsView": "full"})
         (boot,) = page["data"]
-        from .managed_bootstrap import message
+        from .managed_bootstrap import delayed_reviewer_ready, message
 
-        if page.get("nextCursor") or not message(boot, "READY"):
+        if (
+            page.get("nextCursor")
+            or boot.get("rootTurnId") != prior
+            or boot.get("itemsView") != "full"
+            or boot.get("error") is not None
+            or boot.get("clientTurnId") is not None
+            or any(i.get("type") == "userMessage" for i in boot["items"])
+            or not (message(boot, "READY") or delayed_reviewer_ready(t, child, boot, prior))
+            or not _ready_return(t, root, child, boot, prior, turn["id"])
+        ):
             return False
         reviewer = dict(child=child, spawn_turn=prior, boot_turn=boot["id"])
-        if route(box, reviewer) != hybrid.NATIVE or not t.certify_startup(*args, observed):
+        if _capability(box, reviewer) != hybrid.NATIVE or not t.certify_startup(*args, observed):
             return False
         hybrid.record(box, hybrid.NATIVE)
+        t.wake_proof = (root, child, boot["id"], t.lifetime)
         return True
-    except (KeyError, ValueError, TypeError, ManagedTransportError, OSError):
+    except (KeyError, ValueError, TypeError, AttributeError, ManagedTransportError, OSError):
         return False
 
 

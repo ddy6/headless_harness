@@ -26,6 +26,15 @@ class LaunchUnavailable(RuntimeError):
     """The operator's host cannot perform this launch."""
 
 
+def require_project_trust(path):
+    if not terminal_settings.trusted_checkout(path):
+        raise LaunchUnavailable(
+            "Review the exact worktree in the launch preview. If you trust it, open Codex "
+            "directly there with the same Codex home, confirm project trust, exit without "
+            "starting work, then review the launch again. No managed launch was reserved."
+        )
+
+
 def open_target(path):
     info = path.stat()
     return [str(path), info.st_dev, info.st_ino]
@@ -425,6 +434,9 @@ def launch(
         )
     if not os.isatty(0) or not os.isatty(1):
         raise LaunchUnavailable("Launch this seat at its own interactive terminal.")
+    if managed:
+        target = open_target(path)
+        require_project_trust(path)
     if development:
         from .managed_policy import RootPermissions
 
@@ -492,6 +504,10 @@ def launch(
             raise store.StateConflict("The seat changed deployments before reservation.")
         if migration.guard(db, alias, repo) != migration_review:
             raise store.StateConflict("The handoff changed. Review it again.")
+        if managed:
+            if open_target(path) != target or discover(path) != selected:
+                raise store.StateConflict("The managed checkout changed. Review the launch again.")
+            require_project_trust(path)
         reservation = store.reserve_launch(
             db,
             alias,

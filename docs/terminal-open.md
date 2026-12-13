@@ -1,5 +1,11 @@
 # Open a persistent terminal
 
+## Before the first managed Codex launch
+
+Run `harness launch SEAT --managed --dry-run --json` and inspect the worktree. Harness checks for an explicit trusted project entry for that exact canonical directory in the user's Codex configuration before creating a launch ticket and again before reserving the seat. A parent directory or an alias does not qualify. The preview does not grant trust.
+
+If you have reviewed and trust this checkout, open `codex` directly in that directory with the same user and Codex home, confirm project trust there, and exit without starting work. Review the launch again. Declining or canceling this step leaves a fresh seat available. Harness never forwards project trust as a model preference. If an earlier attempt already reserved a seat, inspect `harness status SEAT --json` and reconcile the original attempt before proceeding. Changing trust cannot release a held seat.
+
 ## Claude Code operator seats
 
 In a new deployment, `harness init --template claude-team` configures the `analysis` seat. For a custom team, set `provider = "claude"` on the root and its root role. A fresh Claude seat uses the operator's interactive terminal. Run `harness doctor --host --provider claude --json` in the environment that will open the terminal. It resolves the native `claude` executable on PATH, records its version and SHA-256, and checks local help for the launch options. A missing executable or an unsupported script wrapper leaves the seat available.
@@ -128,13 +134,15 @@ The Teams terminal review shows the same WAIT summary when the CLI supplies it. 
 Command budgets are agent instructions. The broker checks the actual live session and return evidence. The fresh small and mixed templates request `wake = "auto"` in `[defaults]` and use one Luna Medium reviewer. Existing snapshots, explicit reviewer choices and approved guarded families retain their own enrollment. For a fresh seat set `wake = "manual"` to opt out, or `wake = "open"` to avoid post-turn wake. Resolve conflicts with mandatory guarded family enrollment before opening. Keep operator-controlled providers manual. Change policy only at a settled launch or reviewed refresh. A configuration edit cannot withdraw an existing obligation.
 
 * **Native** requires the matched private client and server, a verified startup reviewer and an observed separate READY completion turn. The parent thread requests the feature. On hosts where the child inherits it, only a single-level private writer with just that family loaded is eligible. End the parent turn immediately after the direct follow-up. The reviewer makes one local timer call and returns its exact final once. No terminal input or additional sender is involved.
-* **Open** uses one interruptible mailbox wait in the original turn on a compatible writer with wake off. The due interval is at most 3,300 seconds with a cutoff at most one hour. A timeout or unrelated delivery is not a job receipt. Both timer routes default to a cutoff 120 seconds after due. The native cutoff is at most one day from preparation.
+* **Open** uses one interruptible mailbox wait in the original turn on a compatible writer with wake off. Harness checks the original reviewer assignment, matching mailbox call and result IDs, and an unambiguous completion before accepting the first inspection. If evidence is missing, contradictory or unrelated, leave the original cycle pending for operator inspection. Do not assign another timer or switch routes. The due interval is at most 3,300 seconds with a cutoff at most one hour. Both timer routes default to a cutoff 120 seconds after due. The native cutoff is at most one day from preparation.
 * **Guarded** retains the explicit `--automatic-return` and enrolled family procedure. Only a separately qualified, unattempted guarded return can use the acknowledged sibling route. Preserve lane intervals of 120, 300 and 600 seconds and any enrolled repeat rule.
 * **Manual** keeps the handle with its original owner. Use this path before assignment when the provider, reviewer, clock or wake evidence is unavailable. Never switch routes after a possible delivery.
 
 Harness checks the full feature list at launch and checks the parent and reviewer separately at preparation, timer expiry and return. Open mode requires both threads to report wake disabled. If a list is incomplete or inconsistent, keep manual ownership before assignment. After assignment, keep the original cycle and inspect its status with the operator. Do not assign a second timer.
 
 For a fresh native launch, the separate READY completion can establish an idle boundary only after Harness checks the original spawn, reviewer, boot reply and tool-free parent turn. A queued graph assignment still requires a separate controller turn. Leave an unverified completion with its original writer. If READY arrives in the startup turn, do not assume a later automatic wake.
+
+In automatic mode a sole startup reviewer may return READY directly or after one requested one-second native sleep. Harness verifies the recorded duration, timestamps and item against the same child and boot turn. Extra activity, an ambiguous return or an incomplete read leaves automatic wake unavailable. Exact resume can recheck the original reviewer’s identity, but cannot inherit a previous writer’s wake proof.
 
 The session timer uses the monotonic deadline. Neither terminal text nor the host’s list of command sessions supplies a trusted early completion signal. The current session adapter has no such signal. A separately authenticated early completion could only invite inspection of the original handle. It could never replace that inspection.
 

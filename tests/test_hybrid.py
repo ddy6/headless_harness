@@ -125,10 +125,10 @@ def test_no_partial_feature_evidence(fault):
     "fault",
     [
         "proof",
-        "unrelated",
+        "uncertified",
         "stale",
         "scope",
-        "unchecked",
+        "old-writer",
         "more",
         "open",
         "missing",
@@ -171,24 +171,7 @@ def test_pinned_writer(fault):
             return features(thread in (ROOT, CHILD))
         if method == "thread/loaded/list":
             return {"data": [ROOT, CHILD] + (["peer"] if fault == "more" else [])}
-        assert method == "thread/turns/list"
-        return {
-            "data": [
-                dict(
-                    id="return",
-                    rootTurnId="spawn",
-                    status="completed",
-                    items=[dict(type="userMessage" if fault == "unrelated" else "agentMessage")],
-                ),
-                dict(
-                    id="spawn",
-                    status="completed",
-                    items=[
-                        dict(kind="completed", agentThreadId=CHILD, id="subagent-completed-boot")
-                    ],
-                ),
-            ]
-        }
+        pytest.fail("Later route checks cannot infer a startup grant from history.")
 
     t = SimpleNamespace(
         connection_healthy=lambda: fault != "rotated",
@@ -201,7 +184,6 @@ def test_pinned_writer(fault):
         single_level=fault != "inherited",
         _request=rpc,
         wake_proof=None,
-        wake_observed=lambda *args: fault != "unchecked",
     )
     spec = {
         "wait_policy": "manual" if fault == "manual" else "auto",
@@ -212,6 +194,8 @@ def test_pinned_writer(fault):
         assert t.wake_options == {wake.OVERRIDE: False}
         return
     box = SimpleNamespace(spec=spec, transport=t, thread=ROOT)
+    if fault != "uncertified":
+        t.wake_proof = (ROOT, CHILD, "boot", object() if fault == "old-writer" else t.lifetime)
     route = wake.route(
         box,
         dict(child=CHILD, boot_turn="other" if fault == "stale" else "boot", spawn_turn="spawn"),

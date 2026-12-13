@@ -367,6 +367,62 @@ def message(turn, expected):
     )
 
 
+def delayed_reviewer_ready(native, child, turn, spawn):
+    """The sole auto reviewer may use exactly one native one-second startup sleep."""
+    if (
+        not isinstance(turn, dict)
+        or not _thread_uuid(child)
+        or not _thread_uuid(spawn)
+        or not _thread_uuid(turn.get("id"))
+        or turn["id"] == spawn
+        or turn.get("rootTurnId") != spawn
+        or turn.get("clientTurnId") is not None
+        or turn.get("status") != "completed"
+        or turn.get("error") is not None
+        or turn.get("itemsView") != "full"
+    ):
+        return False
+    items = turn.get("items")
+    if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+        return False
+    actions = [i for i in items if i.get("type") != "reasoning"]
+    if [i.get("type") for i in actions] != ["sleep", "agentMessage"]:
+        return False
+    delay, reply = actions
+    start, end, ready = (
+        delay.get("startedAtMs"),
+        delay.get("completedAtMs"),
+        reply.get("startedAtMs"),
+    )
+    if not (
+        items[-1] is reply
+        and reply.get("phase") in (None, "final_answer")
+        and isinstance(reply.get("text"), str)
+        and reply["text"].strip() == "READY"
+        and isinstance(delay.get("id"), str)
+        and 0 < len(delay["id"]) <= 256
+        and sum(i.get("id") == delay["id"] for i in items) == 1
+        and type(delay.get("durationMs")) is int
+        and delay["durationMs"] == 1000
+        and all(type(t) is int and t > 0 for t in (start, end, ready))
+        and start + 1000 <= end <= ready
+    ):
+        return False
+    receipt = native._request(
+        "thread/items/read",
+        {"threadId": child, "turnId": turn["id"], "itemIds": [delay["id"]]},
+    )
+    entries = receipt.get("data") if isinstance(receipt, dict) else None
+    return (
+        isinstance(entries, list)
+        and len(entries) == 1
+        and isinstance(entries[0], dict)
+        and entries[0].get("turnId") == turn["id"]
+        and entries[0].get("outputDeferred", False) is False
+        and entries[0].get("item") == delay
+    )
+
+
 def _historical_ready(turn, *, guarded):
     if message(turn, "READY"):
         return "exact"
@@ -956,6 +1012,16 @@ def verify_legacy_children(
             )["data"]
             guarded = name == "reviewer" and bool(spec.get("managed_wait_reviewer"))
             ready_kind = _historical_ready(first[0], guarded=guarded) if len(first) == 1 else None
+            if (
+                guarded
+                and spec.get("wait_policy") == "auto"
+                and list(startup) == ["reviewer"]
+                and slot["count"] == 1
+                and len(first) == 1
+                and delayed_reviewer_ready(native, ident, first[0], spawn.turn)
+            ):
+                # This restores identity only. A new writer cannot inherit a wake proof.
+                ready_kind = "exact"
             require(ready_kind, "original READY for " + name)
             policy = policies[ident]
             view = check_policy(

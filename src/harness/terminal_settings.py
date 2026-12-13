@@ -24,6 +24,26 @@ def user_config(env):
     return home / "config.toml"
 
 
+def trusted_checkout(worktree):
+    """Read the exact user decision. Never infer trust from a parent or another worktree."""
+    path = user_config(None)
+    try:
+        if not path.is_absolute() or worktree.resolve(strict=True) != worktree:
+            return False
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as f:
+            info = os.fstat(f.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+                return False
+            raw = f.read(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024:
+            return False
+        projects = tomllib.loads(raw.decode()).get("projects")
+        entry = projects.get(str(worktree)) if isinstance(projects, dict) else None
+        return isinstance(entry, dict) and entry.get("trust_level") == "trusted"
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
 def default_edit(method, params, path):
     """The native save prompt targets the user layer. Never accept caller-selected paths."""
     common = {"expectedVersion", "filePath"}

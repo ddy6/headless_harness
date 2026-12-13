@@ -42,10 +42,11 @@ class Tmux:
 
 
 @pytest.fixture
-def fixture(tmp_path, monkeypatch, capsys):
+def fixture(tmp_path, monkeypatch, capsys, trust_checkout):
     path = tmp_path / "project"
     subprocess.run(["git", "init", "-q", path], check=True)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    trust_checkout(path)
     monkeypatch.chdir(path)
     assert main(["init", "--json"]) == 0
     capsys.readouterr()

@@ -377,7 +377,8 @@ def launch_argv(
         return_guidance = hybrid.ASSIGN
         if spec["wait_policy"] == "auto" and len(packet["startup_slots"]) == 1:
             return_guidance += (
-                " For the sole startup reviewer request READY after a one-second local delay. "
+                " For the sole startup reviewer request exactly one clock.sleep call with "
+                "duration_ms 1000, no other tools, then only READY. "
                 "End the parent turn after the spawn. On a separate READY return only acknowledge readiness and finish."
             )
     return_guidance = hybrid.guidance() + " " + return_guidance

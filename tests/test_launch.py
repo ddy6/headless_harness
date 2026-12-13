@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -10,10 +11,11 @@ from harness.discovery import deployment_for, discover
 
 
 @pytest.fixture
-def project(tmp_path, monkeypatch, capsys):
+def project(tmp_path, monkeypatch, capsys, trust_checkout):
     path = tmp_path / "project"
     subprocess.run(["git", "init", "-q", path], check=True)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    trust_checkout(path)
     monkeypatch.chdir(path)
     assert main(["init", "--json"]) == 0
     capsys.readouterr()
@@ -28,6 +30,75 @@ def project(tmp_path, monkeypatch, capsys):
         },
     )
     return path
+
+
+@pytest.mark.parametrize(
+    "case", ["cancel", "decline", "parent", "alias", "bad", "linked", "changed"]
+)
+def test_managed_trust_before_reservation(project, monkeypatch, capsys, trust_checkout, case):
+    from harness import managed, terminal_settings
+
+    config = Path(os.environ["CODEX_HOME"]) / "config.toml"
+    trusted = config.read_text()
+    alias = project.parent / "link"
+    alias.symlink_to(project, target_is_directory=True)
+    assert not terminal_settings.trusted_checkout(alias)
+    if case == "cancel":
+        config.unlink()
+    elif case == "decline":
+        config.write_text(trusted.replace('"trusted"', '"untrusted"'))
+    elif case in ("parent", "alias"):
+        config.write_text(
+            trusted.replace(str(project), str(project.parent if case == "parent" else alias))
+        )
+    elif case == "bad":
+        config.write_text("[projects")
+    elif case == "linked":
+        actual = config.rename(config.with_suffix(".original"))
+        config.symlink_to(actual)
+
+    monkeypatch.setattr(os, "isatty", lambda _: True)
+    monkeypatch.setattr(managed, "availability", lambda report: None)
+    calls = []
+    monkeypatch.setattr(managed, "run", lambda *a, **kw: calls.append(1) or {})
+
+    def qualify(*a, **kw):
+        if case == "changed":
+            config.unlink()
+        return "fixture-receipt"
+
+    monkeypatch.setattr("harness.codex_compat.qualify", qualify)
+    before = config.read_bytes() if config.exists() else None
+    args = ["launch", "engine", "--managed", "--json"]
+    assert main([*args, "--dry-run"]) == 0
+    assert json.loads(capsys.readouterr().out)["worktree"] == str(project)
+    assert main(args) == 4
+    assert "same Codex home" in json.loads(capsys.readouterr().out)["message"]
+    assert not calls
+    assert (config.read_bytes() if config.exists() else None) == (
+        None if case == "changed" else before
+    )
+    deployment = deployment_for(discover(project))
+    with store.connect(deployment.directory, deployment.id) as db:
+        assert not list(store.seats(db))
+        assert db.execute("SELECT count(*) FROM launch_intents").fetchone()[0] == 0
+    if config.is_symlink():
+        config.unlink()
+    trust_checkout(project)
+    monkeypatch.setattr("harness.codex_compat.qualify", lambda *a, **kw: "fixture-receipt")
+    assert main(args) == 0
+    assert calls == [1] and config.read_text() == trusted
+
+
+def test_project_trust_never_forwarded_as_default_edit(project):
+    from harness.terminal_settings import default_edit, user_config
+
+    trust = dict(
+        keyPath=f'projects."{project}".trust_level', value="trusted", mergeStrategy="replace"
+    )
+    model = dict(keyPath="model", value="gpt-6.2-sol", mergeStrategy="replace")
+    for edits in [[trust], [model, trust], [trust, model]]:
+        assert default_edit("config/batchWrite", {"edits": edits}, user_config(None)) is None
 
 
 def test_launch_preview_creates_no_files_and_redacts_instructions(project, monkeypatch, capsys):

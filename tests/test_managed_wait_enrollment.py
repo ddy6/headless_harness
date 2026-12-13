@@ -1,5 +1,7 @@
 import json
+import sqlite3
 import subprocess
+from contextlib import closing
 
 import pytest
 
@@ -19,10 +21,11 @@ ASSIGNMENT_ITEM = "one-direct-assignment"
 
 
 @pytest.fixture
-def project(tmp_path, monkeypatch, capsys):
+def project(tmp_path, monkeypatch, capsys, trust_checkout):
     worktree = tmp_path / "project"
     subprocess.run(["git", "init", "-q", worktree], check=True)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    trust_checkout(worktree)
     monkeypatch.chdir(worktree)
     assert main(["init", "--json"]) == 0
     capsys.readouterr()
@@ -559,6 +562,19 @@ def test_timer_no_retry(hybrid_box, case, monkeypatch):
             assert row["phase"] == "held"
 
 
+def indexed_returns(home, parent, child):
+    sessions = home / "sessions"
+    sessions.mkdir(parents=True)
+    with closing(sqlite3.connect(home / "state_5.sqlite")) as db:
+        db.execute("CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT)")
+        for thread, events in [(ROOT, parent), (REVIEWER, child)]:
+            path = sessions / f"rollout-{thread}.jsonl"
+            header = {"type": "session_meta", "payload": {"id": thread}}
+            path.write_text("".join(json.dumps(row) + "\n" for row in [header, *events]))
+            db.execute("INSERT INTO threads VALUES(?,?)", (thread, str(path)))
+        db.commit()
+
+
 @pytest.mark.parametrize("mode", ["native", "open"])
 @pytest.mark.parametrize(
     "outcome",
@@ -583,7 +599,39 @@ def test_timer_no_retry(hybrid_box, case, monkeypatch):
         "wrong-report",
     ],
 )
-def test_timer_one_witness(hybrid_box, monkeypatch, mode, outcome):
+def test_timer_one_witness(hybrid_box, monkeypatch, tmp_path, mode, outcome):
+    check_timer_report(hybrid_box, monkeypatch, tmp_path, mode, outcome)
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "absent",
+        "redacted",
+        "opaque",
+        "missing-turn",
+        "different-turn",
+        "wrong-target",
+        "missing-ids",
+        "empty-ids",
+        "reused-id",
+        "wrong-id",
+        "mail-turn",
+        "conflict",
+        "duplicate",
+        "timeout",
+        "not-bool",
+        "extra",
+        "bad-message",
+        "malformed",
+        "non-object",
+    ],
+)
+def test_open_needs_complete_indexed_exchange(hybrid_box, monkeypatch, tmp_path, outcome):
+    check_timer_report(hybrid_box, monkeypatch, tmp_path, "open", outcome)
+
+
+def check_timer_report(hybrid_box, monkeypatch, tmp_path, mode, outcome):
     from harness import hybrid, native_poll
     from harness import native_return as nr
 
@@ -596,6 +644,10 @@ def test_timer_one_witness(hybrid_box, monkeypatch, mode, outcome):
     active = t.active = "return" if mode == "native" else ORIGINAL
     if mode == "native":
         t.writer_for = lambda thread, turn: "completion"
+        box.admitted(ROOT, active)
+    elif outcome == "different-turn":
+        active = t.active = "other-turn"
+        t.writer_for = lambda thread, turn: "terminal"
         box.admitted(ROOT, active)
     if outcome == "late":
         now[0] += 120 * 10**9
@@ -623,7 +675,7 @@ def test_timer_one_witness(hybrid_box, monkeypatch, mode, outcome):
         call(
             "followup_task",
             ASSIGNMENT_ITEM,
-            target="/root/reviewer",
+            target="/root/other" if outcome == "wrong-target" else "/root/reviewer",
             message="wrong" if outcome == "wrong-assignment" else nr.assignment(cycle),
         ),
         entry("function_call_output", call_id=ASSIGNMENT_ITEM, output=""),
@@ -636,12 +688,37 @@ def test_timer_one_witness(hybrid_box, monkeypatch, mode, outcome):
             ]
         )
     else:
-        history.extend(
-            [
-                call("wait_agent", "wait", timeout_ms=125000),
-                entry("function_call_output", call_id="wait", output='{"timed_out":false}'),
-            ]
+        if outcome == "absent":
+            history.pop(0)
+        elif outcome == "redacted":
+            history[0] = entry("reasoning")
+        elif outcome == "opaque":
+            history[0]["payload"]["arguments"] = "opaque"
+        elif outcome == "missing-turn":
+            history[0]["payload"]["internal_chat_message_metadata_passthrough"] = None
+        output = {
+            "completed": '{"message":"Wait completed.","timed_out":false}',
+            "conflict": '{"timed_out":true,"timed_out":false}',
+            "duplicate": '{"timed_out":false,"timed_out":false}',
+            "timeout": '{"timed_out":true}',
+            "not-bool": '{"timed_out":0}',
+            "extra": '{"timed_out":false,"error":"interrupted"}',
+            "bad-message": '{"timed_out":false,"message":"Canceled"}',
+            "malformed": "{",
+            "non-object": "[]",
+        }.get(outcome, '{"timed_out":false}')
+        wait_id = {"empty-ids": "", "reused-id": ASSIGNMENT_ITEM}.get(outcome, "wait")
+        mailbox = call("wait_agent", wait_id, timeout_ms=125000)
+        receipt = entry(
+            "function_call_output",
+            call_id="other" if outcome == "wrong-id" else wait_id,
+            output=output,
         )
+        if outcome == "missing-ids":
+            del mailbox["payload"]["call_id"], receipt["payload"]["call_id"]
+        if outcome == "mail-turn":
+            mailbox["payload"]["internal_chat_message_metadata_passthrough"]["turn_id"] = "other"
+        history.extend([mailbox, receipt])
     history.append(
         entry(
             "agent_message",
@@ -720,17 +797,18 @@ def test_timer_one_witness(hybrid_box, monkeypatch, mode, outcome):
             + "); text(JSON.stringify(r));",
         )
     )
-    monkeypatch.setattr(
-        nr, "events", lambda ident: reversed(child if ident == REVIEWER else history)
-    )
+    history.insert(0, event("task_started", 1, turn_id=ORIGINAL, root_turn_id=ORIGINAL))
+    if outcome == "copied":
+        child[0]["payload"]["turn_id"] = "earlier"
+    home = tmp_path.resolve() / "native-index"
+    indexed_returns(home, history, child)
+    monkeypatch.setenv("CODEX_HOME", str(home))
     items = [
         dict(type="subAgentActivity", kind=k, agentThreadId=REVIEWER, id=i)
         for k, i in [("interacted", ASSIGNMENT_ITEM), ("completed", "subagent-completed-" + REVIEW)]
     ]
     if outcome == "missing":
         items.pop()
-    if outcome == "copied":
-        child[0]["payload"]["turn_id"] = "earlier"
     turns = [
         dict(
             id=active,
@@ -759,6 +837,8 @@ def test_timer_one_witness(hybrid_box, monkeypatch, mode, outcome):
         assert row["checked"] == 1 and row["pushed"] == int(response["success"])
         assert "private" not in str(row["inspection"])
         assert (row["phase"] == "closed") == response["success"]
+        if not response["success"]:
+            assert row["phase"] == "final-pending" and not row["inspection"]
     if status == "running":
         again = result(invoke(dict(action="prepare", handle=HANDLE, due_in_seconds=10)))
         assert again["cycle"] != cycle and again["due_ns"] == now[0] + 10**10

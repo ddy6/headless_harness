@@ -1,7 +1,26 @@
+import json
+
 import pytest
 
 from harness import mail, store
 from harness.config import compile_config, preset_files
+
+
+@pytest.fixture
+def trust_checkout(tmp_path, monkeypatch):
+    home = tmp_path / "test-codex-home"
+    home.mkdir(mode=0o700)
+    monkeypatch.setenv("CODEX_HOME", str(home))
+
+    def write(worktree):
+        config = home / "config.toml"
+        config.write_text(
+            f'[projects.{json.dumps(str(worktree.resolve()))}]\ntrust_level = "trusted"\n'
+        )
+        config.chmod(0o600)
+        return config
+
+    return write
 
 
 @pytest.fixture

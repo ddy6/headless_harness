@@ -141,7 +141,7 @@ class Broker(ManagedTransport):
 
 
 class ChildBroker(Broker):
-    def __init__(self, worktree):
+    def __init__(self, worktree, prior="root-checkpoint"):
         self.profile = worktree.resolve() / "role.toml"
         self.profile.write_text(
             'model = "luna"\nmodel_reasoning_effort = "medium"\n'
@@ -170,17 +170,17 @@ class ChildBroker(Broker):
         self._approved_tools.add((None, CHILD_TOOL))
         self.child_parent = self.thread
         self.enroll()
-        self.turn_start("root-checkpoint")
-        self.spawn(self.child)
+        self.turn_start(prior)
+        self.spawn(self.child, prior=prior)
 
     def handle_child_mail(self, params, participant):
         self.child_invocations.append((params, participant))
         return {"success": True, "contentItems": []}
 
-    def spawn(self, child, *, slot_path="/root/reviewer"):
+    def spawn(self, child, *, slot_path="/root/reviewer", prior="root-checkpoint"):
         self.event(
             "item/completed",
-            turnId="root-checkpoint",
+            turnId=prior,
             item=self.spawn_item(child, slot_path=slot_path),
         )
 
@@ -1888,34 +1888,99 @@ def test_unmatched_layer_read_keeps_saved_default_without_inferred_winner(tmp_pa
 
 
 @pytest.mark.parametrize(
-    "fault", ["ok", "busy", "other", "missing", "permission", "race", "input", "stale"]
+    "fault",
+    [
+        "ok",
+        "busy",
+        "other",
+        "missing",
+        "permission",
+        "race",
+        "input",
+        "stale",
+        "delay",
+        "delay-only",
+        "duration",
+        "interrupted",
+        "clock",
+        "order",
+        "early",
+        "extra",
+        "twice",
+        "progress",
+        "wrong-turn",
+        "wrong-item",
+        "wrong-boot",
+        "wrong-child",
+        "second-boot",
+        "duplicate",
+        "mixed",
+        "stale-ack",
+        "unobserved",
+        "wrong-role",
+        "changed-snapshot",
+        "uncertain",
+    ],
 )
 def test_graph_boundary_on_only_the_initial_ready(tmp_path, monkeypatch, fault):
     from harness import hybrid, wake
 
-    b = ChildBroker(tmp_path)
-    prior = "root-checkpoint"
+    prior = str(uuid4())
+    b = ChildBroker(tmp_path, prior)
+    valid = fault in {"ok", "delay", "delay-only"}
     b.wake_options = {wake.OVERRIDE: True}
     b._scope["modelProvider"] = "fixture"
     b.boot["id"] = str(uuid4())
+    b.boot.update(itemsView="full", rootTurnId=prior)
+    delay = dict(type="sleep", id="one", durationMs=1000, startedAtMs=2000, completedAtMs=3001)
+    if fault != "ok":
+        reply = b.boot["items"][0]
+        reply.update(phase="final_answer", startedAtMs=3100)
+        b.boot.update(items=[dict(type="reasoning"), delay, reply])
+        if fault == "delay-only":
+            b.boot["items"].pop(0)
+        if fault == "duration":
+            delay["durationMs"] = 999
+        if fault == "interrupted":
+            delay["completedAtMs"] = 2700
+        if fault == "clock":
+            del delay["startedAtMs"]
+        if fault == "order":
+            b.boot["items"].reverse()
+        if fault == "early":
+            reply["startedAtMs"] = 2800
+        if fault in ("extra", "twice", "mixed"):
+            kind = {"extra": "commandExecution", "twice": "sleep", "mixed": "userMessage"}[fault]
+            b.boot["items"].insert(1, {**delay, "id": "two", "type": kind})
+        if fault == "progress":
+            reply["phase"] = "commentary"
+        if fault == "wrong-boot":
+            b.boot["rootTurnId"] = str(uuid4())
     b.event("turn/completed", turn={"id": prior, "status": "completed"})
     assert not b.idle_after(b.thread, prior)
     b.event("turn/started", turn={"id": "ready", "rootTurnId": prior})
     end = dict(
         id="ready",
+        itemsView="full",
         rootTurnId=prior,
         status="completed",
-        items=[dict(type="userMessage" if fault == "input" else "agentMessage")],
+        items=[dict(type="userMessage" if fault == "input" else "agentMessage", text="Received")],
     )
     b.event("turn/completed", turn=end)
     if fault == "busy":
         b.child_status = "active"
     if fault == "other":
-        b.boot["items"][0]["text"] = "Other work"
+        b.boot["items"][-1]["text"] = "Other work"
     if fault == "stale":
         b.child_parent = str(uuid4())
     if fault == "permission":
         b.permission_pending = b.family_permissions
+    if fault == "unobserved":
+        monkeypatch.setattr(b, "wake_observed", lambda *args: False)
+    if fault == "wrong-role":
+        b.child_role = "other"
+    if fault == "changed-snapshot":
+        b.profile.write_text("changed")
     records = []
     signals = []
     monkeypatch.setattr(wake, "owns", lambda t: True)
@@ -1932,18 +1997,40 @@ def test_graph_boundary_on_only_the_initial_ready(tmp_path, monkeypatch, fault):
             }
         if method == "thread/loaded/list":
             return {"data": [b.thread, b.child]}
+        if method == "thread/items/read":
+            assert params == {"threadId": b.child, "turnId": b.boot["id"], "itemIds": ["one"]}
+            return {
+                "data": [
+                    dict(
+                        turnId="other" if fault == "wrong-turn" else b.boot["id"],
+                        item={**delay, "id": "different"} if fault == "wrong-item" else delay,
+                        outputDeferred=fault == "uncertain",
+                    )
+                ]
+            }
         if method == "thread/turns/list":
             if params["threadId"] == b.child:
-                return {"data": [b.boot]}
+                return {"data": [b.boot] * (2 if fault == "second-boot" else 1)}
             if fault == "race":
                 b.event("turn/started", turn={"id": "operator"})
             item = dict(
-                id="subagent-completed-" + b.boot["id"], agentThreadId=b.child, kind="completed"
+                id="subagent-completed-" + b.boot["id"],
+                agentThreadId=prior if fault == "wrong-child" else b.child,
+                kind="completed",
+                type="subAgentActivity",
+                agentPath="/root/reviewer",
             )
             return {
                 "data": [
-                    end,
-                    dict(id=prior, status="completed", items=[] if fault == "missing" else [item]),
+                    {**end, "id": "different"} if fault == "stale-ack" else end,
+                    dict(
+                        id=prior,
+                        itemsView="full",
+                        status="completed",
+                        items=[]
+                        if fault == "missing"
+                        else [item] * (2 if fault == "duplicate" else 1),
+                    ),
                 ]
             }
         return old(method, params)
@@ -1971,9 +2058,10 @@ def test_graph_boundary_on_only_the_initial_ready(tmp_path, monkeypatch, fault):
     managed.ManagedMailbox.event(box, row)
     managed.ManagedMailbox.event(box, row)
     assert not b.writer_for(b.thread, "ready") and not b.admitted_turn(b.thread, "ready")
-    assert b.idle_after(b.thread, "ready") == (fault == "ok")
-    assert len(signals) == len(records) == int(fault in {"ok", "permission"})
-    if fault == "ok":
+    assert b.idle_after(b.thread, "ready") == valid
+    assert len(signals) == len(records) == int(valid)
+    assert (b.wake_proof is not None) == bool(records)
+    if valid:
         params = dict(threadId=b.thread, input=[dict(type="text", text="authorized")])
         request, _ = b.begin_idle_turn("ready", params)
         b.event("turn/started", turn={"id": "work"})

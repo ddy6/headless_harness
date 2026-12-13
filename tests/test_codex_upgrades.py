@@ -467,6 +467,39 @@ def historical_family(tmp_path, monkeypatch):
     )
 
 
+def test_only_auto_reconnect_recognizes_the_original_reviewer_delay(historical_family):
+    f = historical_family
+    f.spec["managed_wait_reviewer"] = f.inventory[0]["agentRole"] = "native-reviewer"
+    delay = dict(type="sleep", id="call", durationMs=1000, startedAtMs=4000, completedAtMs=5001)
+    f.answer.update(text="READY", phase="final_answer", startedAtMs=5010)
+    f.boot_turn.update(
+        itemsView="full", rootTurnId=f.turn, items=[dict(type="reasoning"), delay, f.answer]
+    )
+    assert not boot.message(f.boot_turn, "READY")
+    for policy in ("guarded", "open", "manual"):
+        f.spec["wait_policy"] = policy
+        with pytest.raises(ManagedTransportError, match="original READY"):
+            f.observe()
+    original = f.native._request
+    receipt = dict(turnId=f.first, item=delay)
+
+    def request(method, params):
+        if method == "thread/items/read":
+            assert params == dict(threadId=f.child, turnId=f.first, itemIds=["call"])
+            return {"data": [receipt]}
+        return original(method, params)
+
+    f.native._request = request
+    f.spec["wait_policy"] = "auto"
+    f.native.wake_proof = None
+    (observed,) = f.observe()
+    assert observed["boot_turn"] == f.first and observed["child"] == f.child
+    assert f.native.wake_proof is None
+    receipt["turnId"] = str(uuid4())
+    with pytest.raises(ManagedTransportError, match="original READY"):
+        f.observe()
+
+
 def test_grant_reader_requires_original_header(historical_family):
     family = historical_family
     path = family.rollout

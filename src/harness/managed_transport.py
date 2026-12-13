@@ -2851,6 +2851,7 @@ class ManagedTransport:
                 and self._thread == parent
                 and profile in self._role_files
                 and not self._resume_id
+                and self.permission_pending is None
                 and not self._child_overflow
                 and self._unclaimed == 1
                 and len(self._children) == 1
