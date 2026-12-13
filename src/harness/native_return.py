@@ -1,7 +1,10 @@
 """One reviewer timer. Authority comes from the admitted writer and indexed native history."""
 
 import json
+import math
 import os
+import re
+from datetime import datetime
 from pathlib import Path
 
 from . import codex_downgrade as history
@@ -171,21 +174,131 @@ def events(thread):
             yield row
 
 
-def matches_assignment(p, grant, assignment_id):
+def _stamp(event):
+    """Compare indexed instants, including equal timestamps at host resolution."""
+    value = event["timestamp"]
+    if isinstance(value, str):
+        stamp = datetime.fromisoformat(value)
+        check(stamp.tzinfo is not None, "Missing return time zone.")
+        return stamp
+    check(
+        type(value) is int or (type(value) is float and math.isfinite(value)),
+        "Invalid return time.",
+    )
+    return value
+
+
+def _timer_history(child, grant, assigned, finished):
+    """Join the authenticated timer callback to the sole tool in that child turn."""
+    receipt = None
+    latest = finished
+    called = incoming = False
+    for event in child:
+        p = event["payload"]
+        kind = p.get("type")
+        if event["type"] == "event_msg":
+            if kind in ("task_started", "turn_started"):
+                return (
+                    called
+                    and incoming
+                    and p.get("turn_id") == grant.timer_turn
+                    and p.get("root_turn_id") == grant.origin
+                    and assigned <= _stamp(event) <= latest
+                )
+            if kind in ("turn_aborted", "task_complete", "turn_complete", "user_message"):
+                return False
+        if event["type"] != "response_item" or kind in ("reasoning", "additional_tools"):
+            continue
+        meta = p.get("internal_chat_message_metadata_passthrough", {})
+        stamp = _stamp(event)
+        if (
+            not isinstance(meta, dict)
+            or meta.get("turn_id", grant.timer_turn) != grant.timer_turn
+            or stamp > latest
+        ):
+            return False
+        latest = stamp
+        if kind == "agent_message":
+            if (
+                incoming
+                or not called
+                or meta.get("turn_id") != grant.timer_turn
+                or p.get("author") != "/root"
+                or p.get("recipient") != "/root/reviewer"
+            ):
+                return False
+            incoming = True
+            continue
+        if kind == "message" and p.get("role") == "assistant" and receipt is None:
+            continue
+        ident = p.get("call_id")
+        if not isinstance(ident, str) or not ident.strip():
+            return False
+        if kind == "custom_tool_call_output" and receipt is None:
+            receipt = ident
+        elif (
+            kind == "custom_tool_call"
+            and not called
+            and ident == receipt
+            and p.get("namespace") in (None, "functions")
+            and p.get("name") == "exec"
+        ):
+            called = True
+        else:
+            return False
+    return False
+
+
+def _assignment_boundary(parent, grant, assignment_id, assigned):
+    """A protected assignment ID must occur once inside its actual parent turn."""
+    for event in parent:
+        p = event["payload"]
+        if event["type"] == "response_item" and p.get("call_id") == assignment_id:
+            return False
+        if event["type"] != "event_msg":
+            continue
+        if p.get("type") in ("task_started", "turn_started"):
+            return (
+                p.get("turn_id") == grant.boundary
+                and p.get("root_turn_id") == grant.origin
+                and _stamp(event) <= assigned
+            )
+        if p.get("type") in ("turn_aborted", "task_complete", "turn_complete"):
+            return False
+    return False
+
+
+def matches_assignment(p, grant, assignment_id, *, corroborate=None):
     meta = p.get("internal_chat_message_metadata_passthrough")
-    return (
+    if not (
         p.get("type") == "function_call"
         and p.get("name") == "followup_task"
         and p.get("namespace") == "collaboration"
         and p.get("call_id") == assignment_id
         and isinstance(meta, dict)
         and meta.get("turn_id") == grant.boundary
-        and json.loads(p["arguments"], object_pairs_hook=native_poll._unique)
-        == {"message": assignment(grant.cycle), "target": "/root/reviewer"}
+    ):
+        return False
+    args = json.loads(p["arguments"], object_pairs_hook=native_poll._unique)
+    if (
+        not isinstance(args, dict)
+        or set(args) != {"message", "target"}
+        or args["target"] != "/root/reviewer"
+    ):
+        return False
+    message = args["message"]
+    if message == assignment(grant.cycle):
+        return True
+    # Recognize only framing. Never decrypt, persist or authenticate by ciphertext.
+    return (
+        corroborate is not None
+        and isinstance(message, str)
+        and re.fullmatch(r"gAAAA[A-Za-z0-9_-]{93,4091}={0,2}", message) is not None
+        and corroborate()
     )
 
 
-def _previous(parent, grant, assignment_id, finished):
+def _previous(parent, grant, assignment_id, finished, match):
     ended = False
     output = False
     for event in parent:
@@ -193,7 +306,7 @@ def _previous(parent, grant, assignment_id, finished):
         if event["type"] == "event_msg":
             if p.get("type") in {"task_complete", "turn_complete"}:
                 check(
-                    not ended and p["turn_id"] == grant.boundary and event["timestamp"] <= finished,
+                    not ended and p["turn_id"] == grant.boundary and _stamp(event) <= finished,
                     "Reviewer finished before the parent ended.",
                 )
                 ended = True
@@ -212,10 +325,15 @@ def _previous(parent, grant, assignment_id, finished):
             and p.get("type") == "function_call_output"
             and p.get("call_id") == assignment_id
         ):
+            meta = p.get("internal_chat_message_metadata_passthrough", {})
+            check(
+                isinstance(meta, dict) and meta.get("turn_id", grant.boundary) == grant.boundary,
+                "Wrong assignment receipt turn.",
+            )
             output = True
             continue
         check(
-            ended and output and matches_assignment(p, grant, assignment_id),
+            ended and output and match(event),
             "Assignment was not the last action of the original parent.",
         )
         return
@@ -270,11 +388,12 @@ def _open_exchange(rows, assignment_id, turn):
     )
 
 
-def trace(grant, turn, assignment_id, report):
+def trace(grant, turn, assignment_id, report, *, verified_pair=None):
     """Authenticate the final independently of client labels, prompt text and tool arguments."""
     child = grant.child
     marker = final(grant.cycle)
-    for event in events(child):
+    child_events = events(child)
+    for event in child_events:
         p = event["payload"]
         if event["type"] == "event_msg" and p.get("type") in (
             "task_complete",
@@ -289,7 +408,7 @@ def trace(grant, turn, assignment_id, report):
                 and p.get("last_agent_message") == marker,
                 "Original reviewer has no matching final.",
             )
-            finished = event["timestamp"]
+            finished = _stamp(event)
             break
     else:
         raise store.StateConflict("Missing child completion.")
@@ -297,18 +416,33 @@ def trace(grant, turn, assignment_id, report):
     if not native:
         check(grant.mode == hybrid.OPEN and turn == grant.boundary, "Mailbox wait ended.")
     check(isinstance(assignment_id, str) and assignment_id.strip(), "Missing assignment ID.")
-    rows = []
+    timeline = []
     parent = events(grant.root.thread)
+
+    def match(event):
+        def corroborate():
+            # A protected call needs both the live writer's interaction and completion
+            # and the original timer turn in the independently indexed child history.
+            return (
+                verified_pair == (assignment_id, grant.child, grant.timer_turn)
+                and bool(grant.origin)
+                and _assignment_boundary(parent, grant, assignment_id, _stamp(event))
+                and _timer_history(child_events, grant, _stamp(event), finished)
+            )
+
+        return matches_assignment(event["payload"], grant, assignment_id, corroborate=corroborate)
+
     for event in parent:
         p = event["payload"]
         if event["type"] == "event_msg" and p.get("type") in ("task_started", "turn_started"):
             check(p["turn_id"] == turn, "Wrong parent turn.")
             # OPEN must have stopped at the actual assignment, never its orphan output.
             check(native, "Missing open-turn assignment.")
+            boundary_time = _stamp(event)
             check(
                 turn != grant.boundary
                 and p["root_turn_id"] == grant.origin
-                and finished <= event["timestamp"],
+                and finished <= boundary_time,
                 "Not a post-completion wake.",
             )
             break
@@ -328,20 +462,35 @@ def trace(grant, turn, assignment_id, report):
                 and p.get("call_id") == assignment_id
             ):
                 check(
-                    matches_assignment(p, grant, assignment_id),
+                    match(event),
                     "Wrong open-turn assignment.",
                 )
+                boundary_time = _stamp(event)
                 break
-            rows.append(p)
-            check(len(rows) <= 12, "Unexpected activity before collection.")
+            timeline.append(event)
+            check(len(timeline) <= 12, "Unexpected activity before collection.")
     else:
         raise store.StateConflict("Missing return boundary.")
-    rows.reverse()
+    # The scan stopped at the native turn start or OPEN assignment. Preserve
+    # event times through the poll and its receipt, before removing host frames.
+    timeline.reverse()
+    previous = boundary_time
+    for item in timeline:
+        stamp = _stamp(item)
+        check(previous <= stamp, "Return evidence is out of order.")
+        previous = stamp
+    rows = [item["payload"] for item in timeline]
     if native:
-        _previous(parent, grant, assignment_id, finished)
+        _previous(parent, grant, assignment_id, finished, match)
     else:
         _open_exchange(rows, assignment_id, turn)
+        # The call may block before the reviewer finishes. Its successful
+        # receipt, then delivery and collection, must follow the final.
+        check(finished <= _stamp(timeline[2]), "Mailbox returned before reviewer completion.")
         rows = rows[3:]
+    for row in rows:
+        meta = row.get("internal_chat_message_metadata_passthrough", {})
+        check(isinstance(meta, dict) and meta.get("turn_id", turn) == turn, "Mixed return turns.")
     # The host refreshes the session list on entry to a post-turn wake.
     # An open mailbox instead receives that frame after the reviewer's final.
     running = "running " + grant.handle
@@ -416,15 +565,23 @@ def verify_connection(enrollment, turn, report):
         for i in items
         if i.get("type") == "subAgentActivity" and i.get("kind") in ("interacted", "completed")
     ]
+    pair = [
+        ("interacted", grant.child, row["assignment"]),
+        ("completed", grant.child, "subagent-completed-" + grant.timer_turn),
+    ]
     check(
-        evidence[-2:]
-        == [
-            ("interacted", grant.child, row["assignment"]),
-            ("completed", grant.child, "subagent-completed-" + grant.timer_turn),
-        ],
+        evidence[-2:] == pair
+        and len({pair[0][2], pair[1][2]}) == 2
+        and all(sum(i.get("id") == ident for i in items) == 1 for _, _, ident in pair),
         "Missing the matching native interaction and completion.",
     )
-    return trace(grant, turn, row["assignment"], report)
+    return trace(
+        grant,
+        turn,
+        row["assignment"],
+        report,
+        verified_pair=(row["assignment"], grant.child, grant.timer_turn),
+    )
 
 
 def close(enrollment, turn, report):
@@ -440,13 +597,19 @@ def close(enrollment, turn, report):
     with box.connect() as db, store.transaction(db):
         row = current(db, enrollment)
         stamp = enrollment.clock()
-        receipt = json.loads(row["push_receipt"] or "{}")
+        receipt = json.loads(row["push_receipt"] or "{}", object_pairs_hook=native_poll._unique)
         check(
             row["phase"] == "final-pending"
+            and row["assignment"] == enrollment.assignment_item
+            and row["checked"] == 1
             and not row["turn"]
             and not row["pushed"]
+            and isinstance(receipt, dict)
+            and receipt.get("mode") == grant.mode
+            and receipt.get("state") == "unknown"
             and receipt.get("child_turn") == grant.timer_turn
-            and stamp.monotonic_ns >= receipt["ready_ns"]
+            and type(receipt.get("ready_ns")) is int
+            and stamp.monotonic_ns >= receipt["ready_ns"] >= row["deadline"]
             and waits._due(row, grant.child, stamp.clock_source, stamp.boot_id, stamp.monotonic_ns)
             and box.transport.admitted_turn(grant.root.thread, turn),
             "Original return expired, changed or already consumed.",

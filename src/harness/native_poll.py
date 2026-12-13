@@ -56,10 +56,17 @@ def verify(parent, turn, handle, status, *, report=None):
     return project(actions, handle, status)
 
 
+def _exec_input(call):
+    # The stock host can terminate the tool source with one LF. No general trimming.
+    body = call.get("input", "")
+    check(isinstance(body, str), "Invalid native tool input.")
+    return body.removesuffix("\n")
+
+
 def verify_report(call, report):
     direct = call.get("type") == "function_call" and call.get("name") == "harness_wait"
     wrapped = call.get("type") == "custom_tool_call" and call.get("name") == "exec"
-    body = call.get("input", "")
+    body = _exec_input(call) if wrapped else ""
     prefix = "const r = await tools.harness_wait("
     end = "); text(JSON.stringify(r));"
     check(
@@ -84,8 +91,9 @@ def project(actions, handle, status):
         call.get("type") == "custom_tool_call"
         and call.get("namespace") in (None, "functions")
         and call.get("name") == "exec"
-        and call.get("input") == source(handle)
-        and call.get("call_id")
+        and _exec_input(call) == source(handle)
+        and isinstance(call.get("call_id"), str)
+        and call["call_id"].strip()
         and out.get("call_id") == call["call_id"]
         and out.get("type") == "custom_tool_call_output",
         "The first tool must only poll the original session.",
@@ -104,8 +112,21 @@ def project(actions, handle, status):
         "Invalid native poll framing.",
     )
     data = json.loads(blocks[1]["text"], object_pairs_hook=_unique)
+    # Only the command result and ordinary transport metadata are evidence.
+    # An error, interruption or competing status must not become a clean exit.
     check(
-        isinstance(data, dict) and isinstance(data.get("output"), str), "No observed shell result."
+        isinstance(data, dict)
+        and isinstance(data.get("output"), str)
+        and set(data)
+        <= {
+            "output",
+            "exit_code",
+            "session_id",
+            "chunk_id",
+            "wall_time_seconds",
+            "original_token_count",
+        },
+        "Missing or ambiguous shell result.",
     )
     code = data.get("exit_code")
     session = data.get("session_id")

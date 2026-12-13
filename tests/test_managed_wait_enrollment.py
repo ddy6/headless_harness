@@ -631,7 +631,90 @@ def test_open_needs_complete_indexed_exchange(hybrid_box, monkeypatch, tmp_path,
     check_timer_report(hybrid_box, monkeypatch, tmp_path, "open", outcome)
 
 
-def check_timer_report(hybrid_box, monkeypatch, tmp_path, mode, outcome):
+@pytest.mark.parametrize("mode", ["native", "open"])
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "completed",
+        "running",
+        "failed",
+        "wrong-target",
+        "malformed-body",
+        "bad-prefix",
+        "extra-field",
+        "duplicate-key",
+        "missing",
+        "copied",
+        "duplicate-interaction",
+        "duplicate-completion",
+        "wrong-actor",
+        "foreign-origin",
+        "no-start",
+        "early-child",
+        "missing-timer",
+        "extra-tool",
+        "stale-output",
+        "mixed-child",
+        "second-input",
+        "missing-input",
+        "wrong-sender",
+        "copied-input",
+        "wrong-start",
+        "duplicate-assignment",
+        "late-tool",
+        "wrong-poll",
+        "wrong-report",
+        "wrong-poll-turn",
+        "wrong-output-turn",
+        "duplicate-final",
+        "late",
+        "input",
+        "progress",
+        "other",
+        "extra-lf",
+        "crlf",
+        "extra-code",
+        "report-extra-lf",
+        "report-crlf",
+        "report-extra-code",
+        "changed-status",
+        "changed-receipt",
+        "duplicate-report-key",
+        "duplicate-result-key",
+    ],
+)
+def test_protected_timer(hybrid_box, monkeypatch, tmp_path, mode, outcome):
+    check_timer_report(hybrid_box, monkeypatch, tmp_path, mode, outcome, protected=True)
+
+
+@pytest.mark.parametrize("mode", ["open", "native"])
+@pytest.mark.parametrize("protected", [False, True])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ordered",
+        "equal",
+        "late-final",
+        "after-wake",
+        "early-delivery",
+        "early-poll",
+        "early-output",
+        "early-report",
+        "missing-time",
+        "conflicting-error",
+        "conflicting-timeout",
+        "conflicting-status",
+    ],
+)
+def test_return_order_and_result(hybrid_box, monkeypatch, tmp_path, mode, protected, case):
+    check_timer_report(
+        hybrid_box, monkeypatch, tmp_path, mode, "completed", protected=protected, case=case
+    )
+
+
+def check_timer_report(
+    hybrid_box, monkeypatch, tmp_path, mode, outcome, *, protected=False, case=None
+):
     from harness import hybrid, native_poll
     from harness import native_return as nr
 
@@ -680,6 +763,59 @@ def check_timer_report(hybrid_box, monkeypatch, tmp_path, mode, outcome):
         ),
         entry("function_call_output", call_id=ASSIGNMENT_ITEM, output=""),
     ]
+    if protected:
+        # Synthetic framing only. No secret, ciphertext or replayable message.
+        assignment = history[0]["payload"]
+        history[0]["timestamp"] = 1
+        body = json.loads(assignment["arguments"])
+        body["message"] = "gAAAA" + "A" * 95
+        if outcome == "malformed-body":
+            body["message"] += "!"
+        if outcome == "bad-prefix":
+            body["message"] = "gAAAA"
+        if outcome == "extra-field":
+            body["other"] = 1
+        assignment["arguments"] = json.dumps(body)
+        assert not nr.matches_assignment(assignment, box.job_returns.grant, ASSIGNMENT_ITEM)
+        if outcome == "duplicate-key":
+            assignment["arguments"] = '{"target":"/root/other",' + assignment["arguments"][1:]
+        child[:0] = [
+            event(
+                "task_started",
+                0 if outcome == "early-child" else 2,
+                turn_id=REVIEW,
+                root_turn_id="old" if outcome == "foreign-origin" else ORIGINAL,
+            ),
+            entry(
+                "agent_message",
+                author="/other" if outcome == "wrong-sender" else "/root",
+                recipient="/root/reviewer",
+                internal_chat_message_metadata_passthrough={
+                    "turn_id": "old" if outcome == "copied-input" else REVIEW
+                },
+            ),
+            entry("custom_tool_call", name="exec", namespace="functions", call_id="timer"),
+            entry(
+                "custom_tool_call_output", call_id="old" if outcome == "stale-output" else "timer"
+            ),
+            entry("message", role="assistant"),
+        ]
+        for item in child[1:-1]:
+            item["timestamp"] = 2
+        if outcome == "late-tool":
+            child[2]["timestamp"] = 4
+        if outcome == "missing-input":
+            child.pop(1)
+        if outcome == "no-start":
+            child.pop(0)
+        if outcome == "missing-timer":
+            del child[2:4]
+        if outcome == "extra-tool":
+            child.insert(2, child[2])
+        if outcome == "mixed-child":
+            child.insert(2, event("turn_aborted", turn_id=REVIEW))
+        if outcome == "second-input":
+            child.insert(1, child[1])
     if mode == "native":
         history.extend(
             [
@@ -734,6 +870,8 @@ def check_timer_report(hybrid_box, monkeypatch, tmp_path, mode, outcome):
             ],
         )
     )
+    if outcome == "duplicate-final":
+        history.append(history[-1])
     if outcome in {"input", "progress"}:
         history.append(entry("message", role="user" if outcome == "input" else "assistant"))
     data = (
@@ -797,9 +935,73 @@ def check_timer_report(hybrid_box, monkeypatch, tmp_path, mode, outcome):
             + "); text(JSON.stringify(r));",
         )
     )
+    if protected:
+        poll, output, _, wrapped = (e["payload"] for e in history[-4:])
+        endings = {"extra-lf": "\n\n", "crlf": "\r\n", "extra-code": "\ntext(1);\n"}
+        poll["input"] += endings.get(outcome, "\n")
+        wrapped["input"] += (
+            endings.get(outcome.removeprefix("report-"), "\n")
+            if outcome.startswith("report-")
+            else "\n"
+        )
+        if outcome in {"wrong-poll-turn", "wrong-output-turn"}:
+            wrong = poll if outcome == "wrong-poll-turn" else output
+            wrong["internal_chat_message_metadata_passthrough"] = {"turn_id": "other"}
+        if outcome == "changed-status":
+            output["output"][1]["text"] = '{"output":"private","exit_code":1}'
+        if outcome == "duplicate-result-key":
+            output["output"][1]["text"] = '{"output":"private","exit_code":1,"exit_code":0}'
+        if outcome == "duplicate-report-key":
+            wrapped["input"] = wrapped["input"].replace('{"action"', '{"action":"close","action"')
+        if outcome == "changed-receipt":
+            with box.connect() as db:
+                db.execute("UPDATE waits SET push_receipt='{}'")
     history.insert(0, event("task_started", 1, turn_id=ORIGINAL, root_turn_id=ORIGINAL))
+    if outcome == "duplicate-assignment":
+        history.insert(1, history[1])
+    if outcome == "wrong-start":
+        history[0]["payload"]["turn_id"] = "other"
     if outcome == "copied":
-        child[0]["payload"]["turn_id"] = "earlier"
+        child[-1]["payload"]["turn_id"] = "earlier"
+    if case:
+        # Parent and reviewer are indexed separately. Keep both streams ordered
+        # for late-final so only the cross-thread comparison can catch it.
+        def stamp(second):
+            return f"2026-01-01T00:00:{second:02d}.000Z"
+
+        for item, second in zip(history, [0, 1, 2, 3, 10, 11, 12, 13, 14, 15, 16], strict=True):
+            item["timestamp"] = stamp(second)
+        seconds = [3, 3, 4, 9, 9, 10] if protected else [10]
+        for item, second in zip(child, seconds, strict=True):
+            item["timestamp"] = stamp(second)
+        if case == "late-final":
+            child[-1]["timestamp"] = stamp(17)
+        if case == "after-wake":
+            child[-1]["timestamp"] = stamp(11)
+        if case == "equal":
+            for item in history[4:]:
+                item["timestamp"] = stamp(10)
+        if case == "missing-time":
+            del history[-4]["timestamp"]
+        if case.startswith("early-"):
+            delivery = 6 if mode == "native" else 5
+            index = {
+                "early-delivery": delivery,
+                "early-poll": -4,
+                "early-output": -3,
+                "early-report": -1,
+            }[case]
+            history[index]["timestamp"] = stamp(9)
+        result_block = history[-3]["payload"]["output"][1]
+        observed = json.loads(result_block["text"])
+        observed.update(chunk_id="1", wall_time_seconds=0.1, original_token_count=3)
+        if case == "conflicting-error":
+            observed["error"] = "interrupted"
+        if case == "conflicting-timeout":
+            observed["timed_out"] = True
+        if case == "conflicting-status":
+            observed["status"] = "running"
+        result_block["text"] = json.dumps(observed)
     home = tmp_path.resolve() / "native-index"
     indexed_returns(home, history, child)
     monkeypatch.setenv("CODEX_HOME", str(home))
@@ -809,6 +1011,10 @@ def check_timer_report(hybrid_box, monkeypatch, tmp_path, mode, outcome):
     ]
     if outcome == "missing":
         items.pop()
+    if outcome in {"duplicate-interaction", "duplicate-completion"}:
+        items.insert(0, items[int(outcome == "duplicate-completion")])
+    if outcome == "wrong-actor":
+        items[0]["agentThreadId"] = ROOT
     turns = [
         dict(
             id=active,
@@ -829,8 +1035,10 @@ def check_timer_report(hybrid_box, monkeypatch, tmp_path, mode, outcome):
         view = hybrid.view(box.spec, db, seat)
         assert view["effective"] == mode and view["owner"] == "reviewer"
         assert not any(v in json.dumps(view) for v in (ROOT, REVIEWER, cycle))
+        pending_receipt = waits.packet(db, cycle)["push_receipt"]
     response = invoke(report)
-    assert response["success"] == (outcome == status), response
+    expected = outcome == status and case in (None, "ordered", "equal")
+    assert response["success"] == expected, response
     assert not invoke(report)["success"]
     with box.connect() as db:
         row = waits.packet(db, cycle)
@@ -839,6 +1047,8 @@ def check_timer_report(hybrid_box, monkeypatch, tmp_path, mode, outcome):
         assert (row["phase"] == "closed") == response["success"]
         if not response["success"]:
             assert row["phase"] == "final-pending" and not row["inspection"]
+            assert row["owner"] == REVIEWER and not row["transfer_allowed"]
+            assert row["push_receipt"] == pending_receipt
     if status == "running":
         again = result(invoke(dict(action="prepare", handle=HANDLE, due_in_seconds=10)))
         assert again["cycle"] != cycle and again["due_ns"] == now[0] + 10**10
