@@ -4,6 +4,9 @@ Use disposable registrations and private evidence. An operator reviews one owner
 Leave other seats on their existing launch routes. A successful comparison grants no permission
 to move a live deployment, use a hosted account or restart a job.
 
+For an existing native family with a cooperating exclusive owner, see
+[in-place custody](native-custody.md). This planner still refuses native import.
+
 ## Independent seat in the same checkout
 
 Initialize the primary deployment and define all seats in the configuration. Before naming,

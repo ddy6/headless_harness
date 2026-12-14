@@ -513,7 +513,7 @@ def describe(view):
 
 
 def render(payload):
-    for key in ("migration", "sidecar", "controller"):
+    for key in ("migration", "sidecar", "controller", "custody"):
         if key in payload:
             print(json.dumps(payload[key], indent=2))
             return
@@ -549,6 +549,22 @@ def render(payload):
 def register(commands, output_flag):
     team = commands.add_parser("team", help="manage private launch names")
     actions = team.add_subparsers(dest="action", required=True)
+    from .custody_gateway import ACTIONS
+
+    custody = actions.add_parser("custody", help="Inspect or transfer an existing native family")
+    custody.add_argument("name")
+    endpoint = custody.add_mutually_exclusive_group()
+    endpoint.add_argument("--gateway", type=Path, help="Private socket of the original owner")
+    endpoint.add_argument(
+        "--owner-fd", type=int, help="Connected Unix socket inherited from the original owner"
+    )
+    decision = custody.add_mutually_exclusive_group()
+    decision.add_argument("--status", action="store_true", help="Last durable receipt only")
+    for operation in ACTIONS:
+        decision.add_argument(
+            "--" + operation, metavar="REVIEW" if operation in ("prepare", "resume") else "RECEIPT"
+        )
+    output_flag(custody)
     controller = actions.add_parser(
         "controller", help="Pin a private process controller for one managed handoff"
     )
@@ -614,6 +630,10 @@ def register(commands, output_flag):
 
 
 def dispatch(args):
+    if args.action == "custody":
+        from . import custody_gateway
+
+        return custody_gateway.dispatch(args)
     if args.action == "controller":
         from . import process_lease
 
