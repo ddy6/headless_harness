@@ -38,6 +38,10 @@ def run(f, name, op, **fields):
 
 @pytest.fixture
 def fleet(tmp_path, monkeypatch):
+    return make_fleet(tmp_path, monkeypatch)
+
+
+def make_fleet(tmp_path, monkeypatch, customize=None):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "private"))
     main = tmp_path / "main"
     repo, dep, _, _ = initialize(main)
@@ -98,6 +102,8 @@ def fleet(tmp_path, monkeypatch):
             expires=int(time.time()) + 600,
         ),
     )
+    if customize:
+        customize(plan)
     p = tmp_path / "plan.json"
     p.write_text(json.dumps(plan))
     monkeypatch.chdir(main)

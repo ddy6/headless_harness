@@ -115,7 +115,12 @@ def review(db, repo, plan):
         order.append(seat)
         previous = []
         for step in lane["steps"]:
-            exact(step, "id", "after canonical")
+            exact(step, "id", "after canonical paths")
+            if "paths" in step:
+                from . import integration
+
+                require("git" in plan, "Source scope requires a Git grant.")
+                integration.scope(step["paths"])
             key = token(step["id"])
             after = step.get("after", [])
             require(
@@ -163,6 +168,8 @@ def review(db, repo, plan):
     if "git" in plan:
         from . import integration
 
+        # Earlier brokers must refuse this grant, including a push after a new commit.
+        plan = dict(plan, git=integration.versioned(plan["git"]))
         for p in owners.values():
             policy = json.loads(
                 db.execute(
@@ -186,6 +193,7 @@ def review(db, repo, plan):
 
 def configure(db, repo, plan, ticket=None):
     frame = review(db, repo, plan)
+    plan = frame["plan"]
     old = load(db)
     pin = digest([frame, old])
     if ticket is None:
@@ -213,6 +221,7 @@ def configure(db, repo, plan, ticket=None):
                     r["phase"] in ("queued", "done"),
                     "Reconcile the pinned occurrence with its original owner.",
                 )
+        require(old["locations"] == frame["locations"], "Integration locations changed.")
         old["owners"] = frame["owners"]
         s = old
     else:
@@ -275,10 +284,19 @@ def status(db, s=None):
         lanes=rows,
         rotation=order[i:] + order[:i],
         accepted=s["accepted"],
+        delivery={key: _delivery(item) for key, item in s["accepted"].items()},
+        merge="unverified",
+        preparation=s.get("preparation", {}),
         stale=stale,
         unresolved=unknown,
         writer=coord if "git" in s["plan"] else None,
     )
+
+
+def _delivery(entry):
+    if "push" in entry:
+        return "published"
+    return "committed" if "commit" in entry else "accepted"
 
 
 def include_batches(dep, coordination):
@@ -330,6 +348,10 @@ def _lane_views(db):
             )
         if name in report["stale"]:
             action = "Hold for owner rebind"
+        for node, stage in report["delivery"].items():
+            entry = report["accepted"][node]
+            if name in (report["coordinator"], entry["disposition"]["owner"]):
+                action += f" · {node} {stage} (merge unverified)"
         if report["unresolved"]:
             action += " · reconcile " + ", ".join(report["unresolved"])
         wait = db.execute(
@@ -419,6 +441,10 @@ def _pass(db, dep, s, actor, args, signals):
         receipt = dict(**d, owner=seat, node=step["id"], occurrence=r["occurrence"])
         previous = r.get("previous")
         if d["decision"] == "accept":
+            if "git" in r:
+                from . import integration
+
+                integration.accept(db, s, seat, r["git"])
             s["accepted"][step["id"]] = {
                 **r,
                 "disposition": receipt,
@@ -487,6 +513,15 @@ def advance(db, dep, s, actor, args, signals):
         if op == "start":
             exact(args, fields)
             require(r["phase"] == "queued", "This step is not queued.")
+            if "git" in s["plan"]:
+                from . import integration
+
+                if "paths" in step:
+                    r["origin"] = integration.begin(s, name, step["paths"])
+                else:
+                    origin = integration.implicit_origin(s, name)
+                    if origin:
+                        r["origin"] = origin
             r.update(phase="working", producer=actor.thread)
         elif op == "block":
             exact(args, fields + " evidence")
@@ -513,6 +548,7 @@ def advance(db, dep, s, actor, args, signals):
             r.update(
                 phase="accepted", source=_evidence(args["evidence"]), source_owner=actor.thread
             )
+            require("paths" not in step or "git" in args, "Attach the scoped Git preview.")
             if "git" in args:
                 from . import integration
 
@@ -530,6 +566,10 @@ def advance(db, dep, s, actor, args, signals):
             "The required source owners must accept first.",
         )
         require(s["owners"][coord] == _pin(db, coord), "Coordinator changed.")
+        if "git" in r:
+            from . import integration
+
+            integration.accept(db, s, name, r["git"])
         r["request"] = _send(db, dep, actor, coord, dict(lane=name, node=step["id"], **r), signals)
         if op == "handoff":
             r["phase"] = "handoff"
@@ -569,8 +609,9 @@ def operate(repo, actor, args):
         if args["op"] == "git-preview":
             from . import integration
 
+            exact(args, "op")
             return integration.snapshot(db, s, guard(db, s, actor))[0]
-        if args["op"] in ("commit", "push"):
+        if args["op"] in ("commit", "push", "fetch", "worktree-add"):
             from . import integration
 
             return integration.execute(db, repo, s, actor, args)
