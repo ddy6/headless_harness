@@ -144,6 +144,54 @@ def test_independent_old_host(team, env, monkeypatch):
     assert env(root, "root", "settings", "review")["settings"]["unavailable"]
 
 
+def test_bundled_roster_skips_sibling_discovery(team, monkeypatch):
+    from harness import discovery
+
+    root, path, choices = team
+    choices.pop("gpt-6.3-astra")
+    report = {"models": {k: v["efforts"] for k, v in choices.items()}}
+    files = config.read_config(path.parent)
+    monkeypatch.setattr(discovery, "discover", lambda path: pytest.fail("redundant discovery"))
+    monkeypatch.setattr(host, "effective_models", lambda *a, **kw: pytest.fail("unneeded probe"))
+    layout, catalog = config.compile_installed(files, report, project=root, seat="engine")
+    assert layout["roots"]["review"]["model"] == "gpt-6.3-astra"
+    assert set(catalog["models"]) == {"gpt-6.2-sol", "gpt-6-luna", "gpt-6.2-astra"}
+    files["team.toml"] = files["team.toml"].replace(
+        "[roots.review]", '[roots.review]\nworktree_typo = "."'
+    )
+    with pytest.raises(config.ConfigError, match="worktree_typo"):
+        config.compile_installed(files, report, project=root, seat="engine")
+
+
+@pytest.mark.parametrize("missing", ["gpt-6.2-sol", "gpt-6-luna", "gpt-6.2-astra"])
+def test_selected_catalog_miss_still_checks_target(team, monkeypatch, missing):
+    root, path, choices = team
+    files = config.read_config(path.parent)
+    available = {k: v["efforts"] for k, v in choices.items()}
+    bundled = dict(available)
+    bundled.pop("gpt-6.3-astra")
+    bundled.pop(missing)
+    probes = []
+
+    def models(report, *, worktree):
+        probes.append(worktree)
+        return available
+
+    def compile_engine():
+        return config.compile_installed(files, {"models": bundled}, project=root, seat="engine")
+
+    monkeypatch.setattr(host, "effective_models", models)
+    _, catalog = compile_engine()
+    assert missing in catalog["models"]
+    available[missing] = ["unsupported"]
+    with pytest.raises(config.ConfigError, match="effort"):
+        compile_engine()
+    files["team.toml"] = files["team.toml"].replace('worktree = "."', 'worktree = "../other"', 1)
+    with pytest.raises(config.ConfigError, match="registered worktree"):
+        compile_engine()
+    assert probes == [root, root]
+
+
 @pytest.fixture
 def reduced(team, env, monkeypatch):
     root, path, choices = team

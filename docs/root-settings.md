@@ -30,6 +30,8 @@ Replace PREVIEW with the digest printed for that exact request. The last two com
 
 If several roots show an unavailable default, repair them one at a time. On the receiving worker, preview a supported choice with `harness root settings review --model gpt-6.2-sol --effort high` where available. Confirm that preview and check the saved value with `harness root settings review --json`. A reset also requires a supported inherited choice. An unaffected root can still be edited while other repairs are pending.
 
+Use `harness launch engine --dry-run` to check an unaffected root. Launch still checks the team structure and the selected checkout. If the worker bundles every model and effort in the selected roster, an unavailable sibling alone requires no extra catalog lookup. A choice outside the bundle still needs verification in the target worktree.
+
 Each save checks this root and its fixed child requirements in the actual checkout. The lock records all declarations, including unchanged sibling choices. A lock entry gives no launch approval. Check each sibling separately. After an interrupted save, keep the original checkout and worker and use `harness init` to finish the recorded edit. If the catalog, ownership, worker, configuration or lock changed, stop and reconcile the original evidence. Never delete the journal or replace another editor's change.
 
 ### Interrupted saves and older clients

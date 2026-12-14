@@ -141,7 +141,15 @@ def test_one_seat_status_reports_only_requested_scope(project, monkeypatch, caps
     assert json.loads(capsys.readouterr().out)["category"] == "validation"
 
 
-def test_other_clone_cannot_take_seat(project, tmp_path, capsys):
+@pytest.mark.parametrize("missing_sibling", [False, True])
+def test_other_clone_cannot_take_seat(project, tmp_path, capsys, monkeypatch, missing_sibling):
+    if missing_sibling:
+        from harness.config import _FIXTURE_MODELS
+
+        report = launch.host.host_report()
+        report["models"] = {k: v for k, v in _FIXTURE_MODELS.items() if k != "gpt-6.3-astra"}
+        monkeypatch.setattr(launch.host, "host_report", lambda: report)
+
     foreign = tmp_path / "foreign"
     subprocess.run(["git", "init", "-q", foreign], check=True)
     config = project / ".harness/team.toml"

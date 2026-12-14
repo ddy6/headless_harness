@@ -623,9 +623,6 @@ def _effective_catalog(project, report, layout):
     """Check each extra choice where it will run, even for shared child roles."""
     from . import discovery, host
 
-    repo = discovery.discover(project)
-    if repo.worktree != project:
-        raise ConfigError("Choose the original configuration worktree.")
     groups = {}
     bound = set()
     for root in layout["roots"].values():
@@ -655,9 +652,17 @@ def _effective_catalog(project, report, layout):
 
     bundled = report.get("models") or _FIXTURE_MODELS
     verified = {}
+    repo = None
     for target, choices in groups.items():
         models = bundled
         if any(c["effort"] not in bundled.get(c["model"], ()) for c, _ in choices):
+            # A sibling can miss the catalog while this roster is fully bundled.
+            # Only a worktree-specific probe needs discovery here. Launch still
+            # verifies the selected checkout independently.
+            if repo is None:
+                repo = discovery.discover(project)
+                if repo.worktree != project:
+                    raise ConfigError("Choose the original configuration worktree.")
             if target not in repo.worktrees:
                 raise ConfigError(
                     "Model discovery requires a registered worktree of this repository."
