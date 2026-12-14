@@ -91,7 +91,7 @@ def test_discovery_batches_git_processes_for_unborn_and_committed_repos(
 
     monkeypatch.setattr(discovery, "_git", count_git)
     assert discover(path).commit is None
-    assert [call[0] for call in calls] == ["rev-parse", "symbolic-ref", "show-ref", "worktree"]
+    assert [call[0] for call in calls] == ["rev-parse", "worktree", "show-ref"]
     assert calls[0][-1] == "HEAD^{commit}"
     assert calls[2] == ("show-ref", "--verify", "--quiet", "refs/heads/main")
 
@@ -99,6 +99,36 @@ def test_discovery_batches_git_processes_for_unborn_and_committed_repos(
     calls.clear()
     assert discover(path).commit == commit
     assert [call[0] for call in calls] == ["rev-parse", "worktree"]
+
+
+@pytest.mark.parametrize("case", ["other-path", "extra-record", "nonzero", "detached", "truncated"])
+def test_unborn_requires_exact_worktree_evidence_or_direct_head(tmp_path, monkeypatch, case):
+    path = make_repo(tmp_path / "base").resolve()
+    # A plausible but untrusted branch in a different record must never
+    # substitute for this worktree's symbolic HEAD.
+    fields = [b"worktree " + os.fsencode(path), b"HEAD " + b"0" * 40, b"branch refs/heads/other"]
+    if case == "other-path":
+        fields[0] += b"-other"
+    elif case == "extra-record":
+        fields.extend([b"", *fields])
+    elif case == "nonzero":
+        fields[1] = b"HEAD " + b"1" * 40
+    elif case == "detached":
+        fields[2] = b"detached"
+    listing = b"\0".join(fields) + (b"\0" if case == "truncated" else b"\0\0")
+    calls = []
+    original = discovery._git
+
+    def record(root, *args, **kwargs):
+        calls.append(args)
+        return original(root, *args, **kwargs)
+
+    monkeypatch.setattr(discovery, "_git", record)
+    discovery._verify_unborn(path, path / ".git", "sha1", listing)
+    assert calls == [
+        ("symbolic-ref", "--quiet", "HEAD"),
+        ("show-ref", "--verify", "--quiet", "refs/heads/main"),
+    ]
 
 
 def test_discovery_keeps_embedded_and_trailing_newlines_in_paths(tmp_path):

@@ -29,11 +29,14 @@ def test_cold_status_skips_unrelated_command_imports(tmp_path, monkeypatch, caps
     # Use a fresh interpreter so earlier access and graph tests cannot mask eager imports.
     probe = """
 import sys
+before = set(sys.modules)
 from harness.cli import main
 assert main(["status", "--json"]) == 0
 assert main(["--json", "status", "engine"]) == 0
 assert "harness.repository_access" not in sys.modules
 assert "harness.graph_cli" not in sys.modules
+assert "harness.batches" in sys.modules
+assert not {"http.client", "ssl", "_ssl"}.intersection(set(sys.modules) - before)
 """
     monkeypatch.setenv("PYTHONPATH", str(Path(harness.__file__).resolve().parents[1]))
     output = subprocess.check_output([sys.executable, "-c", probe], text=True)

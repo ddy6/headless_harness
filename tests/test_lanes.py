@@ -1,8 +1,10 @@
 """Disposable managed actor records, real ledger, worktrees and local Git remote."""
 
 import hashlib
+import http.client
 import json
 import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -252,7 +254,7 @@ def grant_fixture(f, tmp_path, link, service, handler):
     return key
 
 
-def test_batch(fleet, tmp_path, monkeypatch):
+def batch_fixture(fleet, tmp_path):
     f = fleet
     link = link_fixture(f, tmp_path)
     p = tmp_path / "private-key"
@@ -269,12 +271,47 @@ def test_batch(fleet, tmp_path, monkeypatch):
     key = grant_fixture(f, tmp_path, link, service, "maintenance")
     own = dict(grant=key, role="maintenance", link=link)
     other = dict(own, role="coordinator")
+    return own, other
+
+
+@pytest.mark.parametrize("missing", ["ssl", "HTTPSConnection", "context"])
+def test_batch_missing_transport_preserves_authorization(fleet, tmp_path, monkeypatch, missing):
+    import ssl
+
+    f = fleet
+    own, other = batch_fixture(f, tmp_path)
+    run(f, "birch", "batch-request", **own)
+    run(f, "elm", "batch-ack", handler="maintenance", **other)
+    before = batches.inventory(f.dep)
+    assert len(before) == 1 and len(before[0]["decisions"]) == 2
+    assert before[0]["state"] == "active" and not before[0]["receipts"]
+    monkeypatch.setattr(batches, "_invoke", lambda *args: pytest.fail("Unexpected invocation"))
+    if missing == "ssl":
+        monkeypatch.setitem(sys.modules, "ssl", None)
+    elif missing == "HTTPSConnection":
+        monkeypatch.delattr(http.client, "HTTPSConnection")
+    else:
+
+        def unavailable(protocol):
+            raise OSError("TLS context unavailable")
+
+        monkeypatch.setattr(ssl, "SSLContext", unavailable)
+    with pytest.raises(store.StateConflict, match="HTTPS transport unavailable"):
+        run(f, "birch", "batch-metadata", **own)
+    assert batches.inventory(f.dep) == before
+
+
+@pytest.mark.parametrize("failure", [OSError, http.client.HTTPException])
+def test_batch(fleet, tmp_path, monkeypatch, failure):
+    f = fleet
+    own, other = batch_fixture(f, tmp_path)
     seen = []
 
-    def invoke(g, h, op):
+    def invoke(g, h, op, client, context):
+        assert client is http.client.HTTPSConnection and context.check_hostname
         seen.append(op)
         if op == "post":
-            raise OSError("lost")
+            raise failure("lost")
         return {"status": 200}
 
     monkeypatch.setattr(batches, "_invoke", invoke)
@@ -292,6 +329,13 @@ def test_batch(fleet, tmp_path, monkeypatch):
         run(f, "birch", "batch-post", **own)
     with pytest.raises(ValueError):
         run(f, "birch", "batch-post", **own)
+    before = batches.inventory(f.dep)
+    assert before[0]["receipts"][-1]["outcome"] == "unknown"
+    with monkeypatch.context() as blocked:
+        blocked.delattr(http.client, "HTTPSConnection")
+        with pytest.raises(store.StateConflict, match="HTTPS transport unavailable"):
+            run(f, "birch", "batch-readback", **own)
+        assert batches.inventory(f.dep) == before
     assert run(f, "birch", "batch-readback", **own)["state"] == "closed"
     assert seen == ["metadata", "comments", "post", "readback"]
 

@@ -1,11 +1,9 @@
 """One operator grant, one exact root pair, one acknowledged handler, ordered receipts."""
 
 import hashlib
-import http.client
 import json
 import os
 import re
-import ssl
 import stat
 import time
 from pathlib import Path
@@ -208,7 +206,22 @@ def operator(repo, args):
     return {"batches": rows, "message": store.encoded(rows)}
 
 
-def _invoke(g, handler, op):
+def _transport():
+    # http.client can provide HTTPException even on a build without TLS.
+    # Resolve the client and create its context before spending an attempt.
+    try:
+        from http.client import HTTPException, HTTPSConnection
+        from ssl import PROTOCOL_TLS_CLIENT, SSLContext
+
+        if not callable(HTTPSConnection):
+            raise ImportError
+        context = SSLContext(PROTOCOL_TLS_CLIENT)
+    except (ImportError, OSError, TypeError, ValueError, NotImplementedError):
+        raise store.StateConflict("HTTPS transport unavailable. No attempt reserved.") from None
+    return HTTPSConnection, context, HTTPException
+
+
+def _invoke(g, handler, op, client, context):
     cred = g["credentials"][handler]
     raw = _private(cred["path"])
     require(_sha(raw) == cred["sha256"], "Authentication changed.")
@@ -218,9 +231,8 @@ def _invoke(g, handler, op):
         all(isinstance(s, str) and s and s.isascii() and s.isprintable() for s in headers.values()),
         "Authentication unavailable.",
     )
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.load_verify_locations(cadata=_ca(g))
-    conn = http.client.HTTPSConnection("127.0.0.1", urlsplit(g["url"]).port, timeout=4, context=ctx)
+    context.load_verify_locations(cadata=_ca(g))
+    conn = client("127.0.0.1", urlsplit(g["url"]).port, timeout=4, context=context)
     path = g["issue"]
     if op != "metadata":
         path += "/notes" if g["service"] == "gitlab" else "/comment"
@@ -338,6 +350,8 @@ def operate(repo, actor, args):
             cred = g["credentials"][handler]
             require(_sha(_private(cred["path"])) == cred["sha256"], "Authentication changed.")
             _ca(g)
+            client, context, http_error = _transport()
+            require(time.time() < g["expiry"], "Grant expired.")
             attempt = store.new_id()
             receipts.append(
                 dict(
@@ -372,8 +386,8 @@ def operate(repo, actor, args):
             "Attempt superseded. Inspect the retained receipt.",
         )
         try:
-            receipt = _invoke(g, handler, action)
-        except (ValueError, KeyError, TypeError, OSError, http.client.HTTPException):
+            receipt = _invoke(g, handler, action, client, context)
+        except (ValueError, KeyError, TypeError, OSError, http_error):
             raise store.UnresolvedEffect(
                 "No verified service receipt. Retain this attempt and reconcile without resubmission."
             ) from None

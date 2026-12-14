@@ -119,12 +119,25 @@ def _repository_fields(path: Path) -> tuple[str, Path, Path, str | None]:
     return object_format, top, common, commit
 
 
-def _verify_unborn(worktree: Path) -> None:
+def _verify_unborn(worktree: Path, common_dir: Path, object_format: str, listing: bytes) -> None:
     # A failed peel may instead be a detached missing object or a broken ref.
-    # Resolve HEAD's symbolic chain first and accept only an absent branch.
-    symbolic = _git(worktree, "symbolic-ref", "--quiet", "HEAD", allowed=(0, 1))
-    ref = _line(symbolic.stdout)
-    if symbolic.returncode == 0 and ref.startswith("refs/heads/"):
+    # Git already resolved the symbolic chain in the worktree listing. Reuse
+    # only the exact single main worktree record with an unborn HEAD. For
+    # linked, ambiguous or unfamiliar records ask Git about HEAD directly.
+    fields = listing.split(b"\0")
+    if (
+        common_dir == worktree / ".git"
+        and len(fields) == 5
+        and fields[0] == b"worktree " + os.fsencode(worktree)
+        and fields[1] == b"HEAD " + b"0" * _OID_LENGTH[object_format]
+        and fields[2].startswith(b"branch refs/heads/")
+        and fields[3:] == [b"", b""]
+    ):
+        ref = os.fsdecode(fields[2].removeprefix(b"branch "))
+    else:
+        symbolic = _git(worktree, "symbolic-ref", "--quiet", "HEAD", allowed=(0, 1))
+        ref = _line(symbolic.stdout) if symbolic.returncode == 0 else ""
+    if ref.startswith("refs/heads/"):
         exists = _git(worktree, "show-ref", "--verify", "--quiet", ref, allowed=(0, 1))
         if exists.returncode == 1:
             return
@@ -147,9 +160,9 @@ def discover(path: Path) -> Repository:
         identity = common_dir.stat()
         if not stat.S_ISDIR(identity.st_mode):
             raise DiscoveryConflict(f"Git common directory is not a directory: {common_dir}")
-        if commit is None:
-            _verify_unborn(worktree)
         output = _git(worktree, "worktree", "list", "--porcelain", "-z").stdout
+        if commit is None:
+            _verify_unborn(worktree, common_dir, object_format, output)
         worktrees = tuple(
             Path(os.fsdecode(record.removeprefix(b"worktree "))).resolve()
             for record in output.split(b"\x00")
