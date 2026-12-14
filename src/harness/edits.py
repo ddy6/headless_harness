@@ -10,9 +10,10 @@ import tempfile
 import tomllib
 from pathlib import Path
 
-from .config import _name, compile_portable, read_config
+from .config import _CatalogMiss, _name, compile_config, compile_portable, read_config
 from .install import (
     InstallConflict,
+    declared_config,
     diff,
     locked_directory,
     managed_path,
@@ -23,6 +24,7 @@ from .install import (
 from .portable_toml import dumps
 
 PENDING = ".pending-edit.json"
+ROOT_EDIT = "root-settings-v1"
 HEADER = re.compile(r"^\s*\[([A-Za-z0-9_.-]+)\]\s*(?:#.*)?$")
 FIELD = re.compile(r"^(\s*)([A-Za-z0-9_-]+)(\s*=\s*)(.*)$")
 
@@ -116,10 +118,10 @@ def edit_manifest_text(source, before, after):
     )
 
 
-def _lock_text(template, files, pins, project):
+def _lock_text(template, files, pins, project, *, root_edit=False):
     from .install import make_lock
 
-    value = make_lock(template, files, project=project)
+    value = make_lock(template, files, project=project, root_edit=root_edit)
     value["customized"] = True
     if pins:
         value["pins"] = pins
@@ -128,8 +130,17 @@ def _lock_text(template, files, pins, project):
 
 def _finish(directory, journal):
     before, after = journal["before"], journal["after"]
+    scoped = "root_settings" in journal
+    if scoped:
+        from .root_settings import check_journal
+
+        check_journal(directory, journal)
     for project_files in (before, after):
-        compile_portable(project_files, project=directory.parent)
+        if project_files is before:
+            # An older provider may have removed the model we are replacing.
+            compile_config(before, validate_codex=False)
+        elif not scoped:
+            compile_portable(after, project=directory.parent)
         if {PENDING, "lock.json"} & project_files.keys():
             raise InstallConflict("Portable assets cannot use internal state filenames.")
     changed = [k for k in before.keys() | after.keys() if before.get(k) != after.get(k)]
@@ -138,30 +149,76 @@ def _finish(directory, journal):
         if value not in (before.get(k), after.get(k)):
             raise InstallConflict(f"Resolve the concurrent edit to {k} before continuing.")
     lockpath = managed_path(directory, "lock.json")
-    target_lock = _lock_text(journal["template"], after, journal.get("pins", {}), directory.parent)
+    target_lock = _lock_text(
+        journal["template"], after, journal.get("pins", {}), directory.parent, root_edit=scoped
+    )
     if read_text(lockpath) not in (journal["old_lock"], target_lock):
         raise InstallConflict("The recorded configuration base changed during the edit.")
     for k in sorted(changed, key=lambda k: (k == "team.toml", k)):
         path = managed_path(directory, k)
         if k in after:
-            if read_text(path) != after[k]:
+            current = read_text(path)
+            if current not in (before.get(k), after[k]):
+                raise InstallConflict(f"Concurrent change to {k}. Inspect the pending edit.")
+            if current != after[k]:
                 replace_file(path, after[k])
         else:
             path.unlink(missing_ok=True)
+    if read_text(lockpath) not in (journal["old_lock"], target_lock):
+        raise InstallConflict("The configuration lock changed. Inspect the pending edit.")
     replace_file(lockpath, target_lock)
     managed_path(directory, PENDING).unlink()
+
+
+def _pending_text(journal):
+    if "root_settings" in journal:
+        # Older writers read these two keys and compile both file maps before
+        # writing anything. Nulls give them a validation error (missing keys
+        # would crash). Never expose usable file maps in the legacy positions.
+        documents = {key: journal[key] for key in ("before", "after")}
+        journal = dict(journal, format=ROOT_EDIT, documents=documents, before=None, after=None)
+    return json.dumps(journal, ensure_ascii=False)
+
+
+def _unique_fields(items):
+    fields = dict(items)
+    if len(fields) != len(items):
+        raise InstallConflict("Duplicate field in pending edit. Preserve the journal.")
+    return fields
+
+
+def _read_pending(text):
+    journal = json.loads(text, object_pairs_hook=_unique_fields)
+    ordinary = {"before", "after", "template", "old_lock", "pins"}
+    if not isinstance(journal, dict):
+        raise InstallConflict("Invalid pending edit. Preserve the journal.")
+    keys = set(journal)
+    if keys in (ordinary, ordinary - {"pins"}):
+        return journal
+    documents = journal.get("documents")
+    if (
+        keys != ordinary | {"format", "documents", "root_settings"}
+        or journal["format"] != ROOT_EDIT
+        or journal["before"] is not None
+        or journal["after"] is not None
+        or not isinstance(documents, dict)
+        or set(documents) != {"before", "after"}
+        or not all(isinstance(files, dict) for files in documents.values())
+    ):
+        raise InstallConflict("Unrecognized pending edit. Keep the original files and writer.")
+    return {**journal, **documents}
 
 
 def recover(directory):
     path = managed_path(directory, PENDING)
     previous = read_text(path)
     if previous is not None:
-        _finish(directory, json.loads(previous))
+        _finish(directory, _read_pending(previous))
         return True
     return False
 
 
-def apply(project, transform, *, dry_run=False, pin=None, guard=None):
+def apply(project, transform, *, dry_run=False, pin=None, guard=None, root_settings=None):
     directory = project / ".harness"
 
     def plan():
@@ -172,10 +229,15 @@ def apply(project, transform, *, dry_run=False, pin=None, guard=None):
         if guard is not None:
             guard(before)
         after = transform(dict(before))
-        old, new = (
-            compile_portable(before, project=project)[0],
-            compile_portable(after, project=project)[0],
-        )
+        if root_settings is not None:
+            old = declared_config(before)[0]
+            new = declared_config(after)[0]
+        else:
+            try:
+                old = compile_portable(before, project=project)[0]
+            except _CatalogMiss:
+                old = compile_config(before, validate_codex=False)
+            new = compile_portable(after, project=project)[0]
         paths = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
         for key in paths:
             found = read_text(managed_path(directory, key))
@@ -210,6 +272,7 @@ def apply(project, transform, *, dry_run=False, pin=None, guard=None):
         if pin:
             pins[pin.split("@")[0]] = pin
         journal = {
+            **({"root_settings": root_settings} if root_settings is not None else {}),
             "before": before,
             "pins": pins,
             "after": after,
@@ -230,7 +293,7 @@ def apply(project, transform, *, dry_run=False, pin=None, guard=None):
         if result["files"] or (
             pin and read_lock(directory).get("pins", {}).get(pin.split("@")[0]) != pin
         ):
-            replace_file(managed_path(directory, PENDING), json.dumps(journal, ensure_ascii=False))
+            replace_file(managed_path(directory, PENDING), _pending_text(journal))
             _finish(directory, journal)
         return result
 

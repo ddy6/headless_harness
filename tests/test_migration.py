@@ -353,8 +353,11 @@ def test_reconcile_revalidates_before_recording(env, tmp_path, change):
         save(tmp_path / "effects.json", {"other": True})
     elif change == "config":
         f = repo.worktree / ".harness/team.toml"
-        # Change the engineer within the bundled catalog, without a live model lookup.
+        # Root preferences do not grant authority. Instructions do.
         f.write_text(f.read_text().replace('effort = "xhigh"', 'effort = "high"', 1))
+        assert migration.inspect("main")["target_sha256"] == preview["handoff"]["target"]
+        with (f.parent / "roles/engineer.md").open("a") as instructions:
+            instructions.write("Changed authority")
         assert migration.inspect("main")["target_sha256"] != preview["handoff"]["target"]
     elif change in ("opening", "occupied"):
         directory = terminal_open._paths(dep, "engine")

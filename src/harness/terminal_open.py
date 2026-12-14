@@ -767,6 +767,7 @@ def _display_settings(spec, observed=None, *, db=None, seat=None):
         "Role": spec.get("role") or "Unavailable",
         "Model": effective.get("model") or "Unavailable",
         "Effort": effective.get("effort") or "Unavailable",
+        **({"Launch tier": spec["service_tier"]} if "service_tier" in spec else {}),
         "Workspace access": "operator-controlled"
         if spec.get("provider") in OPERATOR_ADAPTERS
         else "workspace-write"

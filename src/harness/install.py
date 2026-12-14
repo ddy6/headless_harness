@@ -51,6 +51,10 @@ def read_lock(directory: Path) -> dict:
     contents = read_text(managed_path(directory, LOCK))
     if contents is None:
         return {}
+    return parse_lock(directory, contents)
+
+
+def parse_lock(directory: Path, contents: str) -> dict:
     try:
         lock = json.loads(contents)
         if (
@@ -163,8 +167,29 @@ def replace_file(path: Path, contents: str) -> None:
         tmp_path.unlink(missing_ok=True)
 
 
-def make_lock(template, desired, *, project):
-    resolved, catalog = compile_portable(desired, project=project)
+def declared_config(files):
+    """Reproduce every declaration in a portable lock, without asserting host support."""
+    layout = compile_config(files, validate_codex=False)
+    pairs = {}
+    for root in layout["roots"].values():
+        if root.get("provider", "codex") == "codex":
+            pairs.setdefault(root["model"], set()).add(root["effort"])
+    for role in layout["roles"].values():
+        if role["kind"] == "child":
+            pairs.setdefault(role["model"], set()).add(role["effort"])
+    catalog = {
+        "source": "portable-declarations",
+        "models": {m: sorted(v) for m, v in pairs.items()},
+    }
+    return compile_config(files, catalog=catalog), catalog
+
+
+def make_lock(template, desired, *, project, root_edit=False):
+    # A scoped edit qualifies its actual roster in root_settings, including on recovery.
+    # The lock still binds the entire document. Launch always probes its own target.
+    resolved, catalog = (
+        declared_config(desired) if root_edit else compile_portable(desired, project=project)
+    )
     return {
         **({"catalog": catalog} if catalog else {}),
         "schema": 1,
@@ -216,7 +241,13 @@ def install(project: Path, template: str, *, dry_run: bool = False, files=None) 
             raise InstallConflict("Complete the recorded configuration edit with harness init.")
         return plan()[0]
     # Resolve unknown templates before creating a worktree directory.
-    compile_portable(incoming, project=project)
+    # A customized saved template may itself include a now unavailable sibling.
+    # In that case plan() uses the recorded files, never the incoming template.
+    current = read_lock(directory)
+    if current.get("template") != template or not (
+        current.get("customized") or (directory / ".pending-edit.json").exists()
+    ):
+        compile_portable(incoming, project=project)
     with locked_directory(directory):
         from .edits import recover
 

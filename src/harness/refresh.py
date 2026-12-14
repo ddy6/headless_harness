@@ -97,14 +97,26 @@ def root_of(proof):
     return mail.Root(*proof["generation"])
 
 
+def checkout_owner(target):
+    branch = discovery._git(target.worktree, "symbolic-ref", "--quiet", "HEAD", allowed=(0, 1))
+    return dict(
+        branch=branch.stdout.decode().strip() or None,
+        commit=target.commit,
+        worktree=str(target.worktree),
+    )
+
+
 def checkout_pin(proof):
     identity = proof["identity"]
+    from . import family
+
     target = discovery.discover(Path(identity["target"][0]))
     return digest(
         [
-            config.read_config(Path(identity["checkout"]) / ".harness"),
+            family.authority(config.read_config(Path(identity["checkout"]) / ".harness")),
             domains._sources(target),
             repository_access.topology(target),
+            checkout_owner(target),
         ]
     )
 
@@ -166,7 +178,7 @@ def capture(db, proof):
     allowed = parked(db, root) if spec.get("family") else set()
     if len(roster) != len(spec["managed_startup_roles"]) + len(allowed) or any(
         c["epoch"] == root.epoch
-        and c["state"] != "closed"
+        and c["state"] not in {"closed", "inherited"}
         and not (
             spec.get("family")
             and (c["state"] == "archived" or c["state"] == "ready" and c["child"] in allowed)
@@ -186,6 +198,7 @@ def capture(db, proof):
     ]
     return dict(
         checkout=checkout_pin(proof),
+        owner=checkout_owner(discovery.discover(Path(proof["identity"]["target"][0]))),
         config=row["config_digest"],
         spec=digest(spec),
         role=spec["role"],
@@ -324,6 +337,7 @@ def project(op, db=None):
             "role",
             "roster",
             "settings",
+            "owner",
             "permission",
             "policy",
             "access",

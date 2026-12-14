@@ -116,7 +116,10 @@ def park(db, root, *, summary, next_decision, grants, bounds, proof):
     with nullcontext() if db.in_transaction else store.transaction(db):
         row = generation(db, root, "active")
         _proof(db, root, row, proof, "parked")
+        from . import continuity
+
         inventory = _inventory(db, root)
+        inventory["continuity"] = continuity.inventory(db, root.lineage)
         if inventory["waits"]:
             raise store.UnresolvedEffect("Inspect the parent-pinned WAIT before parking.")
         if db.execute(
@@ -172,6 +175,9 @@ def prepare_successor(db, root, handoff, *, spec, config_digest, worktree):
         ).fetchone()
         if not parked or parked[0] != handoff:
             raise store.StateConflict("The candidate needs the current parked handoff.")
+        from . import continuity
+
+        continuity.verify(db, root, handoff, spec, worktree)
         intent, nonce = store.new_id(), secrets.token_urlsafe(24)
         db.execute(
             """INSERT INTO transitions VALUES(?,?,?,?,?,?,?,?,?,'reserved',NULL)""",
@@ -269,7 +275,18 @@ def activate(db, root, reservation, **evidence):
 
 
 def activate_in_transaction(
-    db, root, reservation, *, proof, parent, endpoint, policy, children, controller_proofs, adoption
+    db,
+    root,
+    reservation,
+    *,
+    proof,
+    parent,
+    endpoint,
+    policy,
+    children,
+    controller_proofs,
+    adoption,
+    permissions=None,
 ):
     if not db.in_transaction:
         raise store.StateConflict("Activation must share the admission transaction.")
@@ -288,6 +305,18 @@ def activate_in_transaction(
         "worktree": candidate["worktree"],
     }:
         raise store.StateConflict("The actual candidate does not match its pinned launch.")
+    from . import continuity, family
+
+    continuity.verify(
+        db,
+        root,
+        candidate["handoff"],
+        spec,
+        candidate["worktree"],
+        children=children,
+        policy=policy,
+        permissions=permissions,
+    )
     expected = {
         (name, i): (slot["role"], slot["model"], slot["effort"])
         for name, slot in spec["slots"].items()
@@ -322,6 +351,7 @@ def activate_in_transaction(
     store.bind_in_transaction(
         db, reservation, parent=parent, endpoint=endpoint, policy=policy, children=children
     )
+    family.carry(db, root, spec, parent)
     fenced = {
         r[0]
         for r in db.execute(

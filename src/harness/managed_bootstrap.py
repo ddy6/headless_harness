@@ -627,7 +627,16 @@ def _task_sandbox_matches(context, policy):
 
 
 def original_child_policy(
-    native, child, slot, permissions, readonly, *, narrow_root=None, task=False, expected_turn=None
+    native,
+    child,
+    slot,
+    permissions,
+    readonly,
+    *,
+    narrow_root=None,
+    task=False,
+    expected_turn=None,
+    expected_items=None,
 ):
     from .codex_compat import Incompatible
     from .codex_downgrade import saved_context
@@ -651,6 +660,14 @@ def original_child_policy(
         and _thread_uuid(context.get("turn_id"))
         and last[0].get("id") == context["turn_id"]
         and (expected_turn is None or context["turn_id"] == expected_turn)
+        and (
+            expected_items is None
+            or (
+                last[0].get("items") == expected_items
+                and last[0].get("itemsView", "full") == "full"
+                and last[0].get("error") is None
+            )
+        )
         and context.get("approval_policy") == "on-request"
         and (context.get("model"), context.get("effort")) == (slot["model"], slot["effort"]),
         "original child turn and effective settings",

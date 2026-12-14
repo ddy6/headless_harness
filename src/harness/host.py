@@ -40,7 +40,7 @@ def _bundled_models(cli: str) -> dict[str, list[str]] | None:
     return _models(_probe(cli, "debug", "models", "--bundled"))
 
 
-def effective_models(report, *, worktree: Path):
+def _effective_raw(report, *, worktree: Path):
     """Ask the selected native CLI for its configured catalog without starting a thread."""
     build = report.get("codex_build")
     if not build or not report.get("native_launch_available"):
@@ -50,12 +50,41 @@ def effective_models(report, *, worktree: Path):
         actual = {"cli_path": report["cli_path"], "cli_version": report["cli_version"]}
         if codex_build(actual) != build:
             return None
-        models = _models(_probe(str(entry), "debug", "models", cwd=worktree))
+        models = _probe(str(entry), "debug", "models", cwd=worktree)
         if codex_build(actual) == build and Path(report["cli_path"]).resolve(strict=True) == entry:
             return models
     except (OSError, RuntimeError):
         pass
     return None
+
+
+def effective_models(report, *, worktree: Path):
+    return _models(_effective_raw(report, worktree=worktree))
+
+
+def choices(report, *, worktree: Path):
+    """Use the pinned worker and actual target. Expose only supported setting fields."""
+    raw = _effective_raw(report, worktree=worktree)
+    efforts = _models(raw)
+    if not efforts:
+        raise ValueError("Cannot verify the Codex catalog here. Check the selected worker.")
+    result = {}
+    for item in json.loads(raw)["models"]:
+        name = item["slug"]
+        tiers = item.get("service_tiers", [])
+        speeds = item.get("additional_speed_tiers", [])
+        if (
+            not isinstance(tiers, list)
+            or not isinstance(speeds, list)
+            or not all(isinstance(t, dict) and isinstance(t.get("id"), str) for t in tiers)
+            or not all(isinstance(t, str) for t in speeds)
+        ):
+            raise ValueError("Invalid native tier catalog.")
+        options = ["inherit", "default"]
+        if "fast" in speeds or any(t["id"] in {"priority", "fast"} for t in tiers):
+            options.append("priority")
+        result[name] = dict(efforts=efforts[name], tiers=options)
+    return result
 
 
 def _models(raw):
@@ -399,6 +428,16 @@ def launch_argv(
         _token(spec.get("model"), "root model"),
         "--config",
         f"model_reasoning_effort={json.dumps(effort)}",
+        *(
+            [
+                "--config",
+                'service_tier="fast"'
+                if spec["service_tier"] == "priority"
+                else 'service_tier="default"',
+            ]
+            if "service_tier" in spec and "managed_workspace_write" not in spec
+            else []
+        ),
         "--",
         guidance + json.dumps(packet, indent=2),
     ]

@@ -228,6 +228,7 @@ def launch(
         report,
         project=repo.worktree,
         overrides={alias: overrides},
+        seat=alias,
         validate_codex=adapter is None,
     )
     spec = resolved["roots"][alias]
@@ -244,6 +245,10 @@ def launch(
             "The seat must select an existing worktree of this Git deployment."
         )
     directory = deployment.directory if deployment else Path("/<unregistered-state>")
+    if "service_tier" in spec:
+        from .root_settings import supported
+
+        supported(spec, host.choices(report, worktree=path))
     names = {spec["role"], *(slot["role"] for slot in spec["slots"].values())}
     role_paths = {
         role: directory / "role-snapshots" / resolved["role_revisions"][role] / f"{role}.md"

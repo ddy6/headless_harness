@@ -39,6 +39,9 @@ def test_approval(env, tmp_path, monkeypatch):
     p = env(root, "open", "engine", "--managed", "--workspace-write", "--dry-run")
     assert p["result"]["settings"]["Family"] == "optional"
     manifest.write_text(manifest.read_text().replace("xhigh", "high"))
+    env(root, "open", "engine", "--managed", "--workspace-write", "--dry-run")
+    with (root / ".harness/roles/luna.md").open("a") as changed:
+        changed.write("Changed instructions.")
     env(root, "open", "engine", "--managed", "--workspace-write", "--dry-run", code=3)
     env(tmp_path, "team", "family", "studio", "--mode", "off")
 
@@ -173,10 +176,40 @@ BAD_READY = {
     "readonly-roots",
 }
 
+CONFLICTS = (
+    "active",
+    "became-active",
+    "missing",
+    "wrong-parent",
+    "wrong-role",
+    "changed-load",
+    "missing-status",
+    "lost-final",
+    "changed-final",
+    "ambiguous",
+    "progress-only",
+    "blank",
+    "trailing",
+    "partial",
+    "error",
+    "different-items",
+    "wrong-turn",
+)
+
 
 @pytest.mark.parametrize(
     "case",
     [
+        *(f"{stage}:{fault}" for stage in ("park", "archive", "reuse") for fault in CONFLICTS),
+        "optional-history",
+        "stale-endpoint",
+        "lost-parent",
+        "not-loaded",
+        "reuse-unknown",
+        "archive-unknown",
+        "ambiguous-complete",
+        "archive-active-result",
+        "archive-wrong-result",
         "optional",
         "exceptional",
         "denied",
@@ -193,7 +226,13 @@ def test_parent_action(active, case, monkeypatch):
     from harness import codex_downgrade
 
     db, path, root, peer = active
-    optional = case in {"optional", "before-reuse"}
+    stage, _, fault = case.partition(":")
+    optional = stage == "reuse" or case in {
+        "optional",
+        "before-reuse",
+        "optional-history",
+        "reuse-unknown",
+    }
     policy = set_policy(db, root, "optional" if optional else "exceptional")
     writable = managed_family.RootPermissions(path, "workspace")
     readonly = managed_family.RootPermissions(path)
@@ -212,11 +251,15 @@ def test_parent_action(active, case, monkeypatch):
     archived = {}
     history = {root.thread: dict(id=root.thread, turns=[])}
     writes = []
+    changed_items = False
 
     def rpc(method, p):
         if method == "thread/turns/list":
             assert p["threadId"] == child
-            return {"data": [dict(turns[-1], id=context["turn_id"])]}
+            latest = dict(turns[-1], id=context["turn_id"])
+            if changed_items:
+                latest["items"] = []
+            return {"data": [latest]}
         if method == "thread/archive":
             writes.append(p["threadId"])
             if case == "denied":
@@ -224,6 +267,10 @@ def test_parent_action(active, case, monkeypatch):
             if case == "lost":
                 raise ManagedTransportError("lost")
             archived[child] = known.pop(child)
+            if case == "archive-active-result":
+                archived[child]["status"] = {"type": "active"}
+            if case == "archive-wrong-result":
+                archived[child]["agentRole"] = "other"
             return {}
         if method == "thread/list":
             return {"data": list(archived.values()) if p["parentThreadId"] == root.thread else []}
@@ -253,7 +300,12 @@ def test_parent_action(active, case, monkeypatch):
     with pytest.raises(store.UnresolvedEffect):
         family.parked(db, root)
     i = ticket["intent"]
-    known[child] = dict(id=child, parentThreadId=root.thread, agentRole=ticket["agent_type"])
+    known[child] = dict(
+        id=child,
+        parentThreadId=root.thread,
+        agentRole=ticket["agent_type"],
+        status={"type": "idle"},
+    )
     history[root.thread]["turns"].append(
         dict(
             id="parent",
@@ -358,7 +410,67 @@ def test_parent_action(active, case, monkeypatch):
             action("complete", intent=i)
         held("busy")
         return
+    if case == "ambiguous-complete":
+        turns[-1]["items"].append(dict(type="agentMessage", text="second"))
+        with pytest.raises(store.StateConflict):
+            action("complete", intent=i)
+        held("busy")
+        return
     h = action("complete", intent=i)["handoff"]
+
+    def contradict():
+        nonlocal changed_items
+        last = turns[-1]
+        if fault == "active":
+            known[child]["status"] = {"type": "active"}
+        elif fault == "became-active":
+
+            def children(transport, parent):
+                if parent != root.thread:
+                    return {}
+                known[child]["status"] = history[child]["status"] = {"type": "active"}
+                return known
+
+            monkeypatch.setattr(managed_family.boot, "children", children)
+        elif fault == "missing":
+            del known[child]
+        elif fault == "wrong-parent":
+            known[child]["parentThreadId"] = peer.thread
+        elif fault == "wrong-role":
+            known[child]["agentRole"] = "other"
+        elif fault == "changed-load":
+            known[child]["status"] = {"type": "notLoaded"}
+        elif fault == "missing-status":
+            del known[child]["status"]
+        elif fault == "lost-final":
+            last["items"] = []
+        elif fault == "changed-final":
+            last["items"][0]["text"] = "changed"
+        elif fault == "ambiguous":
+            last["items"].insert(0, dict(type="agentMessage", text="another"))
+        elif fault == "progress-only":
+            last["items"][0]["phase"] = "commentary"
+        elif fault == "blank":
+            last["items"][0]["text"] = " "
+        elif fault == "trailing":
+            last["items"].append(dict(type="commandExecution"))
+        elif fault == "partial":
+            last["itemsView"] = "summary"
+        elif fault == "error":
+            last["error"] = {"message": "interrupted"}
+        elif fault == "different-items":
+            changed_items = True
+        elif fault == "wrong-turn":
+            context["turn_id"] = last["id"] = str(uuid4())
+        else:
+            raise AssertionError(fault)
+
+    if stage == "park":
+        contradict()
+        with pytest.raises((store.StateConflict, store.UnresolvedEffect)):
+            action("park", intent=i, settled=True, handoff=h)
+        held("completed")
+        return
     if case == "before-park":
         sandbox["network_access"] = True
         with pytest.raises(store.UnresolvedEffect):
@@ -369,6 +481,40 @@ def test_parent_action(active, case, monkeypatch):
         action("park", intent=i, settled=False, handoff=h)
     action("park", intent=i, settled=True, handoff=h)
     assert managed_family.verify_parked(box) == {child}
+    if case in {"stale-endpoint", "lost-parent"}:
+        before = family.records(db, root.lineage, root.epoch)
+        if case == "stale-endpoint":
+            box.endpoint = "different"
+        else:
+            box.thread = peer.thread
+        with pytest.raises(store.StateConflict):
+            managed_family.verify_parked(box)
+        with pytest.raises(store.StateConflict):
+            action("archive", intent=i)
+        assert before == family.records(db, root.lineage, root.epoch)
+        assert not writes
+        return
+    if stage in ("archive", "reuse") or case in ("reuse-unknown", "archive-unknown"):
+        before = action("status")
+        if fault:
+            contradict()
+            with pytest.raises((store.StateConflict, ManagedTransportError)):
+                managed_family.verify_parked(box)
+            if fault == "became-active":
+                known[child]["status"] = history[child]["status"] = {"type": "idle"}
+        else:
+            store.reserve_effect(db, "unknown", root.lineage, root.epoch, "action", {})
+        with pytest.raises((store.StateConflict, store.UnresolvedEffect)):
+            if optional:
+                action("begin", intent=i, task="second")
+            else:
+                action("archive", intent=i)
+        assert action("status") == before
+        held("parked")
+        return
+    if case == "not-loaded":
+        known[child]["status"] = history[child]["status"] = {"type": "notLoaded"}
+        assert managed_family.verify_parked(box) == {child}
     boot = managed_family.boot
     (binding,) = boot.demand_children(db, root)
 
@@ -403,7 +549,7 @@ def test_parent_action(active, case, monkeypatch):
         with pytest.raises(ManagedTransportError):
             reconnect()
         return
-    if case == "optional":
+    if case in ("optional", "optional-history"):
         with pytest.raises(store.StateConflict):
             action("archive", intent=i)
         store.event(
@@ -417,9 +563,23 @@ def test_parent_action(active, case, monkeypatch):
             with pytest.raises(store.StateConflict, match="earlier generation"):
                 action(op, task="reused", **({"intent": i} if op == "begin" else {}))
         assert action("begin", intent=i, task="second")["child"] == child
+        turns.append(reply("second result"))
+        turns[-1]["items"][0]["phase"] = "final_answer"
+        turns[-1]["items"].insert(0, dict(type="agentMessage", phase="commentary", text="working"))
+        context["turn_id"] = turns[-1]["id"]
+        second = action("complete", intent=i)["handoff"]
+        assert second == store.fingerprint("second result") and second != h
+        action("park", intent=i, settled=True, handoff=second)
+        assert managed_family.verify_parked(box) == {child}
+        if case == "optional-history":
+            turns[1]["items"][0]["text"] = "changed"
+            with pytest.raises(store.StateConflict):
+                action("begin", intent=i, task="third")
+            held("parked")
+            return
         assert action("reserve", task="other")["ordinal"] == 1
-    elif case in {"lost", "denied"}:
-        with pytest.raises(store.UnresolvedEffect):
+    elif case in {"lost", "denied", "archive-active-result", "archive-wrong-result"}:
+        with pytest.raises((store.UnresolvedEffect, store.StateConflict)):
             action("archive", intent=i)
         status = action("status")
         (task,) = status["tasks"]
@@ -437,6 +597,51 @@ def test_parent_action(active, case, monkeypatch):
     with pytest.raises(store.StateConflict):
         action("reserve", task="third")
     assert slots._spec(db, peer).get("family") is None
+
+
+@pytest.mark.parametrize("fault", ["clean", "role", "active", "changed-read"])
+def test_refresh_rechecks_parked_roster(monkeypatch, tmp_path, fault):
+    from harness import managed_refresh
+
+    child = str(uuid4())
+    spec = {"family": {"mode": "optional"}}
+    task = dict(
+        id=child,
+        parentThreadId="parent",
+        status={"type": "idle"},
+        agentRole=family.profile(spec),
+        cwd=str(tmp_path),
+    )
+    listed = dict(task)
+    if fault == "role":
+        listed["agentRole"] = "different"
+    elif fault == "active":
+        listed["status"] = {"type": "active"}
+    elif fault == "changed-read":
+        task["agentRole"] = "different"
+
+    def rpc(method, params):
+        if method == "thread/read":
+            parent = dict(id="parent", cwd=str(tmp_path), status={"type": "idle"})
+            return {"thread": task if params["threadId"] == child else parent}
+        if method == "thread/list":
+            return {"data": [listed] if params["parentThreadId"] == "parent" else []}
+        assert method == "thread/backgroundTerminals/list"
+        return {"data": []}
+
+    monkeypatch.setattr(managed_family, "verify_parked", lambda box: {child})
+    box = SimpleNamespace(
+        transport=SimpleNamespace(_request=rpc, connection_healthy=lambda: True),
+        thread="parent",
+        startup_children=[],
+        spec=spec,
+        worktree=tmp_path,
+    )
+    if fault == "clean":
+        assert managed_refresh.inventory(box) == [child]
+    else:
+        with pytest.raises(store.UnresolvedEffect):
+            managed_refresh.inventory(box)
 
 
 @pytest.mark.parametrize("failure", ["boot", "missing", "expired", "early"])

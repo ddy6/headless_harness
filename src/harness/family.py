@@ -1,6 +1,7 @@
 """Private, pre-launch approval of a named seat's fixed and bounded roles."""
 
 import json
+import tomllib
 
 from . import store
 
@@ -57,7 +58,8 @@ def shape(compiled, alias, mode, transfer, replacement):
 
     check(
         duties(slot) == {"scoped-review"}
-        and "wait-owner" in duties("reviewer")
+        and "wait-owner" in duties("reviewer") <= {"wait-owner", "frozen-review", "peer-mail"}
+        and role["count"] == (1 if exceptional else 2)
         and (not exceptional or (duties("copilot") == {"peer-mail"} and role["effort"] == "high")),
         "Check the fixed reviewer, communicator and scoped task duties and efforts.",
     )
@@ -72,6 +74,19 @@ def shape(compiled, alias, mode, transfer, replacement):
         "No qualified sibling transfer route.",
     )
     return slot
+
+
+def authority(files):
+    """Pin every policy and asset, excluding only root preference scalars."""
+    manifest = tomllib.loads(files["team.toml"])
+    for row in [
+        manifest.get("defaults", {}),
+        *manifest["roots"].values(),
+        *(r for r in manifest["roles"].values() if r["kind"] == "root"),
+    ]:
+        for key in ("model", "effort", "service_tier"):
+            row.pop(key, None)
+    return store.fingerprint(store.encoded({**files, "team.toml": manifest}))
 
 
 def configure(args):
@@ -101,6 +116,7 @@ def configure(args):
             next_task=args.next_task,
             identity=proof["identity"],
             configuration=compiled["digest"],
+            authority=authority(settings),
             task_scope="scoped-review",
             task_ceiling="workspace-write without network, Git or account grants",
         )
@@ -126,7 +142,11 @@ def validate(p, repo, files, alias, spec):
 
     compiled = config.compile_portable(files, project=repo.worktree)[0]
     check(
-        p["configuration"] == compiled["digest"]
+        (
+            p["authority"] == authority(files)
+            if "authority" in p
+            else p["configuration"] == compiled["digest"]
+        )
         and named._identity(repo, compiled, alias, accept=True) == p["identity"]
         and p["slot"] == shape(compiled, alias, p["mode"], p["transfer"], p["next_task"])
         and compiled["roots"][alias]["slots"] == spec["slots"],
@@ -171,8 +191,16 @@ def view(db, lineage, epoch):
         (lineage, epoch),
     ).fetchone()
     fixed = json.loads(ready[0]).get("children", []) if ready else []
-    available = spec["slots"][policy["slot"]]["count"] - len(tasks)
-    replacement = bool(policy["next_task"] and len(tasks) == 1 and tasks[0]["phase"] == "archived")
+    spent = reservations(db, lineage, epoch, policy["slot"])
+    available = spec["slots"][policy["slot"]]["count"] - max(len(tasks), len(spent))
+    if any(t["state"] == "spawn-unknown" for t in spent):
+        available = 0
+    replacement = bool(
+        policy["next_task"]
+        and len(spent) == 1
+        and len(tasks) == 1
+        and tasks[0]["phase"] == "archived"
+    )
     action = "Review the task slots with the original parent."
     if any(t["phase"].endswith("unknown") for t in tasks):
         action = "Reconcile the original native intent. Do not repeat the action."
@@ -209,6 +237,7 @@ def view(db, lineage, epoch):
         observed=fixed,
         tasks=tasks,
         prior=prior,
+        spent=spent,
         free=max(0, available),
         replacement=replacement,
         transfer=policy["transfer"],
@@ -216,6 +245,50 @@ def view(db, lineage, epoch):
         next_action=action,
         summary=summary + " · " + action,
     )
+
+
+def reservations(db, lineage, epoch, slot):
+    """Real reservations retain the original parent, including failed or closed attempts."""
+    return [
+        dict(r)
+        for r in db.execute(
+            """SELECT id,parent,epoch,ordinal,state,child,receipt FROM child_slots
+           WHERE lineage=? AND epoch<=? AND slot=? AND state!='inherited' ORDER BY rowid""",
+            (lineage, epoch, slot),
+        )
+    ]
+
+
+def carry(db, root, spec, successor):
+    """Fence occupied ordinals for older clients, without creating a native child.
+
+    Earlier writers exclude every non-closed ordinal. Their refresh preflight
+    also holds unrecognized reservations. Never copy READY or archive evidence.
+    """
+    if not (policy := spec.get("family")):
+        return
+    slot = policy["slot"]
+    items = reservations(db, root.lineage, root.epoch, slot)
+    if len({item["ordinal"] for item in items}) != len(items):
+        raise store.UnresolvedEffect("Reconcile duplicate historical slot assignments.")
+    for item in items:
+        if item["state"] not in {"ready", "archived", "closed"}:
+            raise store.UnresolvedEffect("Reconcile the original task reservation.")
+        # A replacement belongs only to the parent that confirmed archival.
+        if item["ordinal"] >= spec["slots"][slot]["count"]:
+            continue
+        token = store.new_id()
+        db.execute(
+            """INSERT INTO child_slots VALUES(?,?,?,?,?,?,'inherited',NULL,NULL)""",
+            (token, root.lineage, root.epoch + 1, successor, slot, item["ordinal"]),
+        )
+        store.event(
+            db,
+            "capacity-carried",
+            root.lineage,
+            root.epoch + 1,
+            dict(reservation=token, original=item["id"], owner=item["parent"], epoch=item["epoch"]),
+        )
 
 
 def parked(db, root):

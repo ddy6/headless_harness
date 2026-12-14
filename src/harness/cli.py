@@ -720,7 +720,18 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
             if args.command == "doctor":
                 return {"result": {"held": maintenance.holds(db)}}
             if args.command == "lineage":
-                return {"history": lifecycle.history(db, args.alias)}
+                from . import continuity, graph, usage
+
+                db.execute("BEGIN")
+                rows = continuity.report(db, args.alias)
+                return {
+                    "history": lifecycle.history(db, args.alias),
+                    "lineages": rows,
+                    "graph_boundary": graph.refresh_snapshot(deploy.directory) if rows else None,
+                    "retained_seat_usage": usage.report(deploy.directory, seat=rows[0]["alias"])
+                    if rows
+                    else None,
+                }
             if args.command == "jobs":
                 return {"jobs": jobs.list_jobs(db, args.alias)}
             if args.command == "job":
@@ -1168,6 +1179,16 @@ def render(payload: dict, machine: bool) -> None:
                 f"{target['deployment']}/{target['lineage']}@{target['epoch']}",
                 file=stream,
             )
+    for lineage in payload.get("lineages", []) if "history" in payload else []:
+        for row in lineage["generations"]:
+            print(
+                f"{lineage['alias']} epoch {row['epoch']} · {row['phase']} · {row['role']} · {row['worktree']} · owner {row['owner']}",
+                file=stream,
+            )
+        print(
+            f"{len(lineage['jobs'])} jobs · {len(lineage['waits'])} waits · {len(lineage['capacity'])} slot records · {len(lineage['effects'])} effects. Use --json for details and retained seat usage.",
+            file=stream,
+        )
     for group in ("jobs", "history"):
         if group in payload:
             if not payload[group]:
@@ -1201,6 +1222,11 @@ def render(payload: dict, machine: bool) -> None:
             f"Children: {spec['native_slot_cap']} requested   Policy: {payload['policy_source']}   Return: {payload['wake_mode']}",
             file=stream,
         )
+        if "service_tier" in spec:
+            print(
+                f"Service tier: {spec['service_tier']} ({spec['provenance']['service_tier']})",
+                file=stream,
+            )
         if wait := payload.get("wait_policy"):
             print(wait["summary"], file=stream)
         if payload.get("workspace_mode"):

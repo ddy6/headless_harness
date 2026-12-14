@@ -22,6 +22,7 @@ _FIXTURE_MODELS = {
     "gpt-6-luna": ("medium",),
     "gpt-6.1-terra": ("medium",),
     "gpt-6.2-sol": ("medium", "high", "xhigh"),
+    "gpt-6.3-astra": ("high", "xhigh"),
     "gpt-6.2-astra": ("high", "xhigh"),
 }
 
@@ -175,7 +176,9 @@ def _provider(table, label):
 
 
 def _root_selection(raw, label):
-    choice = _table(raw, label, {*_MODEL_FIELDS, "provider", "role", "worktree", "max_children"})
+    choice = _table(
+        raw, label, {*_MODEL_FIELDS, "service_tier", "provider", "role", "worktree", "max_children"}
+    )
     return choice, _provider(choice, label)
 
 
@@ -484,6 +487,11 @@ def _compile_roots(
                 if key not in settings:
                     settings[key], provenance[key] = None, "native-default"
             child_count = 0
+        if "service_tier" in raw:
+            if provider != "codex" or raw["service_tier"] not in ("default", "priority"):
+                raise ConfigError(f"{label}.service_tier requires Codex default or priority")
+            settings["service_tier"] = raw["service_tier"]
+            provenance["service_tier"] = f"{label}.service_tier"
         if "provider" in raw:
             provenance["provider"] = provider_source
         root_cap = (
@@ -677,13 +685,31 @@ def _effective_catalog(project, report, layout):
     return {"source": "codex-effective", "models": {k: sorted(v) for k, v in verified.items()}}
 
 
-def compile_installed(files, report, *, project: Path, **options):
+def compile_installed(files, report, *, project: Path, seat=None, **options):
     models = report.get("models")
     catalog = {"source": "codex-bundled", "models": models} if models else None
     try:
         return compile_config(files, catalog=catalog, **options), catalog
     except _CatalogMiss:
         layout = compile_config(files, overrides=options.get("overrides"), validate_codex=False)
+        if seat is not None:
+            # An unavailable sibling must not prevent an independent launch.
+            # Validate the whole structure, but qualify only this roster here.
+            if seat not in layout["roots"]:
+                raise ConfigError("Select a configured root.") from None
+            root = layout["roots"][seat]
+            selected = {
+                **layout,
+                "roots": {seat: root},
+                "roles": {
+                    name: layout["roles"][name]
+                    for name in [root["role"], *(s["role"] for s in root["slots"].values())]
+                },
+            }
+            catalog = _effective_catalog(project, report, selected)
+            if catalog is None:
+                raise
+            return layout, catalog
         catalog = _effective_catalog(project, report, layout)
         if catalog is None:
             raise

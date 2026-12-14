@@ -44,10 +44,13 @@ def inventory(box):
     transport = box.transport
     root = box.thread
     expected = {r["child"] for r in box.startup_children}
+    parked = set()
     if box.spec.get("family"):
+        from . import family
         from .managed_family import verify_parked
 
-        expected.update(verify_parked(box))
+        parked = verify_parked(box)
+        expected.update(parked)
     children = bootstrap.children(transport, root)
     require(
         set(children) == expected,
@@ -64,6 +67,14 @@ def inventory(box):
             and thread.get("cwd") == str(box.worktree),
             "Active or unverified native actor " + actor,
         )
+        if actor in parked:
+            require(
+                children[actor].get("agentRole")
+                == thread.get("agentRole")
+                == family.profile(box.spec)
+                and children[actor]["status"].get("type") == thread["status"]["type"],
+                "Reconcile the parked child's role and status with its original parent.",
+            )
         if actor != root:
             require(
                 not bootstrap.children(transport, actor), "Reconcile nested children with " + actor
@@ -147,6 +158,11 @@ def successor_spec(box, op):
         effort=settings["effort"],
         managed_development=box.permissions.development,
     )
+    if "serviceTier" in settings:
+        if settings["serviceTier"] is None:
+            value.pop("service_tier", None)
+        else:
+            value["service_tier"] = settings["serviceTier"]
     if pin["access"]:
         value["repository_access"] = pin["access"]
     bootstrap.verify_saved_roles(box.deployment.directory, value)
@@ -300,6 +316,8 @@ def reserve(box, op):
                 bounds={
                     "operation": op["operation"],
                     "snapshot": op["review"],
+                    "checkout_owner": op["pin"].get("owner"),
+                    "graph_boundary": refresh.digest(op.get("graph")),
                     "result": answer["result"],
                     "artifacts": answer["artifacts"],
                 },
@@ -418,6 +436,7 @@ def activate(db, box, policy):
         policy=policy,
         children=box.startup_children,
         controller_proofs=leases,
+        permissions=getattr(box, "permissions", None),
         adoption={
             "intent": op["intent"],
             "parent": box.thread,

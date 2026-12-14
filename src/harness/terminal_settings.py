@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import store
 
-EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
+EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 TIERS = (None, "default", "priority")
 KINDS = ("thread", "default", "permission", "limitation", "turn")
 
@@ -305,8 +305,11 @@ class Unavailable(ValueError):
 def verify_available(transport, settings, tier):
     """Consult the receiving provider before applying an original explicit choice."""
     model, effort = settings
+    if tier not in TIERS:
+        raise Unavailable("Unsupported service tier.")
     cursor = None
     seen = set()
+    found = False
     for _ in range(64):
         params = {"includeHidden": True, "limit": 100}
         if cursor:
@@ -319,9 +322,23 @@ def verify_available(transport, settings, tier):
             raise Unavailable(
                 f"Receiving model/list refused ({error.code}). Original settings held."
             ) from error
-        for row in page.get("data", []):
+        if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+            break
+        for row in page["data"]:
+            if not isinstance(row, dict):
+                raise Unavailable("Invalid receiving catalog.")
             if model not in (row.get("id"), row.get("model")):
                 continue
+            if found:
+                raise Unavailable("Ambiguous receiving model. Keep the original choice.")
+            found = True
+            if (
+                not isinstance(row.get("supportedReasoningEfforts"), list)
+                or not all(isinstance(item, dict) for item in row["supportedReasoningEfforts"])
+                or not isinstance(row.get("serviceTiers", []), list)
+                or not isinstance(row.get("additionalSpeedTiers", []), list)
+            ):
+                raise Unavailable("Incomplete receiving model.")
             if effort not in [
                 item.get("reasoningEffort") for item in row.get("supportedReasoningEfforts", [])
             ]:
@@ -331,7 +348,7 @@ def verify_available(transport, settings, tier):
             tiers = {
                 item["id"]
                 for item in row.get("serviceTiers", [])
-                if isinstance(item, dict) and "id" in item
+                if isinstance(item, dict) and isinstance(item.get("id"), str)
             }
             if tier == "priority" and not (
                 {"priority", "fast"} & tiers or "fast" in row.get("additionalSpeedTiers", [])
@@ -339,13 +356,14 @@ def verify_available(transport, settings, tier):
                 raise Unavailable(
                     f"Receiving model {model} does not attest priority service. Choose an explicit substitute."
                 )
-            return
         cursor = page.get("nextCursor")
-        if not cursor:
+        if cursor is None:
+            if found:
+                return
             raise Unavailable(
                 f"Model {model} unavailable on the receiving worker. Choose an explicit substitute."
             )
-        if not isinstance(cursor, str) or cursor in seen:
+        if not isinstance(cursor, str) or not cursor or cursor in seen:
             break
         seen.add(cursor)
     raise Unavailable("Receiving model catalog incomplete. The original choice is held.")

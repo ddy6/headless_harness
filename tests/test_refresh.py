@@ -206,13 +206,35 @@ def test_controller_reserve_and_exact_owner_readback(seat):
         controller=controller,
     )
     assert "controller fence" in refresh.inspect("flora")["action"]
-    from test_lifecycle import candidate, park
+    from test_lifecycle import evidence, park
 
     proof = named_proof(seat)
     with seat.connect() as db:
         pin = refresh.capture(db, proof)
         refresh.settled(db, proof, pin, {"fixture": controller})
-        res, opts = candidate(db, seat.root, park(db, seat.root), "engine")
+        res = lifecycle.prepare_successor(
+            db,
+            seat.root,
+            park(db, seat.root),
+            spec=seat.spec,
+            config_digest="plan",
+            worktree=str(seat.repo),
+        )
+        opts = dict(
+            proof=evidence(db, seat.root, "released", res["intent"]),
+            parent="next",
+            endpoint="new",
+            policy={"mode": "test"},
+            children=seat.children("next"),
+            adoption=dict(
+                intent=res["intent"],
+                parent="next",
+                top_level=True,
+                config_digest="plan",
+                role_revision=seat.spec["role_revision"],
+                worktree=str(seat.repo),
+            ),
+        )
         op = dict(pin=pin, proof=proof, reservation=res)
         found = adapter.fence(db, op, {"fixture": controller})
         with pytest.raises(store.UnresolvedEffect):
@@ -444,14 +466,14 @@ def test_successor_replay_and_interrupted_acknowledgment(seat, owner):
     assert confirm()["phase"] == "verifying"
     with seat.connect() as db:
         with pytest.raises(InterruptedError), store.transaction(db):
-            adapter.activate(db, new, {"fixture": True})
+            adapter.activate(db, new, {"mode": "test"})
             raise InterruptedError()
         assert (
             lifecycle.generation(db, owner.root, "parked")
             and len(store.pending_transitions(db)) == 1
         )
         with store.transaction(db):
-            adapter.activate(db, new, {"fixture": True})
+            adapter.activate(db, new, {"mode": "test"})
             new.root = mail.Root(owner.root.lineage, 2, new.thread)
             terminal_settings.record(db, new.root, "thread", op["pin"]["settings"])
     assert refresh.inspect("flora")["phase"] == "activated"
@@ -913,7 +935,7 @@ def test_verified_graph_retry_never_resubmits(seat, owner, monkeypatch, after, e
     )
     adapter.drive(new)
     with seat.connect() as db, store.transaction(db):
-        adapter.activate(db, new, {"fixture": True})
+        adapter.activate(db, new, {"mode": "test"})
         new.root = mail.Root(owner.root.lineage, 2, new.thread)
         terminal_settings.record(db, new.root, "thread", op["pin"]["settings"])
     new.boundary = new.transport.turns[0]
@@ -959,3 +981,41 @@ def test_verified_graph_retry_never_resubmits(seat, owner, monkeypatch, after, e
         _claim(seat, 1, "stale")
     assert _claim(seat, 2, "once")["occurrence"] == 2
     assert _claim(seat, 2, "again") is None
+
+
+def test_defaults_during_refresh(seat, owner):
+    prior = reviewed(owner)
+    path = seat.repo / ".harness/team.toml"
+    path.write_text(
+        path.read_text().replace("[roots.engine]", '[roots.engine]\nmodel = "gpt-6.3-astra"')
+    )
+    assert refresh.inspect("flora", "confirm", prior["confirmation"])["phase"] == "confirmed"
+    with seat.connect() as db:
+        assert store.seats(db)[0]["spec"]["model"] == "gpt-6.2-sol"
+
+
+def test_readback_and_running_session_are_independent(seat, monkeypatch, capsys):
+    from harness import host
+
+    monkeypatch.chdir(seat.repo)
+    monkeypatch.setattr(host, "host_report", lambda: {"cli_version": "fixture"})
+    monkeypatch.setattr(
+        host,
+        "choices",
+        lambda report, worktree: {
+            "gpt-6.3-astra": {"efforts": ["xhigh"], "tiers": ["inherit"]},
+            "gpt-6-luna": {"efforts": ["medium"], "tiers": ["inherit"]},
+            "gpt-6.2-astra": {"efforts": ["high"], "tiers": ["inherit"]},
+        },
+    )
+    args = ["root", "settings", "engine", "--model", "gpt-6.3-astra", "--json"]
+    assert main(args) == 0
+    row = json.loads(capsys.readouterr().out)["settings"]
+    assert row["session"]["observed"]["thread"]["model"] == "gpt-6.2-sol"
+    assert main([*args, "--apply", row["preview"]]) == 0
+    saved = json.loads(capsys.readouterr().out)["settings"]
+    assert saved["session"] == row["session"] and saved["effective"]["model"] == "gpt-6.3-astra"
+    assert main(["lineage", "history", "engine", "--json"]) == 0
+    history = json.loads(capsys.readouterr().out)
+    assert history["lineages"][0]["generations"][0]["owner"] == "original"
+    assert history["retained_seat_usage"] is not None

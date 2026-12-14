@@ -9,6 +9,9 @@ from .install import InstallConflict
 
 
 def register(commands, roles, roots, output_flag):
+    from . import root_settings
+
+    root_settings.register(roots, output_flag)
     branch = roots.add_parser("branch", help="fork a managed root at a completed turn")
     branch.add_argument("name", help="source seat")
     branch.add_argument("--as", dest="destination", required=True, help="new seat name")
@@ -64,7 +67,7 @@ def register(commands, roles, roots, output_flag):
         if action == "unset":
             seat.add_argument(
                 "fields",
-                choices=["provider", "model", "effort", "worktree", "max_children"],
+                choices=["provider", "model", "effort", "service_tier", "worktree", "max_children"],
                 nargs="+",
             )
         else:
@@ -151,6 +154,10 @@ def run(repo, args, *, native=None):
                 raise ValueError("Choose a configured root role.")
             return {"result": role["slots"]}
     if args.command == "root":
+        if args.action == "settings":
+            from . import root_settings
+
+            return root_settings.run(repo, args)
         if args.action == "branch":
             from .forks import branch
 

@@ -27,7 +27,7 @@ count = 1
 
 [roles.integrator]
 kind = "root"
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 effort = "high"
 instructions = "roles/integrator.md"
 peer_mail_handlers = ["relay", "reviewer"]

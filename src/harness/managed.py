@@ -1290,6 +1290,8 @@ def _run_session(
         restore_settings = settings
         thread_choice = replacement["pin"]["settings"] if replacement else prefs.get("thread", {})
         tier = thread_choice.get("serviceTier")
+        if not previous and not resume_id and "serviceTier" not in thread_choice:
+            tier = spec.get("service_tier")
         substitute = spec.get("_substitute")
         if substitute:
             if not previous or prefs.get("limitation", {}).get("state") != "unavailable":
@@ -1462,7 +1464,7 @@ def _run_session(
             if previous and transport.wake_options:
                 # A READY proof cannot be carried across a private writer restart.
                 transport.wake_options = {wake.OVERRIDE: False}
-        if replacement:
+        if replacement or (not resume_id and tier is not None):
             terminal_settings.verify_available(transport, settings, tier)
         if previous:
             try:

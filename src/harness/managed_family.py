@@ -55,23 +55,68 @@ def _archive_list(box, parent):
     return {r["id"]: r for r in rows}
 
 
-def _observe(box, item, *, ready=False):
+def _handoff(turn):
+    """Bind the actual final answer, never an earlier progress message."""
+    items = turn["items"]
+    replies = [
+        i for i in items if i.get("type") == "agentMessage" and i.get("phase") != "commentary"
+    ]
+    check(
+        len(replies) == 1
+        and replies[0] is items[-1]
+        and replies[0].get("phase") in (None, "final_answer")
+        and isinstance(replies[0].get("text"), str)
+        and replies[0]["text"].strip(),
+        "Require a single unambiguous final task handoff.",
+    )
+    return store.fingerprint(replies[0]["text"])
+
+
+def _check_completions(db, root, item, turns):
+    # A busy optional child has one new turn awaiting completion. Its earlier
+    # results still belong to the original assignments, in ledger order.
+    completed = turns[1:-1] if item["phase"] == "busy" else turns[1:]
+    receipts = [
+        event
+        for (detail,) in db.execute(
+            "SELECT detail FROM events WHERE kind='family-task' AND lineage=? AND epoch=? ORDER BY seq",
+            (root.lineage, root.epoch),
+        )
+        if (event := json.loads(detail))["intent"] == item["intent"]
+        and event["phase"] == "completed"
+    ]
+    check(
+        len(receipts) == len(completed)
+        and all(
+            receipt["parent"] == item["parent"]
+            and receipt["child"] == item["child"]
+            and receipt["last"] == turn["id"]
+            and receipt["handoff"] == _handoff(turn)
+            for receipt, turn in zip(receipts, completed, strict=True)
+        )
+        and (not receipts or item.get("handoff") == receipts[-1]["handoff"]),
+        "Task history no longer matches the original completion receipts.",
+    )
+
+
+def _observe(box, db, item, *, ready=False):
     n = box.transport
     root = item["parent"]
     child = item["child"]
     spec = box.spec
     slot = spec["slots"][item["slot"]]
     view = boot.history(n, child)
+    observed_state = view["status"]["type"]
     check(
-        view.get("parentThreadId") == root
-        and view.get("agentRole") == family.profile(spec)
+        view.get("parentThreadId") == root == box.thread
+        and view.get("agentRole") == item["agent_type"] == family.profile(spec)
         and view.get("cwd") == str(box.worktree)
-        and view["status"]["type"] in {"idle", "notLoaded"}
+        and observed_state in {"idle", "notLoaded"}
         and not boot.children(n, child)
         and not _archive_list(box, child),
         "Verify the original idle, childless task and profile.",
     )
-    if view["status"]["type"] == "idle":
+    if observed_state == "idle":
         page = n._request("thread/backgroundTerminals/list", {"threadId": child})
         check(
             page.get("data") == [] and not page.get("nextCursor"),
@@ -81,7 +126,14 @@ def _observe(box, item, *, ready=False):
     check(
         len(turns) == item["count"]
         and boot.message(turns[0], "READY")
-        and all(t["status"] == "completed" and t.get("id") for t in turns)
+        and all(
+            t["status"] == "completed"
+            and t.get("id")
+            and t.get("error") is None
+            and t.get("itemsView", "full") == "full"
+            and isinstance(t.get("items"), list)
+            for t in turns
+        )
         and len({t["id"] for t in turns}) == len(turns)
         and (ready or turns[0]["id"] == item["boot_turn"]),
         "Require exact original READY and one completed native turn per assignment.",
@@ -95,6 +147,7 @@ def _observe(box, item, *, ready=False):
         ro,
         task=True,
         expected_turn=turns[-1]["id"],
+        expected_items=turns[-1]["items"],
     )
     check(
         observed == ro or (observed == box.permissions and boot.task_scope(observed)),
@@ -120,16 +173,45 @@ def _observe(box, item, *, ready=False):
         check(
             last["id"] == item["last"], "Unrequested native follow-up. Reconcile the original task."
         )
+    _check_completions(db, box.root, item, turns)
+    check(child not in _archive_list(box, root), "Task already appears in the archived roster.")
+    direct = boot.children(n, root).get(child)
+    check(
+        direct
+        and direct.get("id") == child
+        and direct.get("parentThreadId") == root
+        and direct.get("agentRole") == item["agent_type"]
+        and direct.get("status", {}).get("type") == observed_state == view["status"]["type"],
+        "Require matching original task ownership, role and idle or unloaded state.",
+    )
     return last
+
+
+def _owner(box, db, root):
+    from . import lifecycle
+
+    check(
+        root == box.root
+        and root.thread == box.thread
+        and lifecycle.generation(db, root, "active")["endpoint"] == box.endpoint
+        and slots._spec(db, root).get("family") == box.spec["family"],
+        "The original parent, endpoint or family changed.",
+    )
 
 
 def verify_parked(box):
     with box.connect() as db:
+        _owner(box, db, box.root)
         items = family.records(db, box.root.lineage, box.root.epoch)
         ids = family.parked(db, box.root)
-    for item in items.values():
-        if item["phase"] == "parked":
-            _observe(box, item)
+        for item in items.values():
+            if item["phase"] == "parked":
+                _observe(box, db, item)
+        _owner(box, db, box.root)
+        check(
+            items == family.records(db, box.root.lineage, box.root.epoch),
+            "The task ledger changed during verification.",
+        )
     return ids
 
 
@@ -159,15 +241,10 @@ def _settled(db, root, child):
 
 
 def _checked(box, db, root, turn):
+    _owner(box, db, root)
     check(
-        slots._spec(db, root).get("family") == box.spec["family"]
-        and box.transport.admitted_turn(root.thread, turn)
-        and not getattr(box.transport, "refresh_frozen", False)
-        and db.execute(
-            "SELECT endpoint FROM generations WHERE lineage=? AND epoch=?",
-            (root.lineage, root.epoch),
-        ).fetchone()[0]
-        == box.endpoint,
+        box.transport.admitted_turn(root.thread, turn)
+        and not getattr(box.transport, "refresh_frozen", False),
         "The original parent, admission or policy changed.",
     )
     return family.records(db, root.lineage, root.epoch)
@@ -229,7 +306,7 @@ def _operate(box, root, params):
                 or policy["next_task"]
                 and len(items) == 1
                 and next(iter(items.values()))["phase"] == "archived",
-                "No remaining allowance. Prepare an owner refresh at a settled boundary.",
+                "No remaining allowance. Review prior reservations with the original parent.",
             )
             known = {
                 r[0]
@@ -296,7 +373,7 @@ def _operate(box, root, params):
                 spawn_item=matches[0].item,
                 spawn_turn=matches[0].turn,
             )
-            last = _observe(box, item, ready=True)
+            last = _observe(box, db, item, ready=True)
             slots.adopt(db, root, item["intent"], item, receipt=last["id"])
             return _event(db, root, item, "ready", boot_turn=last["id"], last=last["id"])
         child = item.get("child")
@@ -304,7 +381,7 @@ def _operate(box, root, params):
             child and phase in {"ready", "busy", "completed", "parked"},
             "Inspect the original native outcome. No further attempt.",
         )
-        last = _observe(box, item)
+        last = _observe(box, db, item)
         if op == "begin":
             check(
                 (phase == "ready" and task == item["tasks"][0])
@@ -315,6 +392,8 @@ def _operate(box, root, params):
                 ),
                 "Only a new, bounded optional task can reuse a parked child.",
             )
+            if phase == "parked":
+                _settled(db, root, child)
             return _event(
                 db,
                 root,
@@ -324,13 +403,8 @@ def _operate(box, root, params):
                 tasks=list(dict.fromkeys([*item["tasks"], task])),
             )
         if op == "complete":
-            replies = [
-                i["text"] for i in last["items"] if i["type"] == "agentMessage" and i.get("text")
-            ]
-            check(phase == "busy" and replies, "Require the final task handoff.")
-            return _event(
-                db, root, item, "completed", last=last["id"], handoff=store.fingerprint(replies[-1])
-            )
+            check(phase == "busy", "Require the final task handoff.")
+            return _event(db, root, item, "completed", last=last["id"], handoff=_handoff(last))
         _settled(db, root, child)
         if op == "park":
             check(
@@ -341,11 +415,7 @@ def _operate(box, root, params):
             )
             return _event(db, root, item, "parked", accepted=turn)
         check(
-            op == "archive"
-            and phase == "parked"
-            and policy["mode"] == "exceptional"
-            and child in boot.children(box.transport, root.thread)
-            and child not in _archive_list(box, root.thread),
+            op == "archive" and phase == "parked" and policy["mode"] == "exceptional",
             "Only the parent may archive its safely parked exceptional child.",
         )
         pending = _event(db, root, item, "archive-unknown", archive_turn=turn)
@@ -356,10 +426,13 @@ def _operate(box, root, params):
         with box.connect() as db, store.transaction(db):
             _event(db, root, pending, "archive-denied")
         raise store.UnresolvedEffect("Native archive refused. No retry.") from error
+    archived = _archive_list(box, root.thread).get(child, {})
     check(
         response == {}
         and child not in boot.children(box.transport, root.thread)
-        and _archive_list(box, root.thread).get(child, {}).get("agentRole") == item["agent_type"],
+        and archived.get("agentRole") == item["agent_type"]
+        and isinstance(archived.get("status"), dict)
+        and archived["status"].get("type") in {"idle", "notLoaded"},
         "Archive intent retained. Verify the original outcome without retry.",
     )
     with box.connect() as db, store.transaction(db):

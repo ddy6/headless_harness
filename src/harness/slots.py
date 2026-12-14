@@ -38,6 +38,20 @@ def request(db, root, name):
                 (root.lineage, root.epoch, name),
             )
         )
+        if policy := spec.get("family"):
+            from . import family
+
+            prior = family.reservations(db, root.lineage, root.epoch, name)
+            if (
+                name != policy["slot"]
+                or any(r["state"] not in {"ready", "archived", "closed"} for r in prior)
+                or db.execute(
+                    "SELECT 1 FROM effects WHERE lineage=? AND status='unknown'", (root.lineage,)
+                ).fetchone()
+                or len({r["ordinal"] for r in prior}) != len(prior)
+            ):
+                raise store.StateConflict("Reconcile the original family reservation first.")
+            occupied.update(r["ordinal"] for r in prior)
         ordinal = next((i for i in range(slot["count"]) if i not in occupied), None)
         if ordinal is None and spec.get("family", {}).get("next_task") and occupied == {0}:
             previous = db.execute(
@@ -45,7 +59,7 @@ def request(db, root, name):
               WHERE s.parent=? AND s.slot=? AND s.ordinal=0 AND s.state='archived'""",
                 (root.thread, name),
             ).fetchone()
-            if previous:
+            if previous and len(prior) == 1:
                 ordinal = 1
         if ordinal is None:
             raise store.StateConflict("All capacity in this slot is occupied or unresolved.")
@@ -150,7 +164,7 @@ def close(db, root, intent, *, child, receipt, verified_absent):
     with store.transaction(db):
         row, _ = _reservation(db, root, intent)
         if (
-            row["state"] == "closed"
+            row["state"] in {"closed", "inherited", "archived"}
             or verified_absent is not True
             or not receipt
             or row["child"] != child

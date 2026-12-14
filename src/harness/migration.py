@@ -162,13 +162,16 @@ def _target(db, repo, proof):
     from . import domains, family, repository_access
 
     seat = proof["identity"]["alias"]
-    manifest = config.compile_portable(
-        config.read_config(repo.worktree / ".harness"), project=repo.worktree
-    )[0]
+    files = config.read_config(repo.worktree / ".harness")
+    manifest = config.compile_portable(files, project=repo.worktree)[0]
+    # Retain older full-manifest seals. New packets bind the authority
+    # separately so a supported root preference cannot transfer a grant.
+    old = latest(db, seat)
+    legacy = old and old["phase"] != "withdrawn" and not old.get("authority_pin")
     return dict(
         binding=proof["id"],
         identity=proof["identity"],
-        configuration=manifest["digest"],
+        configuration=manifest["digest"] if legacy else family.authority(files),
         family=family.selected(db, seat),
         access=repository_access.selected(db, repo.worktree, seat),
         domains=domains.desired(db),
@@ -310,6 +313,7 @@ def inspect(name, path=None, action=None, ticket=None):
                     ticket=store.new_id(),
                     handoff=data,
                     file=str(path_abs),
+                    authority_pin=old.get("authority_pin", False),
                     supersedes=dict(ticket=old["ticket"], review=old["review"]),
                 )
                 store.event(db, EVENT, None, None, record)
@@ -337,6 +341,7 @@ def inspect(name, path=None, action=None, ticket=None):
                 record = dict(
                     seat=seat,
                     phase="prepared",
+                    authority_pin=True,
                     review=review,
                     handoff=data,
                     ticket=store.new_id(),

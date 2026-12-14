@@ -144,6 +144,7 @@ def test_template_and_roles_use_the_same_exact_pins_with_an_injected_catalog(rep
     models = {
         "gpt-6.2-sol": ["xhigh"],
         "gpt-6.2-astra": ["high"],
+        "gpt-6.3-astra": ["high"],
         "gpt-6-luna": ["medium"],
         "custom-relay": ["medium"],
     }

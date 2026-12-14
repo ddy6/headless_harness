@@ -44,7 +44,7 @@ def test_preset_compiles_declared_roles_routes_and_child_capacity(preset):
     )
     assert (review["role"], review["model"], review["effort"]) == (
         "integrator",
-        "gpt-6.2-astra",
+        "gpt-6.3-astra",
         "high",
     )
     assert engine["peer_mail_handlers"] == ["reviewer"]
@@ -64,14 +64,14 @@ def test_preset_compiles_declared_roles_routes_and_child_capacity(preset):
     }
     assert compiled["catalog_source"] == "bundled-fixture"
     assert compiled["defaults"]["wake"] == "auto"
-    assert compiled["digest"] == "0be52230d2917d99ba87400b0640901fbc2130018bc74aa6e89fa9c58fff1776"
+    assert compiled["digest"] == "2239530a41cbf7013484d677359ad4163856abbd58e55a1370877278bc5ee1fb"
     assert (
         engine["role_revision"]
         == "9a50a034b66322c032c8c5f9281933cb9111e9148d2f80b6789888f536cc0f8b"
     )
     assert (
         review["role_revision"]
-        == "d09c84c84d9829f2386f381b8954113d001c077f76ff26ecce6d60ca8df74a10"
+        == "72d218a27575f07c72df7ab2dbcafbf7e238884f352a922071f0ecc2f5091e7b"
     )
     assert config.seat_provider(preset, "engine") == ("codex", "legacy-default")
     assert "provider" not in engine and "provider" not in review
@@ -248,6 +248,7 @@ def test_injected_catalog_controls_models_and_capacity(preset):
         "gpt-6-luna": ["medium"],
         "gpt-6.1-terra": ["medium"],
         "gpt-6.2-astra": ["high"],
+        "gpt-6.3-astra": ["high"],
         "custom-native-model": ["xhigh"],
     }
     overrides = {"engine": {"model": "custom-native-model"}}

@@ -135,7 +135,7 @@ def test_one_seat_status_reports_only_requested_scope(project, monkeypatch, caps
     assert set(seat["startup_slots"]) == {"reviewer", "relay"}
     assert main(["status", "review"]) == 0
     output = capsys.readouterr().out
-    assert "gpt-6.2-astra" in output and "high (configuration)" in output
+    assert "gpt-6.3-astra" in output and "high (configuration)" in output
     assert "relay (communicator): unverified (0/1 recorded)" in output
     assert main(["status", "unknown", "--json"]) == 2
     assert json.loads(capsys.readouterr().out)["category"] == "validation"
