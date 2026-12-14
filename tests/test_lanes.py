@@ -359,7 +359,8 @@ def test_progress_and_receipt(fleet, tmp_path, monkeypatch):
     key = f.command("service-grant", p)["scopes"][0]["grant"]
     calls = []
 
-    def submit(g, args):
+    def submit(g, args, check):
+        check()
         calls.append(args["id"])
         if args["id"] == "two":
             raise OSError()

@@ -36,7 +36,7 @@ class Port:
         return window.release(result, handoff)
 
     def _managed(self, box, root, request, participant, window):
-        from . import mail, peer_links
+        from . import mail, peer_links, service_scope
         from .managed_delegation import binding
 
         pin = self.binding
@@ -52,6 +52,11 @@ class Port:
         with box.connect() as db, store.transaction(db):
             peer_links.verify_actor(db, actor)
             require(not mail.notice_blocked(db, root), "Inspect the original handle first.")
+            require(isinstance(request, dict), "Require one bridge request.")
+            if request.get("op") == "notify":
+                require(
+                    not service_scope.binding(db, root.lineage), "Use the enrolled service ledger."
+                )
             if participant is not None:
                 role = box.spec.get("managed_startup_roles", {}).get("copilot")
                 require(
@@ -132,7 +137,7 @@ def options(parser, op):
         for name in ("status", "pickup", "ack"):
             read.add_argument("--" + name, metavar="ID")
     if op == "notify":
-        parser.add_argument("--kind", choices=sorted(NOTICE))
+        parser.add_argument("--kind", choices=sorted(NOTICE | {"complete"}))
 
 
 def dispatch(args):

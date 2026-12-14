@@ -1,6 +1,7 @@
 """Private fixture adapters. No ambient shell, cloud profile or notification target."""
 
 import json
+import math
 import os
 import re
 import socket
@@ -9,7 +10,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import batches, graph, lanes, mail, store
+from . import batches, graph, lanes, mail, service_scope, store
 from .lanes import digest, exact, require, token
 
 
@@ -29,9 +30,13 @@ def _socket(value):
 
 
 def _target(g):
+    require(g.get("protocol") == 2, "Keep older service writers fenced.")
+    g = {k: v for k, v in g.items() if k not in ("protocol", "custody")}
     kind = g["kind"]
     fields = "seat expiry kind"
-    require(type(g["expiry"]) is int and time.time() < g["expiry"], "Service scope expired.")
+    require(
+        type(g["expiry"]) is int and time.time() < g["expiry"] < 2**63, "Service scope expired."
+    )
     if kind == "object":
         exact(g, fields + " profile path sha256")
         token(g["profile"])
@@ -105,12 +110,15 @@ def _status(db, proof, owner):
                 )
             )
     result = dict(scopes=scopes, events=history(db, owner))
+    if owner is not None and (summary := service_scope.inventory(db, owner["lineage"])):
+        result["ledger"] = summary
     if owner is not None:
         result.update(
             team=proof["name"],
             deployment=proof["identity"]["deployment"],
             seat=proof["identity"]["alias"],
             generation=proof["generation"],
+            owner_pin=digest(owner),
         )
     return dict(coordination=result, message=store.encoded(result))
 
@@ -129,13 +137,25 @@ def operator(db, args, *, proof=None):
             """CREATE TABLE IF NOT EXISTS service_events(id TEXT PRIMARY KEY,scope TEXT,lineage TEXT,epoch INTEGER,actor TEXT,kind TEXT,category TEXT,created REAL,request TEXT,state TEXT,receipt TEXT)"""
         )
         if args.action == "service-grant":
-            g = json.loads(batches._private(str(Path(args.file).absolute())))
-            exact(g, "kind seat expiry", "profile path sha256 socket port identity known_hosts")
+            started = time.time()
+            g = service_scope.private_json(str(Path(args.file).absolute()))
+            exact(
+                g,
+                "kind seat expiry",
+                "profile path sha256 socket port identity known_hosts custody",
+            )
+            g["protocol"] = 2
             seat = token(g["seat"])
             if proof is not None:
                 require(seat == proof["identity"]["alias"], "Use the selected service seat.")
             pin = owner or lanes._pin(db, seat)
-            body = dict(grant=g, target=_target(g), owner=pin)
+            try:
+                body = dict(grant=g, target=_target(g), owner=pin)
+            except (OSError, TypeError):
+                raise store.StateConflict("Verify private service destination.") from None
+            service_scope.validate(db, pin, g, body["target"], now=time.time())
+            service_scope.allowance(db, g, digest(body))
+            require(started <= time.time() < g["expiry"], "Service scope expired.")
             db.execute(
                 "INSERT OR IGNORE INTO service_grants(id,body) VALUES(?,?)",
                 (digest(body), store.encoded(body)),
@@ -173,13 +193,17 @@ def operator(db, args, *, proof=None):
                 ).rowcount,
                 "Review service acceptance first.",
             )
-        return _status(db, proof, owner)
+        result = _status(db, proof, owner)
+        if args.action == "service-grant":
+            require(started <= time.time() < g["expiry"], "Service scope expired.")
+        return result
 
 
-def _invoke(g, args):
+def _invoke(g, args, check):
     if g["kind"] == "object":
-        return dict(profile=g["profile"], sha256=_target(g))
+        return dict(sha256=_target(g))
     if g["kind"] == "ssh-status":
+        check()
         result = subprocess.run(
             [
                 "/usr/bin/ssh",
@@ -215,87 +239,145 @@ def _invoke(g, args):
         return dict(reachable=True)
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(3)
+        check()
         client.connect(g["socket"])
-        payload = {k: v for k, v in args.items() if k != "grant"}
-        client.sendall(store.encoded(payload).encode() + b"\n")
+        payload = {k: v for k, v in args.items() if k not in ("grant", "alias")}
+        frame = store.encoded(payload).encode() + b"\n"
+        check()
+        client.sendall(frame)
         with client.makefile("rb") as stream:
-            response = json.loads(stream.readline(1025))
+            from .migration import _unique
+
+            line = stream.readline(1025)
+            require(len(line) <= 1024 and line.endswith(b"\n"), "Incomplete service receipt.")
+            response = json.loads(line, object_pairs_hook=_unique)
         require(response == dict(accepted=args["id"]), "Missing service acceptance.")
         return response
 
 
-def operate(db, actor, args):
-    exact(args, "op id grant kind", "category text")
+def operate(db, actor, args, *, require_enrollment=False):
+    """Hold the deployment writer through reservation, dispatch and receipt."""
+    exact(args, "op id grant kind", "category text alias")
+    args = dict(args)
     key = token(args["id"])
+    grant = token(args["grant"])
     require(
-        db.execute("SELECT 1 FROM sqlite_master WHERE name='service_grants'").fetchone(),
+        args["op"] == "service"
+        and db.execute("SELECT 1 FROM sqlite_master WHERE name='service_grants'").fetchone(),
         "No service grant.",
     )
     row = db.execute(
-        "SELECT body FROM service_grants WHERE id=? AND revoked=0", (args["grant"],)
+        "SELECT body FROM service_grants WHERE id=? AND revoked=0", (grant,)
     ).fetchone()
     require(row, "Unknown or revoked service.")
     body = json.loads(row[0])
     g = body["grant"]
+    owner = body["owner"]
+    require(not require_enrollment or "custody" in g, "Use the enrolled service ledger.")
     require(
-        digest(body) == args["grant"]
+        digest(body) == grant
         and g["kind"] == args["kind"]
-        and body["owner"] == lanes._pin(db, g["seat"])
-        and actor.epoch == body["owner"]["epoch"]
-        and actor.thread == body["owner"]["thread"]
-        and actor.lineage == body["owner"]["lineage"]
-        and not mail.notice_blocked(db, actor),
-        "Check original service owner and job state.",
+        and (actor.lineage, actor.epoch, actor.thread)
+        == (owner["lineage"], owner["epoch"], owner["thread"]),
+        "Use the original service owner.",
     )
-    category = args.get("category")
     if g["kind"] == "notify":
+        args["category"] = service_scope.category(args.get("category"))
         text = args.get("text")
         require(
-            category in ("progress", "decision", "stopped", "completion")
-            and isinstance(text, str)
-            and 0 < len(text) <= 400
-            and text.isprintable(),
-            "Choose a notification category and at most 400 printable characters.",
+            isinstance(text, str) and text.strip() and len(text) <= 400 and text.isprintable(),
+            "Use up to 400 printable characters.",
         )
     else:
-        exact(args, "op id grant kind")
-    require(_target(g) == body["target"], "Service destination changed.")
+        exact(args, "op id grant kind", "alias")
+
+    last = time.time()
+
+    def clock():
+        nonlocal last
+        now = time.time()
+        require(
+            math.isfinite(now) and last <= now < g["expiry"], "Expired service or clock reversal."
+        )
+        last = now
+        return now
+
+    def check():
+        try:
+            require(_target(g) == body["target"], "Service destination changed.")
+            service_scope.validate(db, owner, g, body["target"], now=clock(), grant=grant)
+        except OSError:
+            raise store.StateConflict("Private service unavailable.") from None
+        from .peer_links import verify_actor
+
+        verify_actor(db, actor)
+        require(
+            lanes._pin(db, g["seat"]) == owner
+            and not mail.notice_blocked(db, actor)
+            and db.execute(
+                "SELECT 1 FROM service_grants WHERE id=? AND body=? AND revoked=0", (grant, row[0])
+            ).fetchone(),
+            "Check original service owner, authorization and job state.",
+        )
+        return clock()
+
     with store.transaction(db):
+        now = check()
         require(
             not db.execute("SELECT 1 FROM service_events WHERE id=?", (key,)).fetchone(),
             "Event already spent.",
         )
-        if category == "progress":
+        previous = db.execute(
+            "SELECT MAX(created) FROM service_events WHERE lineage=?", (actor.lineage,)
+        ).fetchone()[0]
+        require(previous is None or previous <= now, "Review the service clock.")
+        if args.get("category") == "progress":
             require(
                 not db.execute(
-                    "SELECT 1 FROM service_events WHERE lineage=? AND category='progress' AND created>?",
-                    (actor.lineage, time.time() - 900),
+                    """SELECT 1 FROM service_events WHERE lineage=?
+                    AND category='progress' AND created>?""",
+                    (actor.lineage, now - 900),
                 ).fetchone(),
                 "Progress cooldown active.",
             )
+        service_scope.reserve(db, owner, g, args, now)
         db.execute(
-            "INSERT INTO service_events VALUES(?,?,?,?,?,?,?,?,?,'unknown',NULL)",
+            """INSERT INTO service_events VALUES(?,?,?,?,?,?,?,?,?,'unknown',NULL)""",
             (
                 key,
-                args["grant"],
+                grant,
                 actor.lineage,
                 actor.epoch,
                 actor.thread,
                 g["kind"],
-                category,
-                time.time(),
+                args.get("category"),
+                now,
                 digest(args),
             ),
         )
+        clock()
     try:
-        require(_target(g) == body["target"], "Destination changed.")
-        receipt = _invoke(g, args)
-    except (ValueError, OSError, subprocess.SubprocessError):
+        check()
+        receipt = _invoke(g, args, check)
+        expected = {"object": dict(sha256=g.get("sha256")), "ssh-status": dict(reachable=True)}.get(
+            g["kind"], dict(accepted=key)
+        )
+        require(store.encoded(receipt) == store.encoded(expected), "Missing service acceptance.")
+        with store.transaction(db):
+            check()
+            require(
+                db.execute(
+                    """UPDATE service_events SET state='accepted',receipt=?
+                    WHERE id=? AND scope=? AND state='unknown' AND request=?""",
+                    (store.encoded(expected), key, grant, digest(args)),
+                ).rowcount
+                == 1,
+                "Check original attempt.",
+            )
+            clock()
+        clock()
+    except Exception:
         raise store.UnresolvedEffect(
             "Inspect the original service event. Never resubmit."
         ) from None
-    db.execute(
-        "UPDATE service_events SET state='accepted',receipt=? WHERE id=?",
-        (store.encoded(receipt), key),
-    )
-    return dict(id=key, state="accepted", receipt=receipt)
+    return dict(id=key, state="accepted", receipt=expected)

@@ -240,10 +240,10 @@ def register_session(db, root: Root, job_id: str, handle: str | int) -> dict:
                 raise store.StateConflict("The job ID already binds different work")
             return _summary(row)
         if db.execute(
-            "SELECT 1 FROM jobs WHERE owner=? AND session_handle=? AND state='running'",
+            "SELECT 1 FROM jobs WHERE owner=? AND session_handle=?",
             (root.thread, handle),
         ).fetchone():
-            raise store.StateConflict("The live handle already has a stable job ID")
+            raise store.StateConflict("The original handle already has a stable job ID")
         _create(db, root, job_id, JobMode.SESSION_LOCAL, handle=handle, state=JobState.RUNNING)
         return _summary(_find(db, job_id))
 
@@ -616,7 +616,7 @@ def transfer_jobs(db, lineage, from_epoch, to_epoch, proofs: Mapping[str, LeaseP
     """Transfer safe outstanding work inside the caller's activation transaction."""
     if not db.in_transaction:
         raise store.StateConflict("Job lease transfer requires the activation transaction")
-    if to_epoch != from_epoch + 1:
+    if type(from_epoch) is not int or type(to_epoch) is not int or to_epoch != from_epoch + 1:
         raise store.StateConflict("Job lease transfer requires the exact successor epoch")
     generations = db.execute(
         "SELECT epoch,native_thread FROM generations WHERE lineage=? AND epoch IN (?,?)",
@@ -642,6 +642,8 @@ def transfer_jobs(db, lineage, from_epoch, to_epoch, proofs: Mapping[str, LeaseP
             proof = proofs.get(row["id"])
             if (
                 not isinstance(proof, LeaseProof)
+                or type(proof.from_epoch) is not int
+                or type(proof.to_epoch) is not int
                 or not _reference(proof.receipt_id)
                 or (
                     proof.job_id,

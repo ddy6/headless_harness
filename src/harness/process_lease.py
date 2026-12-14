@@ -38,7 +38,7 @@ def _channel(grant):
         len(key) == 32 and hashlib.sha256(key).hexdigest() == grant["key_digest"],
         "The controller credential changed.",
     )
-    return key, [info.st_dev, info.st_ino]
+    return key, [info.st_dev, info.st_ino, info.st_ctime_ns]
 
 
 def configure(name, path, confirm):
@@ -128,18 +128,28 @@ class Controller:
     def request(self, op, job, epoch):
         g = self.g
         require(
-            job == g["job"]
+            type(epoch) is int
+            and job == g["job"]
             and epoch in (g["epoch"], g["epoch"] + 1)
             and op in ("inspect", "fence")
             and (op == "inspect" or epoch == g["epoch"]),
             "Out of scope lease operation.",
         )
         try:
-            key, node = _channel(g)
-            require(
-                self.pin["node"] == node and time.time() < g["expiry"],
-                "Controller grant changed or expired.",
-            )
+            last = time.time()
+
+            def check():
+                nonlocal last
+                key, node = _channel(g)
+                now = time.time()
+                require(
+                    self.pin["node"] == node and last <= now < g["expiry"],
+                    "Controller grant changed or expired.",
+                )
+                last = now
+                return key
+
+            key = check()
             req = dict(
                 operation=op,
                 nonce=secrets.token_hex(24),
@@ -155,12 +165,19 @@ class Controller:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                 client.settimeout(3)
                 client.connect(g["endpoint"])
-                require(time.time() < g["expiry"], "Controller grant expired.")
-                client.sendall(
-                    store.encoded(dict(request=req, mac=sign("request", req))).encode() + b"\n"
-                )
+                frame = store.encoded(dict(request=req, mac=sign("request", req))).encode() + b"\n"
+                check()
+                client.sendall(frame)
                 with client.makefile("rb") as stream:
-                    data = json.loads(stream.readline(8193))
+                    from .migration import _unique
+
+                    line = stream.readline(8193)
+                    require(
+                        len(line) <= 8192 and line.endswith(b"\n"),
+                        "Incomplete controller response.",
+                    )
+                    data = json.loads(line, object_pairs_hook=_unique)
+            check()
             exact(data, "response mac")
             response = data["response"]
             require(
@@ -173,7 +190,7 @@ class Controller:
             require(
                 type(response["epoch"]) is int
                 and response["epoch"] == epoch + (op == "fence")
-                and response["process"] == g["process"]
+                and store.encoded(response["process"]) == store.encoded(g["process"])
                 and response["checkpoint"] == g["checkpoint"]
                 and isinstance(response["receipt"], str)
                 and DIGEST.fullmatch(response["receipt"]),
@@ -188,8 +205,9 @@ class Controller:
                 ),
                 "Controller did not verify job state.",
             )
+            check()
             return response
-        except (ValueError, TypeError, KeyError, OSError, OverflowError) as error:
+        except (ValueError, TypeError, KeyError, OSError, OverflowError, RecursionError) as error:
             raise store.UnresolvedEffect(
                 "Inspect the original controller and lease. Do not replay a fence."
             ) from error
@@ -206,7 +224,10 @@ class Controller:
         )
 
     def fence(self, job_id, *, previous, next_epoch):
-        require(next_epoch == previous + 1, "Only the immediate successor can receive this job.")
+        require(
+            type(next_epoch) is int and next_epoch == previous + 1,
+            "Only the immediate successor can receive this job.",
+        )
         row = self.request("fence", job_id, previous)
         return jobs.LeaseProof(
             job_id, self.controller_id, previous, next_epoch, self.process, row["receipt"]
@@ -224,7 +245,7 @@ def operate(box, actor, request):
             and controller.g["job"] == key
             and controller.g["deployment"] == box.deployment.id
             and isinstance(box.controllers.get(controller.controller_id), Controller)
-            and box.controllers[controller.controller_id].pin == controller.pin,
+            and digest(box.controllers[controller.controller_id].pin) == digest(controller.pin),
             "Reconnect the exact owner with the approved controller.",
         )
         if request["op"] == "process-register":
@@ -253,4 +274,10 @@ def operate(box, actor, request):
                 )
             return jobs._summary(jobs._find(db, key))
         require(request["op"] == "process-status", "Use process-register or process-status.")
+        row = jobs._owned(db, actor, key)
+        require(
+            row["request_digest"] == digest(controller.pin)
+            and row["grant_digest"] == controller.g["grant"],
+            "Keep the original controller and process grant.",
+        )
     return jobs.status(box.connect, actor, key, controller=controller)

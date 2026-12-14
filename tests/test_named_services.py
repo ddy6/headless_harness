@@ -31,11 +31,12 @@ def test_named_services(env, tmp_path, monkeypatch, independent):
     monkeypatch.setattr(services, "_socket", lambda path: [1, 2, 3])
     invoke = services._invoke
 
-    def submit(g, args):
+    def submit(g, args, check):
+        check()
         calls.append(args["id"])
         if g["kind"] == "notify":
             return dict(accepted=args["id"])
-        return invoke(g, args)
+        return invoke(g, args, check)
 
     monkeypatch.setattr(services, "_invoke", submit)
 

@@ -37,7 +37,7 @@ def inventory(db, lineage):
                 (job["id"],),
             )
         ]
-    return dict(
+    result = dict(
         children=children,
         jobs=jobs,
         capacity=rows("child_slots", "id,epoch,parent,slot,ordinal,state,child,receipt"),
@@ -47,6 +47,13 @@ def inventory(db, lineage):
             "id,epoch,parent,original_child,owner,clock,deadline,expires,phase,checked,pushed,disposition,transfer_target",
         ),
     )
+
+    from . import service_scope
+
+    services = service_scope.inventory(db, lineage)
+    if services:
+        result["service_ledger"] = services
+    return result
 
 
 def report(db, alias):

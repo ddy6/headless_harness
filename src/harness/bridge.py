@@ -232,6 +232,9 @@ class Bridge:
         exact(req, "op id to kind body expires", "reply_to confirm")
         key = token(req["id"])
         kind = token(req["kind"])
+        if op == "notify" and kind == "complete":
+            kind = "completion"
+            req = dict(req, kind=kind)
         body = req["body"]
         require(
             isinstance(body, str)
@@ -257,6 +260,7 @@ class Bridge:
                     or op == "notify"
                     and kind in NOTICE
                     and len(body) <= 400
+                    and body.isprintable()
                 ),
                 "Invalid original resume or human notification.",
             )

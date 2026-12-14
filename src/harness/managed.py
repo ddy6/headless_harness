@@ -779,6 +779,16 @@ class ManagedMailbox:
                     from . import process_lease
 
                     return process_lease.operate(self, context[1], request)
+                if (
+                    isinstance(request, dict)
+                    and request.get("op") == "service"
+                    and getattr(self, "bridge_port", None)
+                ):
+                    from . import peer_links, services
+
+                    with self.connect() as db:
+                        peer_links.verify_actor(db, context[1])
+                        return services.operate(db, context[1], request, require_enrollment=True)
                 if getattr(self, "bridge_port", None) and self.bridge_port.binding.sidecar:
                     raise store.StateConflict("Independent sidecars do not join lane coordination.")
                 if isinstance(request, dict) and request.get("op") == "delegate":
