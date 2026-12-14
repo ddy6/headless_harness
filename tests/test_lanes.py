@@ -803,3 +803,90 @@ def test_explicit_repeat_requires_fresh_original_running_poll(producer):
     with pytest.raises(store.StateConflict):
         p.prepare(600)
     assert p.calls == ["check", "send"] * 5
+
+
+@pytest.mark.parametrize("decision", ["revise", "human"])
+def test_blocker_never_accepts_source_or_stops_independent_lane(fleet, decision):
+    f = fleet
+    edit(f, "pine", "start")
+    with pytest.raises(ValueError):
+        run(f, "elm", "block", id="spoof", lane="pine", occurrence=1, evidence="blocked")
+    with ThreadPoolExecutor(2) as pool:
+        other = pool.submit(edit, f, "fir", "start")
+        row = edit(f, "pine", "block", evidence="needs operator")
+        assert other.result()["phase"] == "working"
+    req = row["request"]
+    assert row["phase"] == "blocked" and "patch" not in row
+    with pytest.raises(ValueError):
+        decide(f, req)
+    with pytest.raises(ValueError):
+        edit(f, "pine", "handoff")
+    with store.connect(f.dep.directory, f.dep.id) as db:
+        for name in ("pine", "elm"):
+            with pytest.raises(ValueError):
+                lanes.refresh_guard(db, f.actors[name].lineage)
+        assert mail._message(db, req)["status"] == "pending"
+    kw = dict(evidence="verified", patch="b" * 64)
+    edit(f, "fir", "finish", **kw)
+    edit(f, "fir", "accept", **kw)
+    own = edit(f, "fir", "handoff")["request"]
+    a = run(
+        f,
+        "elm",
+        "pass",
+        id="passA",
+        decisions={"fir": dict(request=own, decision="accept", evidence="ok")},
+    )
+    assert a["next"] == ["oak", "fir", "pine"]
+    pending = f.command("status")
+    assert pending["lanes"]["pine"]["request"] == req and set(pending["accepted"]) == {"c"}
+    args = dict(
+        id="passB",
+        decisions={"pine": dict(request=req, decision=decision, evidence="resolve scope")},
+    )
+    b = run(f, "elm", "pass", **args)
+    assert b == run(f, "elm", "pass", **args) and b["visited"] == a["next"]
+    status = f.command("status")
+    p = status["lanes"]["pine"]
+    assert p["occurrence"] == 2 and p["node"] == "a" and status["lanes"]["oak"]["missing"] == ["a"]
+    assert p["phase"] == ("queued" if decision == "revise" else "human")
+    with store.connect(f.dep.directory, f.dep.id) as db:
+        result = mail._message(db, p["reply"])
+        assert result["reply_to"] == req and result["recipient"] == f.actors["pine"].lineage
+        assert (
+            db.execute("select count(*) from messages where reply_to=?", (req,)).fetchone()[0] == 1
+        )
+    with pytest.raises(ValueError):
+        run(f, "elm", "pass", **{**args, "id": "later"})
+    with pytest.raises(ValueError):
+        edit(f, "oak", "start")
+
+
+def test_blocker_continuation_requires_current_receipt_and_producer(producer):
+    p = producer
+    st = lanes.load(p.db)
+    msg = mail.publish(
+        p.db,
+        None,
+        p.root,
+        to="generation:review",
+        kind="lane-request",
+        body="bounded",
+        message_id="question",
+        _inside=True,
+    )
+    st["cursors"]["engine"].update(phase="blocked", request=msg["id"])
+    lanes.save(p.db, st)
+    p.close(p.prepare(120))
+    p.db.execute("UPDATE messages SET status='acked' WHERE id='question'")
+    with pytest.raises(store.StateConflict):
+        p.prepare(300)
+    assert p.calls == ["check", "send"]
+
+
+def test_sidecar_cannot_join_pass(fleet):
+    from dataclasses import replace
+
+    f = fleet
+    with store.connect(f.dep.directory, f.dep.id) as db, pytest.raises(store.StateConflict):
+        lanes.review(db, replace(f.repo["fir"], partition="separate"), f.plan)

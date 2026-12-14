@@ -9,6 +9,7 @@ import sqlite3
 import stat
 import time
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from uuid import uuid4
 
@@ -96,15 +97,36 @@ def private_dir(directory: Path) -> None:
         raise StateConflict("Deployment state requires an owner-only directory.")
 
 
+_rollback_actions = ContextVar("rollback_actions", default=None)
+
+
+def on_rollback(db, action, *args):
+    """Tie a file reservation to the enclosing ledger write, including batched mail."""
+    current = _rollback_actions.get()
+    if current is None or current[0] is not db or not db.in_transaction:
+        raise StateConflict("File publication requires the original ledger transaction.")
+    current[1].append((action, args))
+
+
 @contextmanager
 def transaction(db: sqlite3.Connection):
     db.execute("BEGIN IMMEDIATE")
+    actions = []
+    token = _rollback_actions.set((db, actions))
     try:
         yield
         db.commit()
     except BaseException:
+        # A lost commit response can leave a durable record. Only undo files
+        # after a known rollback, still under the deployment writer lock.
+        active = db.in_transaction
         db.rollback()
+        if active:
+            for action, args in reversed(actions):
+                action(*args)
         raise
+    finally:
+        _rollback_actions.reset(token)
 
 
 def event(db, kind: str, lineage: str | None, epoch: int | None, detail: dict) -> None:

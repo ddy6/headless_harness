@@ -6,6 +6,7 @@ import math
 import os
 import re
 import time
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -23,6 +24,43 @@ class Root:
     lineage: str
     epoch: int
     thread: str
+
+
+class MailWindow:
+    """One local operation, bounded by the earliest applicable envelope expiry."""
+
+    def __init__(self, now=None):
+        self.fixed = now
+        self.last = time.time() if now is None else now
+        self.expires = None
+
+    def check(self, floor=None):
+        now = time.time() if self.fixed is None else self.fixed
+        if not math.isfinite(now) or now < self.last or (floor is not None and now < floor):
+            raise store.StateConflict("Local mail clock moved backwards.")
+        if self.expires is not None and now >= self.expires:
+            raise store.StateConflict("Local mail expired during the operation.")
+        self.last = now
+        return now
+
+    def limit(self, expires, floor=None):
+        if expires is not None:
+            if self.expires is None or expires < self.expires:
+                self.expires = expires
+            self.check(floor)
+
+    @contextmanager
+    def release(self):
+        yield
+        if self.expires is not None:
+            self.check()
+
+    @contextmanager
+    def transaction(self, db, *, inside=False):
+        # Roll back on a late write. If commit itself stalls, keep the durable
+        # receipt but withhold the result, including any requested body.
+        with self.release(), nullcontext() if inside else store.transaction(db), self.release():
+            yield
 
 
 _PROJECTION = """SELECT l.id,l.alias,l.epoch,g.native_thread,g.phase,s.spec FROM lineages l
@@ -134,7 +172,37 @@ def peers(db, alias=None):
     ]
 
 
-def _attachment(directory, digest, raw):
+def _sync_assets(assets):
+    fd = os.open(assets, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _discard_attachment(db, path, original):
+    # The deployment lock spans rollback and this read of committed references.
+    # A previous publication may even have been missing its file before the link.
+    if db.execute(
+        """SELECT 1 FROM messages m WHERE m.digest=? AND m.inline IS NULL
+           AND NOT EXISTS (SELECT 1 FROM message_tombstones z WHERE z.message=m.id)""",
+        (path.name,),
+    ).fetchone():
+        return
+    store.private_dir(path.parent)
+    try:
+        current = path.lstat()
+    except FileNotFoundError:
+        return
+    if not os.path.samestat(original, current) or current.st_nlink != 1:
+        return
+    if hashlib.sha256(path.read_bytes()).hexdigest() != path.name:
+        raise store.StateConflict("Attachment changed during rollback. Reconcile with its owner.")
+    path.unlink()
+    _sync_assets(path.parent)
+
+
+def _attachment(db, directory, digest, raw):
     store.private_dir(directory)
     assets = directory / "attachments"
     assets.mkdir(mode=0o700, exist_ok=True)
@@ -150,16 +218,14 @@ def _attachment(directory, digest, raw):
             temporary.unlink(missing_ok=True)
             raise
     try:
+        original = temporary.lstat()
+        store.on_rollback(db, _discard_attachment, db, path, original)
         try:
             os.link(temporary, path)
         except FileExistsError:
             if path.is_symlink() or not path.is_file() or path.read_bytes() != raw:
                 raise store.StateConflict("An attachment differs from its immutable digest.")
-        fd = os.open(assets, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        _sync_assets(assets)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -215,13 +281,12 @@ def publish(
     expires=None,
     now=None,
     _inside=False,
+    window=None,
 ):
-    from contextlib import nullcontext
-
     address = to
     if isinstance(to, str) and to.startswith(("generation:", "seat:")):
         to = to.split(":", 1)[1]
-    now = time.time() if now is None else now
+    window = window or MailWindow(now)
     message_id = store.new_id() if message_id is None else message_id
     if not all(isinstance(v, str) and TOKEN.fullmatch(v) for v in (message_id, kind, to)):
         raise ValueError("Invalid message ID, recipient or kind.")
@@ -233,8 +298,14 @@ def publish(
     if len(raw) > PAYLOAD_LIMIT:
         raise ValueError("Message exceeds the private payload limit.")
     digest = hashlib.sha256(raw).hexdigest()
-    with nullcontext() if _inside else store.transaction(db):
+    with window.transaction(db, inside=_inside):
         source = _actor(db, root)
+        request = _message(db, reply_to) if reply_to else None
+        if request and request["expires"] is not None:
+            if expires is None:
+                expires = request["expires"]
+            elif expires > request["expires"]:
+                raise store.StateConflict("A reply cannot outlive its request.")
         prior = db.execute("SELECT * FROM messages WHERE id=?", (message_id,)).fetchone()
         if prior:
             identity = ("sender", "address", "kind", "digest", "reply_to", "expires")
@@ -248,8 +319,8 @@ def publish(
             ):
                 raise store.StateConflict("Message ID already binds a different request.")
             return _summary(prior)
-        if reply_to:
-            request = _message(db, reply_to)
+        window.limit(expires)
+        if request:
             if request["kind"] == "lane-request" and not _inside:
                 raise store.StateConflict("Return lane decisions through the coordinator pass.")
             if db.execute("SELECT 1 FROM messages WHERE reply_to=?", (reply_to,)).fetchone():
@@ -273,8 +344,8 @@ def publish(
                 original["sender_epoch"],
             ) != (target["native_thread"], target["epoch"]):
                 raise store.StateConflict("Reconcile the claim after the request sender refreshed.")
-            if request["expires"] is not None and request["expires"] <= now:
-                raise store.StateConflict("The request has expired.")
+            if expires is not None:
+                window.check(max(request["created"], original["claimed"], original["acked"] or 0))
             if not _allowed(db, target, source):
                 raise store.StateConflict("The original request route is no longer approved.")
         else:
@@ -282,8 +353,7 @@ def publish(
             target = _lookup(db, to, alias=not found, parked=True)
         if not _allowed(db, source, target):
             raise store.StateConflict("No approved directional route.")
-        if expires is not None and expires <= now:
-            raise ValueError("The message has already expired.")
+        window.check()
         retained = db.execute(
             """SELECT COALESCE(SUM(m.size),0) FROM messages m WHERE NOT EXISTS
                (SELECT 1 FROM message_tombstones z WHERE z.message=m.id)"""
@@ -294,7 +364,9 @@ def publish(
             )
         inline = raw.decode() if len(raw) <= INLINE_LIMIT else None
         if inline is None:
-            _attachment(directory, digest, raw)
+            window.check()
+            _attachment(db, directory, digest, raw)
+        created = window.check()
         db.execute(
             """INSERT INTO messages(id,sender,sender_epoch,recipient,recipient_epoch,address,
             kind,reply_to,digest,size,inline,created,expires,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')""",
@@ -310,7 +382,7 @@ def publish(
                 digest,
                 len(raw),
                 inline,
-                now,
+                created,
                 expires,
             ),
         )
@@ -349,11 +421,11 @@ def inbox(db, alias=None, *, limit=100):
     ]
 
 
-def _eligible(db, row, now):
+def _eligible(db, row, window):
     """Commit a durable hold for revoked policy or expiry. Parked peers can resume later."""
     if row["status"] not in {"pending", "claimed"}:
         return None
-    if row["expires"] is not None and now >= row["expires"]:
+    if row["expires"] is not None and window.check(row["created"]) >= row["expires"]:
         db.execute("UPDATE messages SET status='expired' WHERE id=?", (row["id"],))
         return None
     try:
@@ -381,12 +453,14 @@ def _eligible(db, row, now):
     if not _allowed(db, source, target):
         db.execute("UPDATE messages SET status='held' WHERE id=?", (row["id"],))
         return None
+    window.limit(row["expires"], row["created"])
     return source, target
 
 
-def claim(db, root, message_id, *, now=None, resume_owned=False, read_from=None):
+def claim(db, root, message_id, *, now=None, resume_owned=False, read_from=None, window=None):
     """Claim once and optionally return the verified body in the same transaction."""
-    with store.transaction(db):
+    window = window or MailWindow(now)
+    with window.transaction(db):
         _actor(db, root)
         row = _message(db, message_id)
         if row["recipient"] != root.lineage:
@@ -396,20 +470,18 @@ def claim(db, root, message_id, *, now=None, resume_owned=False, read_from=None)
                 "SELECT id FROM claims WHERE message=? AND parent=? AND epoch=? AND owner=?",
                 (message_id, root.thread, root.epoch, root.thread),
             ).fetchone()
-            if not saved or not _owned_claim(
-                db, root, root.thread, saved["id"], time.time() if now is None else now
-            ):
+            if not saved or not _owned_claim(db, root, root.thread, saved["id"], window):
                 return None
             result = {"message": message_id, "claim": saved["id"], "owner": root.thread}
         else:
-            result = _claim(db, root, root.thread, row, time.time() if now is None else now)
+            result = _claim(db, root, root.thread, row, window)
         if result is not None and read_from is not None:
             result["body"] = _read_body(read_from, row)
         return result
 
 
-def _claim(db, root, owner, row, now):
-    ends = _eligible(db, row, now)
+def _claim(db, root, owner, row, window):
+    ends = _eligible(db, row, window)
     if not ends or row["status"] != "pending":
         return None
     source, _ = ends
@@ -422,6 +494,7 @@ def _claim(db, root, owner, row, now):
             {"message": row["id"], "original": row["recipient_epoch"]},
         )
     token = store.new_id()
+    now = window.check()
     db.execute(
         "INSERT INTO claims(message,id,parent,epoch,owner,sender_parent,sender_epoch,claimed) VALUES(?,?,?,?,?,?,?,?)",
         (
@@ -451,10 +524,10 @@ def _claim_owner(db, root, owner, token):
     return claim
 
 
-def _owned_claim(db, root, owner, token, now):
+def _owned_claim(db, root, owner, token, window):
     claim = _claim_owner(db, root, owner, token)
     row = _message(db, claim["message"])
-    ends = _eligible(db, row, now)
+    ends = _eligible(db, row, window)
     if row["recipient"] != root.lineage or not ends:
         return None
     source, _ = ends
@@ -471,14 +544,16 @@ def _owned_claim(db, root, owner, token, now):
         ).fetchone()
     ):
         raise store.StateConflict("The claimed handler is no longer bound to this parent.")
+    window.limit(row["expires"], claim["claimed"])
     return row
 
 
-def read_claim(db, directory, root, owner, token, *, verify_owner=None):
-    with store.transaction(db):
+def read_claim(db, directory, root, owner, token, *, verify_owner=None, window=None):
+    window = window or MailWindow()
+    with window.transaction(db):
         if verify_owner:
             verify_owner(db)
-        row = _owned_claim(db, root, owner, token, time.time())
+        row = _owned_claim(db, root, owner, token, window)
         if row is None:
             return None
         return _read_body(directory, row)
@@ -500,13 +575,22 @@ def _read_body(directory, row):
 
 
 def acknowledge(
-    db, root, owner, token, *, effect=None, disposition="handled", now=None, verify_owner=None
+    db,
+    root,
+    owner,
+    token,
+    *,
+    effect=None,
+    disposition="handled",
+    now=None,
+    verify_owner=None,
+    window=None,
 ):
     statuses = {"handled": "acked", "declined": "declined", "held": "held"}
     if disposition not in statuses:
         raise ValueError("Choose handled, declined or held.")
-    now = time.time() if now is None else now
-    with store.transaction(db):
+    window = window or MailWindow(now)
+    with window.transaction(db):
         if verify_owner:
             verify_owner(db)
         saved = _claim_owner(db, root, owner, token)
@@ -518,7 +602,7 @@ def acknowledge(
                 return True
             raise store.StateConflict("The claim already has a different terminal receipt.")
 
-        row = _owned_claim(db, root, owner, token, now)
+        row = _owned_claim(db, root, owner, token, window)
         if row is None:
             return False
         reserved = db.execute("SELECT effect FROM claims WHERE id=?", (token,)).fetchone()[0]
@@ -535,19 +619,22 @@ def acknowledge(
                 )
             if prior["status"] == "unknown":
                 raise store.UnresolvedEffect("Resolve the original effect before acknowledging.")
+        now = window.check()
         db.execute("UPDATE messages SET status=? WHERE id=?", (statuses[disposition], row["id"]))
         db.execute("UPDATE claims SET acked=?,effect=? WHERE id=?", (now, effect, token))
         return True
 
 
 def attempt_notice(connect, root, message_id, endpoint, *, sender=None, steer=None, now=None):
+    window = MailWindow(now)
+
     def reserve(mid, observed):
-        with connect() as db, store.transaction(db):
+        with connect() as db, window.transaction(db):
             _actor(db, root)
             row = _message(db, mid)
             if row["sender"] != root.lineage:
                 raise store.StateConflict("Only the publishing lineage may notify.")
-            ends = _eligible(db, row, time.time() if now is None else now)
+            ends = _eligible(db, row, window)
             if row["status"] != "pending" or not ends:
                 return None
             target = ends[1]
@@ -567,6 +654,7 @@ def attempt_notice(connect, root, message_id, endpoint, *, sender=None, steer=No
                     {"message": mid, "original": row["recipient_epoch"]},
                 )
             attempt = store.new_id()
+            window.check()
             inserted = db.execute(
                 """INSERT INTO delivery_attempts VALUES(?,?,?,?,?,?,'unknown',NULL)
                 ON CONFLICT(message) DO NOTHING""",
@@ -578,7 +666,17 @@ def attempt_notice(connect, root, message_id, endpoint, *, sender=None, steer=No
                 )
         return None
 
-    result = dispatch.notify_once(message_id, endpoint, reserve=reserve, sender=sender, steer=steer)
+    def checked(send):
+        def submit(reservation):
+            window.check()
+            with window.release():
+                return send(reservation)
+
+        return submit if send is not None else None
+
+    result = dispatch.notify_once(
+        message_id, endpoint, reserve=reserve, sender=checked(sender), steer=checked(steer)
+    )
     if result.reservation:
         with connect() as db, store.transaction(db):
             db.execute(
@@ -625,7 +723,8 @@ def notify_published(connect, root, envelope, resolve):
 
 def boundary(db, root, active_seconds, *, observe, wait_owner=waits.mail_owner, now=None):
     """Process one natural work boundary. Observe reads a certified child snapshot only when due."""
-    now = time.time() if now is None else now
+    window = MailWindow(now)
+    now = window.last
     actor = _actor(db, root)
     pending = """SELECT m.* FROM messages m JOIN lineages l ON l.id=m.sender AND l.retired=0
         JOIN generations g ON g.lineage=l.id AND g.epoch=l.epoch AND g.phase='active'
@@ -663,7 +762,7 @@ def boundary(db, root, active_seconds, *, observe, wait_owner=waits.mail_owner, 
         return dispatch.BoundaryState(root.thread, root.epoch, configured, matches, owner)
 
     def take(child, limit):
-        with store.transaction(db):
+        with window.transaction(db):
             fresh = state()
             selected = dispatch.select_handler(
                 fresh.configured,
@@ -679,7 +778,9 @@ def boundary(db, root, active_seconds, *, observe, wait_owner=waits.mail_owner, 
                 (root.lineage, limit),
             ).fetchall()
             return [
-                receipt for row in rows if (receipt := _claim(db, root, child.child_id, row, now))
+                receipt
+                for row in rows
+                if (receipt := _claim(db, root, child.child_id, row, window))
             ]
 
     return dispatch.dispatch_boundary(
@@ -695,16 +796,19 @@ def reserve_claim_effect(db, root, owner, token, effect_id, kind, request):
     """Pin a single attempt to this exact claim before a non-idempotent action."""
     if not TOKEN.fullmatch(effect_id) or not TOKEN.fullmatch(kind):
         raise ValueError("Invalid claim effect identifier or kind.")
-    with store.transaction(db):
-        row = _owned_claim(db, root, owner, token, time.time())
+    window = MailWindow()
+    with window.transaction(db):
+        row = _owned_claim(db, root, owner, token, window)
         if row is None:
             return False
         old = db.execute("SELECT effect FROM claims WHERE id=?", (token,)).fetchone()[0]
         if old or db.execute("SELECT 1 FROM effects WHERE id=?", (effect_id,)).fetchone():
             raise store.UnresolvedEffect("Reconcile the reserved claim effect before continuing.")
+        fingerprint = store.fingerprint(store.encoded(request))
+        window.check()
         db.execute(
             "INSERT INTO effects VALUES(?,?,?,?,?,'unknown',NULL)",
-            (effect_id, root.lineage, root.epoch, kind, store.fingerprint(store.encoded(request))),
+            (effect_id, root.lineage, root.epoch, kind, fingerprint),
         )
         db.execute("UPDATE claims SET effect=? WHERE id=?", (effect_id, token))
         store.event(

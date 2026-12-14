@@ -418,6 +418,8 @@ class WaitEnrollment:
                 cutoff = delay + 120
             if policy["transfer"]:
                 original += [r for r in box.startup_children if r["slot"] == "copilot"]
+        if "lane" in args and getattr(box, "bridge_port", None) and box.bridge_port.binding.sidecar:
+            raise store.StateConflict("A sidecar has no lane producer.")
         observations = (
             box.transport.ready_participants(original)
             if original
@@ -708,6 +710,10 @@ class WaitEnrollment:
             or params["arguments"] != {"action": action, "cycle": grant.cycle}
             or params["threadId"] != participant["child"]
             or params["turnId"] == participant["boot_turn"]
+            or not all(
+                isinstance(params.get(k), str) and 0 < len(params[k]) <= 256
+                for k in ("turnId", "callId")
+            )
         ):
             raise store.StateConflict("No verified original sibling route.")
         target = self.communicator["child"]
@@ -716,13 +722,18 @@ class WaitEnrollment:
                 raise store.StateConflict("Original writer changed.")
             row = waits._bound(db, grant.root, grant.cycle)
             stamp = self.clock()
-            if not waits._due(
-                row, grant.child, stamp.clock_source, stamp.boot_id, stamp.monotonic_ns
+            if (
+                row["assignment"] != self.assignment_item
+                or row["expires"] is None
+                or not waits._due(
+                    row, grant.child, stamp.clock_source, stamp.boot_id, stamp.monotonic_ns
+                )
             ):
                 raise store.StateConflict("No unexpired original return.")
             if action == "offer" and participant == self.reviewer:
                 waits.offer_transfer(db, grant.root, grant.cycle, grant.child, target)
                 self.offer_turn = params["turnId"]
+                self.offer_call = params["callId"]
                 return {
                     "cycle": grant.cycle,
                     "offer": self.communicator["task_path"],
@@ -731,29 +742,49 @@ class WaitEnrollment:
             if action == "accept" and participant == self.communicator and self.offer_turn:
                 from .managed_transport import ManagedTransportError
 
+                # An uncertain native acknowledgment cannot be tried a second time.
+                offer_turn, self.offer_turn = self.offer_turn, None
                 try:
                     history = box.transport._request(
                         "thread/read", {"threadId": grant.child, "includeTurns": True}
                     )["thread"]
-                    items = [
-                        i
-                        for t in history["turns"]
-                        if t["id"] == self.offer_turn
-                        for i in t["items"]
-                    ]
-                    matches = [
+                    (turn,) = [t for t in history["turns"] if t["id"] == offer_turn]
+                    items = turn["items"]
+                    (offer,) = [i for i in items if i.get("id") == self.offer_call]
+                    (handoff,) = [
                         i
                         for i in items
-                        if i["type"] == "subAgentActivity"
-                        and i.get("kind") == "interacted"
-                        and i.get("agentThreadId") == target
-                        and i.get("id")
+                        if i["type"] == "subAgentActivity" and i.get("kind") == "interacted"
                     ]
-                    if history["id"] != grant.child or len(matches) != 1:
+                    if (
+                        history["id"] != grant.child
+                        or offer["type"] != "dynamicToolCall"
+                        or offer.get("namespace") not in (None, "functions")
+                        or offer["tool"] != "harness_wait"
+                        or offer["arguments"] != {"action": "offer", "cycle": grant.cycle}
+                        or offer.get("success") is not True
+                        or offer.get("status", "completed") != "completed"
+                        or offer.get("error") is not None
+                        or handoff.get("error") is not None
+                        or handoff.get("success", True) is not True
+                        or handoff.get("status", "completed") != "completed"
+                        or items.index(offer) >= items.index(handoff)
+                        or handoff["agentThreadId"] != target
+                        or not isinstance(handoff["id"], str)
+                        or not handoff["id"]
+                        or len({self.offer_call, handoff["id"], params["callId"]}) != 3
+                        or sum(i.get("id") == handoff["id"] for i in items) != 1
+                    ):
                         raise store.StateConflict(
                             "Unconfirmed original sibling handoff. Inspect with the parent."
                         )
-                except (KeyError, TypeError, ManagedTransportError) as e:
+                except (
+                    KeyError,
+                    TypeError,
+                    ValueError,
+                    AttributeError,
+                    ManagedTransportError,
+                ) as e:
                     raise store.StateConflict(
                         "Sibling handoff unresolved. Both senders held."
                     ) from e
@@ -767,8 +798,9 @@ class WaitEnrollment:
                     boot=stamp.boot_id,
                     now=stamp.monotonic_ns,
                     receipt={
-                        "item": matches[0]["id"],
-                        "offer_turn": self.offer_turn,
+                        "item": handoff["id"],
+                        "offer": self.offer_call,
+                        "offer_turn": offer_turn,
                         "ack_turn": params["turnId"],
                         "ack": params["callId"],
                     },

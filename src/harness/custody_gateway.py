@@ -30,11 +30,19 @@ def _peer(sock):
     require(ok, "Cannot verify the original local user.")
 
 
-def _send(sock, value):
+def _encode(value):
     data = json.dumps(value, allow_nan=False).encode("ascii")
     require(len(data) <= 65536, "Oversized custody frame.")
+    return data
+
+
+def _write(sock, data):
     sock.sendall(data)
     sock.shutdown(socket.SHUT_WR)
+
+
+def _send(sock, value):
+    _write(sock, _encode(value))
 
 
 def _receive(sock):

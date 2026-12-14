@@ -2,7 +2,6 @@
 
 import json
 import os
-import time
 from pathlib import Path
 
 from . import dispatch, mail, store, waits
@@ -249,8 +248,9 @@ def checkpoint(db, root, spec, active_seconds, transport, *, reconnected=False):
         (root.thread, root.epoch, root.thread),
     ).fetchone()
     if outstanding:
+        window = mail.MailWindow()
         available = {child.slot: child for child in observe()}
-        with store.transaction(db):
+        with window.transaction(db):
             mail._actor(db, root)
             for name in spec["peer_mail_handlers"]:
                 child = available.get(name)
@@ -265,7 +265,7 @@ def checkpoint(db, root, spec, active_seconds, transport, *, reconnected=False):
                 claims = [
                     dict(row)
                     for row in rows
-                    if mail._owned_claim(db, root, child.child_id, row["claim"], time.time())
+                    if mail._owned_claim(db, root, child.child_id, row["claim"], window)
                 ]
                 if claims:
                     child_guard(db, root, child)

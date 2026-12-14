@@ -41,6 +41,10 @@ def validate_name(op):
 
 
 def inventory(box):
+    require(
+        not getattr(box, "bridge_port", None),
+        "Settle and retire the original bridge enrollment with its owner before refresh.",
+    )
     transport = box.transport
     root = box.thread
     expected = {r["child"] for r in box.startup_children}

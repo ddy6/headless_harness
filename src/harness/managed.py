@@ -29,7 +29,7 @@ WRITABLE_HANDLER_LIMIT = (
 _FIELDS = {
     "list": (set(), set()),
     "coordinate": ({"body"}, set()),
-    "send": ({"to", "body", "id"}, {"kind", "reply_to"}),
+    "send": ({"to", "body", "id"}, {"kind", "reply_to", "expires"}),
     "claim": ({"id"}, set()),
     "pickup": ({"id"}, set()),
     "read": ({"claim_id"}, set()),
@@ -43,6 +43,7 @@ TOOL_SPEC = {
         "Use your root's durable peer mailbox. Send text with to, body and a stable unique id. "
         "Use pickup with an id to claim and read its body in one call. Ack its claim_id after handling. "
         "A reply uses send with reply_to set to the original message id. "
+        "Local expires is a Unix second string. Enrolled bridge requests use coordinate. "
         "Use link:<grant UUID> for linked teams or seat:<alias> for explicit logical mail. "
         'For enrolled lanes use coordinate with a JSON body, starting with {"op":"status"}.'
     ),
@@ -55,7 +56,16 @@ TOOL_SPEC = {
             },
             **{
                 name: {"type": "string"}
-                for name in ("to", "body", "id", "kind", "reply_to", "claim_id", "disposition")
+                for name in (
+                    "to",
+                    "body",
+                    "id",
+                    "kind",
+                    "reply_to",
+                    "claim_id",
+                    "disposition",
+                    "expires",
+                )
             },
         },
         "required": ["action"],
@@ -86,18 +96,24 @@ def _arguments(args):
     provided = args.keys() - {"action"}
     if required - provided or provided - (required | optional):
         raise ValueError(f"Unexpected or missing fields for mailbox {action}.")
+    if "expires" in args and (
+        not re.fullmatch("[1-9][0-9]{0,11}", args["expires"]) or args["to"].startswith("link:")
+    ):
+        raise ValueError("Supply local Unix seconds or use the original link expiry.")
     return action
 
 
-def _signal(db, envelope):
+def _signal(db, envelope, window=None):
     """Send an untrusted hint after publication. Only a ledger-backed ID is actionable."""
     if envelope["status"] != "pending":
         return
+    window = window or mail.MailWindow()
     row = db.execute(
         "SELECT endpoint FROM generations WHERE lineage=? AND epoch=? AND phase='active'",
         (envelope["recipient"], envelope["recipient_epoch"]),
     ).fetchone()
     if row:
+        window.limit(envelope.get("expires"), envelope.get("created"))
         signal_endpoint(row["endpoint"], envelope["id"])
 
 
@@ -139,6 +155,7 @@ class ManagedMailbox:
         self.replacement = None
         self.rollover = None
         self.controllers = {}
+        self.bridge_port = None
         self.boundary = None
         self.alias = alias
         self.worktree = worktree
@@ -700,7 +717,15 @@ class ManagedMailbox:
 
                 result = managed_family.operate(self, root, params)
             elif params.get("tool") == TOOL:
-                result = self.operate(root, params.get("arguments"))
+                window = mail.MailWindow()
+                with window.release(), ExitStack() as handoff:
+                    result = self.operate(
+                        root, params.get("arguments"), window=window, handoff=handoff
+                    )
+                    return {
+                        "success": True,
+                        "contentItems": [{"type": "inputText", "text": store.encoded(result)}],
+                    }
             elif self.job_returns is not None and params.get("tool") == "harness_wait":
                 args = params.get("arguments")
                 if (
@@ -733,14 +758,20 @@ class ManagedMailbox:
         except (ValueError, ActorUnavailable, store.UnresolvedEffect) as exc:
             return {"success": False, "contentItems": [{"type": "inputText", "text": str(exc)}]}
 
-    def operate(self, root, args):
+    def operate(self, root, args, *, window=None, handoff=None):
         action = _arguments(args)
+        if action == "send" and getattr(self, "bridge_port", None):
+            raise store.StateConflict("Use the enrolled bridge for peer messages.")
         if action == "coordinate":
             from . import lanes
 
             try:
                 context = self._peer_context(root)
                 request = json.loads(args["body"])
+                if isinstance(request, dict) and request.get("op") == "bridge":
+                    from .bridge_gateway import managed_request
+
+                    return managed_request(self, root, request, handoff=handoff)
                 if isinstance(request, dict) and request.get("op") in (
                     "process-register",
                     "process-status",
@@ -748,6 +779,8 @@ class ManagedMailbox:
                     from . import process_lease
 
                     return process_lease.operate(self, context[1], request)
+                if getattr(self, "bridge_port", None) and self.bridge_port.binding.sidecar:
+                    raise store.StateConflict("Independent sidecars do not join lane coordination.")
                 if isinstance(request, dict) and request.get("op") == "delegate":
                     return lanes.prepare_delegate(self, root, request)
                 return lanes.operate(*context, request)
@@ -785,7 +818,8 @@ class ManagedMailbox:
             from . import peer_mail
 
             return peer_mail.operate(*self._peer_context(root), args)
-        with self.connect() as db:
+        window = window or mail.MailWindow()
+        with window.release(), self.connect() as db:
             if action == "checkpoint":
                 if not self.spec.get("managed_mail_handlers") or self.turn_started is None:
                     raise store.StateConflict("This terminal has no active delegated mail grant.")
@@ -811,8 +845,10 @@ class ManagedMailbox:
                     body=args["body"],
                     message_id=args["id"],
                     reply_to=args.get("reply_to"),
+                    expires=int(args["expires"]) if "expires" in args else None,
+                    window=window,
                 )
-                _signal(db, result)
+                _signal(db, result, window)
                 return result
             if action in {"claim", "pickup"}:
                 claim = mail.claim(
@@ -821,6 +857,7 @@ class ManagedMailbox:
                     args["id"],
                     resume_owned=True,
                     read_from=self.deployment.directory if action == "pickup" else None,
+                    window=window,
                 )
                 if claim is None:
                     raise store.StateConflict(
@@ -833,7 +870,12 @@ class ManagedMailbox:
             if action == "read":
                 return {
                     "body": mail.read_claim(
-                        db, self.deployment.directory, root, root.thread, args["claim_id"]
+                        db,
+                        self.deployment.directory,
+                        root,
+                        root.thread,
+                        args["claim_id"],
+                        window=window,
                     )
                 }
             return mail.acknowledge(
@@ -842,6 +884,7 @@ class ManagedMailbox:
                 root.thread,
                 args["claim_id"],
                 disposition=args.get("disposition", "handled"),
+                window=window,
             )
 
     def _peer_context(self, root):
@@ -875,9 +918,19 @@ class ManagedMailbox:
                 raise ActorUnavailable("The child is outside this managed mailbox.")
             args = params.get("arguments")
             action = _arguments(args)
+            if action == "send" and args["to"].startswith("bridge:"):
+                from .bridge_gateway import delegated
+
+                result = delegated(self, root, participant, args)
+                return {
+                    "success": True,
+                    "contentItems": [{"type": "inputText", "text": store.encoded(result)}],
+                }
             if action == "send":
                 from . import lanes
 
+                if getattr(self, "bridge_port", None):
+                    raise store.StateConflict("Use the original bridge assignment.")
                 result = lanes.delegated(self, root, participant, args)
                 return {
                     "success": True,
@@ -894,7 +947,8 @@ class ManagedMailbox:
                     db, root, child, open_claim_id=args["claim_id"] if action == "read" else None
                 )
 
-            with self.connect() as db:
+            window = mail.MailWindow()
+            with window.release(), self.connect() as db:
                 if action == "read":
                     result = {
                         "body": mail.read_claim(
@@ -904,6 +958,7 @@ class ManagedMailbox:
                             child.child_id,
                             args["claim_id"],
                             verify_owner=verify,
+                            window=window,
                         )
                     }
                 else:
@@ -914,11 +969,13 @@ class ManagedMailbox:
                         args["claim_id"],
                         disposition=args.get("disposition", "handled"),
                         verify_owner=verify,
+                        window=window,
                     )
-            return {
-                "success": True,
-                "contentItems": [{"type": "inputText", "text": store.encoded(result)}],
-            }
+            with window.release():
+                return {
+                    "success": True,
+                    "contentItems": [{"type": "inputText", "text": store.encoded(result)}],
+                }
         except (ValueError, ActorUnavailable, store.UnresolvedEffect) as exc:
             return {"success": False, "contentItems": [{"type": "inputText", "text": str(exc)}]}
 
@@ -1024,6 +1081,7 @@ def run(
     on_writer=None,
     permission_pin=None,
     controllers=None,
+    bridge_port=None,
 ):
     from .managed_transport import ManagedTransportError
 
@@ -1039,6 +1097,7 @@ def run(
             on_writer,
             permission_pin,
             **({"controllers": controllers} if controllers else {}),
+            **({"bridge_port": bridge_port} if bridge_port else {}),
         )
         while isinstance(result, ManagedMailbox):
             from . import managed_refresh
@@ -1126,6 +1185,7 @@ def _run_session(
     *,
     replacement=None,
     controllers=None,
+    bridge_port=None,
 ):
     from . import codex_compat, development, host
     from .managed_transport import ManagedTransport
@@ -1365,6 +1425,9 @@ def _run_session(
             on_writer=bound_writer,
         )
         mailbox.replacement = replacement
+        mailbox.bridge_port = (
+            bridge_port  # Re-enroll after refresh. Never inherit a predecessor's port.
+        )
         # Only an in-process host adapter can supply a qualified job controller.
         # Never import controller code from a project or a client request.
         mailbox.controllers = {

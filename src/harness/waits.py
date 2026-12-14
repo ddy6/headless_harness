@@ -314,6 +314,8 @@ def offer_transfer(db, root, cycle, child, target):
                 or (
                     row["phase"] == "awaiting-inspection"
                     and row["checked"]
+                    and row["expires"] is not None
+                    and row["owner"] == row["original_child"]
                     and row["disposition"] == "parent-busy"
                     and json.loads(row["check_result"] or "{}").get("state") == "busy"
                     and _current(db, root).get("family", {}).get("transfer")
@@ -326,6 +328,8 @@ def offer_transfer(db, root, cycle, child, target):
             raise store.StateConflict("This WAIT has no available sibling transfer.")
         spec = _current(db, root)
         binding = _child(db, root, target)
+        if spec.get("family"):
+            _family_target(db, root, row, target, spec)
         if (
             not binding
             or not (
@@ -358,9 +362,56 @@ def offer_transfer(db, root, cycle, child, target):
         )
 
 
+def _family_target(db, root, row, target, spec):
+    sibling = _child(db, root, target)
+    reviewer = _child(db, root, row["original_child"])
+    observed = json.loads(row["check_result"] or "{}")
+    endpoint = db.execute(
+        "SELECT endpoint FROM generations WHERE lineage=? AND epoch=?", (root.lineage, root.epoch)
+    ).fetchone()[0]
+    if not (
+        spec["family"].get("transfer")
+        and row["transfer_allowed"]
+        and row["expires"] is not None
+        and row["owner"] == row["original_child"]
+        and row["checked"]
+        and row["disposition"] == "parent-busy"
+        and endpoint
+        and observed == {"state": "busy", "endpoint": endpoint}
+        and sibling
+        and sibling["slot"] in spec.get("peer_mail_handlers", [])
+        and (
+            sibling["slot"] == "copilot"
+            or sibling["slot"] == "relay"
+            and "copilot" not in spec["slots"]
+            and _has_duty(db, target, "peer-mail")
+        )
+        and all(
+            actor
+            and actor["slot"] == slot
+            and actor["ordinal"] == 0
+            and all(actor[k] == spec["slots"][slot][k] for k in ("role", "model", "effort"))
+            for actor, slot in ((sibling, sibling["slot"]), (reviewer, "reviewer"))
+        )
+    ):
+        raise store.StateConflict("Verify the original family and busy writer before transfer.")
+
+
 def accept_transfer(db, root, cycle, target, *, clock, boot, now, receipt=None):
     with store.transaction(db):
         row = _bound(db, root, cycle)
+        spec = _current(db, root)
+        if spec.get("family"):
+            _family_target(db, root, row, target, spec)
+            if not (
+                isinstance(receipt, dict)
+                and set(receipt) == {"offer", "offer_turn", "item", "ack", "ack_turn"}
+                and all(isinstance(v, str) and 0 < len(v) <= 256 for v in receipt.values())
+                and len(set(receipt.values())) == 5
+            ):
+                raise store.StateConflict(
+                    "Require the exact offer, interaction and acknowledgment."
+                )
         if (
             row["phase"] not in {"transfer-unknown", "withdrawn", "closed"}
             or (row["phase"] == "transfer-unknown" and row["turn"])

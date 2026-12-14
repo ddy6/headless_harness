@@ -94,7 +94,14 @@ def test_transfer(active, state):
     if state == "cancelled":
         waits.withdraw(db, root, cycle)
     if state == "busy":
-        waits.accept_transfer(db, root, cycle, target, **CLOCK, receipt={"ack": "test"})
+        waits.accept_transfer(
+            db,
+            root,
+            cycle,
+            target,
+            **CLOCK,
+            receipt=dict(offer="offer", offer_turn="a", item="item", ack="test", ack_turn="b"),
+        )
         now = waits.packet(db, cycle)
         assert all(
             now[k] == prior[k]
@@ -692,7 +699,24 @@ def test_strict_clock_bound(active, failure):
     assert not waits.packet(db, cycle)["pushed"]
 
 
-def test_family_handoff_protocol(active, monkeypatch):
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ok",
+        "stale",
+        "wrong-offer",
+        "failed-handoff",
+        "offer-error",
+        "extra",
+        "wrong-cycle",
+        "wrong-slot",
+        "changed-writer",
+        "changed-policy",
+        "lost",
+        "late",
+    ],
+)
+def test_family_handoff_protocol(active, monkeypatch, case):
     from harness.managed_wait import ManagedReturn, WaitEnrollment
 
     db, _, _, root = active
@@ -760,9 +784,46 @@ def test_family_handoff_protocol(active, monkeypatch):
     )
     with pytest.raises(store.StateConflict, match="outstanding WAIT"):
         enrollment.prepare(root, "duplicate", dict(action="prepare", handle="77", due_in_seconds=1))
-    interactions.append(
-        dict(type="subAgentActivity", kind="interacted", agentThreadId=target, id="one")
+    proof = dict(
+        type="dynamicToolCall",
+        tool="harness_wait",
+        success=True,
+        arguments=dict(action="offer", cycle=cycle),
+        id="original-offer",
     )
+    item = dict(type="subAgentActivity", kind="interacted", agentThreadId=target, id="one")
+    interactions.extend([proof, item])
+    if case == "stale":
+        interactions.reverse()
+    if case == "offer-error":
+        proof["error"] = "interrupted"
+    if case == "failed-handoff":
+        item["status"] = "failed"
+    if case == "wrong-offer":
+        proof["success"] = False
+    if case == "extra":
+        interactions.append(dict(item, id="two"))
+    if case == "wrong-cycle":
+        proof["arguments"]["cycle"] = "wrong"
+    if case == "wrong-slot":
+        db.execute("UPDATE child_bindings SET effort='low' WHERE child=?", (target,))
+    if case == "changed-writer":
+        db.execute("UPDATE generations SET endpoint='other'")
+    if case == "changed-policy":
+        set_policy(db, root, "exceptional")
+    if case == "lost":
+        interactions.pop()
+    if case == "late":
+        monkeypatch.setattr(
+            enrollment, "clock", lambda: return_clock.ClockReading("monotonic_ns", "boot-1", 200)
+        )
+    if case != "ok":
+        with pytest.raises(store.StateConflict):
+            callback(enrollment.communicator, "accept")
+        row = waits.packet(db, cycle)
+        assert row["owner"] == child and row["phase"] == "transfer-unknown" and not row["pushed"]
+        assert not waits.begin_check(db, root, cycle, target, **CLOCK)
+        return
     assert callback(enrollment.communicator, "accept")["owner"] == target
     with pytest.raises(store.StateConflict):
         callback(enrollment.communicator, "accept")

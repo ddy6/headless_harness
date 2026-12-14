@@ -389,7 +389,7 @@ def _pass(db, dep, s, actor, args, signals):
         exact(d, "request decision evidence")
         require(
             seat not in snapshot["stale"]
-            and r["phase"] == "handoff"
+            and r["phase"] in ("handoff", "blocked")
             and r["request"] == d["request"],
             "The original handoff changed.",
         )
@@ -397,10 +397,15 @@ def _pass(db, dep, s, actor, args, signals):
             d["decision"] in ("accept", "revise", "human") and _evidence(d["evidence"]),
             "Supply the disposition and evidence.",
         )
+        require(
+            r["phase"] != "blocked" or d["decision"] != "accept",
+            "A blocker cannot accept source or unlock dependencies.",
+        )
         msg = mail._message(db, r["request"])
         if msg["status"] == "pending":
             require(
-                mail._claim(db, actor, actor.thread, msg, time.time()), "Handoff cannot be claimed."
+                mail._claim(db, actor, actor.thread, msg, mail.MailWindow()),
+                "Handoff cannot be claimed.",
             )
         c = db.execute("SELECT * FROM claims WHERE message=?", (msg["id"],)).fetchone()
         require(
@@ -483,6 +488,11 @@ def advance(db, dep, s, actor, args, signals):
             exact(args, fields)
             require(r["phase"] == "queued", "This step is not queued.")
             r.update(phase="working", producer=actor.thread)
+        elif op == "block":
+            exact(args, fields + " evidence")
+            require(r["phase"] == "working", "Only report a blocker for current work.")
+            # Distinct from handoff so an older coordinator cannot accept it as a patch.
+            r.update(phase="blocked", blocker=_evidence(args["evidence"]))
         elif op == "finish":
             exact(args, fields + " patch evidence")
             require(
@@ -512,14 +522,17 @@ def advance(db, dep, s, actor, args, signals):
             raise ValueError("Unknown lane operation.")
         else:
             exact(args, fields)
-    if op == "handoff":
+    if op in ("handoff", "block"):
         require(
-            r["phase"] == "accepted" and (not step.get("canonical") or r.get("canonical_receipt")),
+            op == "block"
+            or r["phase"] == "accepted"
+            and (not step.get("canonical") or r.get("canonical_receipt")),
             "The required source owners must accept first.",
         )
         require(s["owners"][coord] == _pin(db, coord), "Coordinator changed.")
         r["request"] = _send(db, dep, actor, coord, dict(lane=name, node=step["id"], **r), signals)
-        r["phase"] = "handoff"
+        if op == "handoff":
+            r["phase"] = "handoff"
     return _row(s, name)
 
 
@@ -712,13 +725,13 @@ def continuation(db, root, lane, cycle, turn, item, delay, cutoff):
         r
         and (
             seat == lane
-            and r["phase"] in ("working", "handoff")
+            and r["phase"] in ("working", "handoff", "blocked")
             or seat == coord
             and r["phase"] == "working"
         ),
         "No pending lane producer.",
     )
-    producer = coord if r["phase"] == "handoff" else lane
+    producer = coord if r["phase"] in ("handoff", "blocked") else lane
     require(_pin(db, producer) == s["owners"][producer], "Producer changed.")
     writer = db.execute(
         "SELECT endpoint FROM generations WHERE native_thread=?", (s["owners"][producer]["thread"],)
@@ -728,14 +741,20 @@ def continuation(db, root, lane, cycle, turn, item, delay, cutoff):
     )
     require(
         not db.execute(
-            "SELECT 1 FROM effects WHERE lineage=? AND status='unknown'", (root.lineage,)
+            "SELECT 1 FROM effects WHERE lineage IN (?,?) AND status='unknown'",
+            (root.lineage, s["owners"][producer]["lineage"]),
         ).fetchone(),
         "Unknown effect.",
     )
-    if r["phase"] == "handoff":
+    if r["phase"] in ("handoff", "blocked"):
         msg = mail._message(db, r["request"])
         require(
             msg["status"] in ("pending", "claimed")
+            and msg["kind"] == "lane-request"
+            and (msg["sender"], msg["sender_epoch"]) == (root.lineage, root.epoch)
+            and (msg["recipient"], msg["recipient_epoch"])
+            == (s["owners"][coord]["lineage"], s["owners"][coord]["epoch"])
+            and mail._eligible(db, msg, mail.MailWindow())
             and not db.execute(
                 "SELECT 1 FROM messages WHERE reply_to=?", (r["request"],)
             ).fetchone(),

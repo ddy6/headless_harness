@@ -513,7 +513,7 @@ def describe(view):
 
 
 def render(payload):
-    for key in ("migration", "sidecar", "controller", "custody"):
+    for key in ("migration", "sidecar", "controller", "custody", "bridge"):
         if key in payload:
             print(json.dumps(payload[key], indent=2))
             return
@@ -549,7 +549,14 @@ def render(payload):
 def register(commands, output_flag):
     team = commands.add_parser("team", help="manage private launch names")
     actions = team.add_subparsers(dest="action", required=True)
+    from .bridge_gateway import options
     from .custody_gateway import ACTIONS
+
+    for op in ("peer", "notify"):
+        shortcut = actions.add_parser(op, help="Use the original owner's private bridge")
+        shortcut.add_argument("name")
+        options(shortcut, op)
+        output_flag(shortcut)
 
     custody = actions.add_parser("custody", help="Inspect or transfer an existing native family")
     custody.add_argument("name")
@@ -615,6 +622,8 @@ def register(commands, output_flag):
             parser.add_argument("--seat")
             parser.add_argument("--accept-startup", action="store_true")
         if op in ("launch", "resume"):
+            if op == "resume":
+                options(parser, op)
             modes = parser.add_mutually_exclusive_group()
             if op == "launch":
                 modes.add_argument(
@@ -630,6 +639,19 @@ def register(commands, output_flag):
 
 
 def dispatch(args):
+    if args.action in ("peer", "notify") or (
+        args.action == "resume"
+        and (
+            getattr(args, "preview", False)
+            or any(
+                getattr(args, k, None) is not None
+                for k in ("m", "id", "owner_fd", "expires", "confirm")
+            )
+        )
+    ):
+        from . import bridge_gateway
+
+        return bridge_gateway.dispatch(args)
     if args.action == "custody":
         from . import custody_gateway
 
