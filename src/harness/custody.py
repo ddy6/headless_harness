@@ -413,6 +413,10 @@ def _latest(db, name, identity):
     return head
 
 
+def _review(record, pin):
+    return digest([record["receipt"], pin, record["marks"]])
+
+
 def _public(record):
     return {
         k: record[k]
@@ -544,7 +548,7 @@ class Registry:
                         "Unaccounted native activity. Reconcile with the original owner.",
                     )
                     pin = _pin(s)
-                    review = digest([h["receipt"], pin, marks])
+                    review = _review(h, pin)
                     if action == "preview":
                         return dict(
                             **_public(h),
@@ -597,7 +601,8 @@ class Registry:
                             and marks == h["marks"],
                             "Stale transfer. Cancel the exact preparation and review again.",
                         )
-                        return _public(_append(db, h, action, "transferred", "harness"))
+                        transfer = _append(db, h, action, "transferred", "harness")
+                        return dict(_public(transfer), next_review=_review(transfer, pin))
                     route = "original" if action == "original" else "harness"
                     require(
                         phase in {"available", "transferred"}
@@ -650,6 +655,11 @@ class Registry:
         with self._tx(key, write=True) as (db, h):
             require(h == intent, "Open receipt changed during attachment.")
             done = _append(db, h, "detached", "available", h["owner"], marks=marks)
-            return dict(
+            result = dict(
                 **_public(done), at_resume=attached.preferences, preferences=final.preferences
             )
+            # An ordinary return still goes through the full inspection. Bind it to
+            # the new history watermark and this writer, never to old preferences.
+            if done["owner"] == "harness":
+                result["next_review"] = _review(done, _pin(final))
+            return result

@@ -62,19 +62,56 @@ before moving to the next one.
 ```sh
 harness team custody forest --gateway "$gateway" --prepare "$review"
 harness team custody forest --gateway "$gateway" --adopt "$prepared_receipt"
-harness team custody forest --gateway "$gateway"
-harness team custody forest --gateway "$gateway" --resume "$new_review"
+harness team custody forest --gateway "$gateway" --resume "$next_review"
 ```
 
 Preparation reserves the exact generation and fences both routes. Adoption
 compares the reservation, original writer instance, authority, ancestry and
 history again, then records Harness as sole launcher. A duplicate or stale
-request is refused. Resume accepts only a fresh preview of the current receipt.
+request is refused. The successful adoption response includes `next_review`.
+Save it privately with the exact name, gateway and receipt after checking the
+returned binding. Use it for the last command above. A successful managed
+detach supplies the following `next_review`, so daily return takes one command
+on an unchanged host. Each value binds the latest receipt, writer, authority
+and completed turn history. Resume repeats the full inspection under the
+owner's gate before recording intent. It never applies a saved preference.
+
+If a reply is missing, inspect status first. Never submit a second open as
+a probe. Status reports durable custody only. After recovery, or when an
+earlier client lacks this field, first verify the host and reconcile prior
+attempts. Run a new read-only preview and inspect its `review` before a
+distinct authorized resume.
+
 The original host attaches its authenticated foreground terminal, verifies the
 exact root and waits for detach. Confirm prior root and child turns before
 continuing. After detach verify the new receipt, identities and expected turn
 counts. On a cold start or matched client update, use the same owner ledger
 and native home, a verified current server and a new preview.
+
+## Rehearse mixed ownership
+
+Start two independent disposable sets with equivalent marker turns, saved
+choices, histories and duties. Keep a separate authority and ledger for each.
+Run one set through the predecessor and transfer one family at a time in
+the other. Repeat in every order. At each boundary verify the original
+route for untouched families, sole new route for transferred families and
+unrelated clients' inability to open the same parent. Check both directions
+of the [peer bridge](peer-bridge.md) using separate grants and correlated
+receipts. Keep independent maintenance outside lane rotation and startup.
+
+For each family record the outcome, operator command count including required
+previews, actual effective permissions, ancestor and turn checks, recipients,
+graph position, spent resources, remaining allowance and unresolved attempts.
+Exercise cancellation, unused restoration, interrupted open and recovery on
+separate trials. Recheck after changing preferences during preparation, while
+parked and on reconnect. Keep the newest supported choice. An unavailable
+one needs an explicit replacement on the same owner. Recheck conflicting
+terminal edits before changing defaults.
+
+Record a hold for missing proof of any mandatory capability. Simulated
+history, offline service results and transport receipts cannot establish
+native continuity, effective access or device delivery. Require explicit
+operator approval of the exact family and handoff before a real transfer.
 
 ## Lost response or interruption
 

@@ -488,8 +488,14 @@ def test_operator_protocol(owner, capsys):
     assert client("--status") == prep
     ad = client("--adopt", prep["receipt"])
     client("--adopt", prep["receipt"], rc=3)
+    review = ad.pop("next_review")
     assert client("--status") == ad
-    assert client("--resume", client()["review"])["action"] == "detached"
+    done = client("--resume", review)
+    assert done["action"] == "detached"
+    again = client("--resume", done["next_review"])
+    assert again["action"] == "detached"
+    client("--resume", done["next_review"], rc=3)
+    assert client("--status")["receipt"] == again["receipt"]
 
 
 def test_compressed_backing_via_native_pages(owner):
@@ -732,3 +738,141 @@ def test_supported_changes_in_native_replies_keep_same_root(owner, tmp_path):
     assert result["binding"] == initial["binding"]
     assert result["at_resume"] == owner.obs.preferences
     assert len(owner.messages[owner.base.root]) == 2
+
+
+@pytest.mark.parametrize("after_open", [False, True])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "authority",
+        "history",
+        "clock",
+        "locked",
+        "pending",
+        "instance",
+        "build",
+        "offline",
+        "unsupported",
+    ],
+)
+def test_next_review_requires_fresh_inspection(owner, after_open, fault):
+    ticket = owner.request("adopt", owner.prepare())["next_review"]
+    if after_open:
+        ticket = owner.request("resume", ticket)["next_review"]
+    assert ticket == owner.request()["review"]
+    old = owner.registry.path.read_bytes()
+    root = owner.base.root
+    if fault == "authority":
+        owner.obs = replace(owner.obs, effective_profiles={})
+    elif fault == "history":
+        owner.messages[root][-1] = turn("rewritten")
+    elif fault == "clock":
+        owner.rows[root]["createdAt"] += 1
+    elif fault == "locked":
+        owner.foreign = True
+    elif fault == "pending":
+        owner.obs = replace(owner.obs, settled=False)
+    elif fault == "instance":
+        owner.obs = replace(owner.obs, server_instance="new-writer")
+    elif fault == "build":
+        owner.obs = replace(owner.obs, client_build="v2", server_build="v2")
+    elif fault == "offline":
+
+        def unavailable(*_):
+            raise ConnectionError
+
+        owner.rpc = unavailable
+    else:
+        owner.obs = replace(owner.obs, supported=False)
+    owner.registry = c.Registry(owner.registry.path.parent)
+    with pytest.raises(conflict):
+        owner.request("resume", ticket)
+    assert owner.registry.path.read_bytes() == old
+    assert sum(m == "thread/resume" for m, _ in owner.calls) == int(after_open)
+
+
+def test_return_after_interrupted_detach_needs_owner_reconciliation(owner):
+    adoption = owner.request("adopt", owner.prepare())
+    owner.done = False
+    with pytest.raises(conflict):
+        owner.request("resume", adoption["next_review"])
+    owner.registry = c.Registry(owner.registry.path.parent)
+    intent = owner.request("status")
+    assert intent["phase"] == "opening" and "next_review" not in intent
+    with pytest.raises(conflict):
+        owner.request("resume", adoption["next_review"])
+    owner.obs = replace(owner.obs, reconciled_attempt=intent["receipt"])
+    recovered = owner.request("recover", intent["receipt"])
+    assert "next_review" not in recovered
+    with pytest.raises(conflict):
+        owner.request("resume", adoption["next_review"])
+    assert sum(m == "thread/resume" for m, _ in owner.calls) == 1
+    assert owner.request()["actors"][0]["turns"] == 2
+
+
+def test_independent_families_share_checkout_without_sharing_returns(tmp_path):
+    project = tmp_path / "project"
+    subprocess.run(["git", "init", "--template=", "-q", project], check=True)
+    paths = [tmp_path / "original", tmp_path / "candidate"]
+    groups = []
+    for path in paths:
+        path.mkdir(mode=0o700)
+        hosts = {}
+        for name in ("cedar", "palm", "alder", "willow", "maple"):
+            h = Owner(project)
+            h.base = replace(h.base, name=name)
+            h.obs = replace(h.obs, family=h.base)
+            h.paginate = True
+            hosts[name] = h
+        ledger = c.Registry.provision(path, [h.base for h in hosts.values()])
+        for h in hosts.values():
+            h.registry = ledger
+        groups.append(hosts)
+    original, candidate = groups
+    for i, name in enumerate(candidate):
+        ref, h = original[name], candidate[name]
+        ledger = h.registry
+        before = {n: ledger.status(n) for n in candidate if n != name}
+
+        def request(action="preview", ticket=None):
+            return ledger.request(h, name, action, ticket)
+
+        start = request()
+        assert start["owner"] == "original" and ref.base.root != h.base.root
+        change = dict(model=f"alternate-{i}", effort=None, tier="fast")
+        h.obs = replace(h.obs, preferences=change)
+        prepared = request("prepare", start["review"])
+        h.obs = replace(h.obs, supported=False)
+        with pytest.raises(conflict):
+            request("adopt", prepared["receipt"])
+        parked = dict(model="compatible", effort="high", tier="default")
+        h.obs = replace(h.obs, preferences=parked, supported=True)
+        transfer = request("adopt", prepared["receipt"])
+        other = next(iter(before))
+        with pytest.raises(conflict):
+            ledger.request(candidate[other], other, "resume", transfer["next_review"])
+        with pytest.raises(conflict):
+            ledger.original(h, name, transfer["next_review"])
+        ticket = transfer["next_review"]
+        for choice in (parked, change):
+            ref.obs = replace(ref.obs, preferences=choice)
+            h.obs = replace(h.obs, preferences=choice)
+            old = ref.registry.original(ref, name, ref.registry.request(ref, name)["review"])
+            ledger = h.registry = c.Registry(paths[1])
+            new = request("resume", ticket)
+            assert "next_review" not in old
+            assert old["at_resume"] == new["at_resume"] == new["preferences"] == choice
+            assert old["action"] == new["action"] == "detached"
+            assert new["binding"] == start["binding"]
+            assert [a["turns"] for a in ref.registry.request(ref, name)["actors"]] == [
+                a["turns"] for a in request()["actors"]
+            ]
+            with pytest.raises(conflict):
+                request("resume", ticket)
+            ticket = new["next_review"]
+        for host in (ref, h):
+            for actor in host.base.actors:
+                records = host.messages[actor.thread]
+                assert c.turn_digest(records[0]) == actor.history[0]
+                assert len(records) == (3 if actor.parent is None and actor.slot == "root" else 1)
+        assert {n: ledger.status(n) for n in before} == before
