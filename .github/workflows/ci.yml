@@ -18,15 +18,19 @@ jobs:
   check:
     name: Checks (${{ matrix.os }}, Python ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             python: "3.11"
+            timeout: 15
+            pytest_args: ""
           - os: macos-15
             python: "3.12"
+            timeout: 30
+            pytest_args: "--durations=0 --durations-min=0"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
@@ -36,6 +40,8 @@ jobs:
           cache-dependency-path: requirements-dev.txt
       - run: python -I -m pip install -r requirements-dev.txt
       - name: Source checks
+        env:
+          PYTEST_ADDOPTS: ${{ matrix.pytest_args }}
         run: python -I scripts/ci.py --stage source
       - name: Verify the installed MCP entry point
         run: |
