@@ -1,0 +1,510 @@
+capability	owner	screen	contract	scenario
+alias/help	Workspace	Command search	read	Same help at every depth, no dispatch (-h → --help)
+alias/json	Workspace	Command search	read	Compare schema and exit, preserve placement and remainder semantics (global --json → local --json where registered)
+alias/launch-graph	Teams	New generation	open	Explicit managed participant enrollment, never infer coordinator (--graph → --graph-mode participant)
+alias/module	Workspace	Command search	read	Same installed main and arguments, never interpolate user input (python -m harness → harness)
+alias/notification-complete	Coordination	Alert receipts	owner	Single stable event and allowance across aliases and epochs (--kind complete → --kind completion)
+alias/open-graph	Teams	Terminal switcher	open	Verify effective mode for fresh managed opening, separately refuse incompatible saved mode (--graph → --graph-mode participant)
+app/acceptance/accessibility	Acceptance	Acceptance	read	Test keyboard order, VoiceOver, contrast, appearance, larger text, localization and reduced motion with native controls
+app/acceptance/operator	Acceptance	Acceptance	read	Record paired human tasks, errors and discovery separately from scripts and require explicit operator acceptance
+app/acceptance/resources	Acceptance	Acceptance	read	Compare paired installs, 1, 5 and 30 teams, cold and warm paths, first writes, idle and hidden helpers against retained budgets
+app/connection/authority	Workspace	Connection	owner	Compare preview, exact confirmation, observed result and refreshed state under the same backend authority
+app/connection/cancel	Workspace	Connection	read	Cancel owned reads, reap helpers and keep writes with missing replies pending for owner reconciliation
+app/connection/lifecycle	Workspace	Connection	read	Bound lazy reads, coalesce events and reject reordered results after switching workspace or dismissing the view
+app/connection/progress	Workspace	Connection	read	Match request and operation IDs, show progress and deadlines and reject malformed or oversized replies
+app/connection/redaction	Workspace	Connection	read	Verify private payloads, handles and paths stay out of logs, menus, pasteboard, history and diagnostics
+app/help/discover	Workspace	Help	read	Find task help, compatibility and recovery from a clean account without CLI syntax or configuration edits
+app/recovery/adoption	Administration	Recovery	read	Keep all held readiness rows visible and permit no takeover without a verified named handoff
+app/recovery/restore	Administration	Recovery	owner	Inspect and compare backup, isolate an interrupted writer first and require explicit safe destination
+app/recovery/rollback	Administration	Recovery	owner	Cancel only unused preparation and reconcile forward after intent with both paths fenced
+app/root settings/concurrency	Teams	Root settings	owner	Reject stale two-terminal saves and replace unavailable choices on the same lineage without losing a handle
+app/root settings/defaults	Teams	Root settings	owner	Edit or reset one root default while parked, reopen and compare a fresh launch separately from reconnect
+app/root settings/session	Teams	Root settings	owner	Compare native thread picker and Fast readback with effective choices, keeping siblings and saved settings unchanged
+app/root settings/user	Teams	Root settings	owner	Separate user-wide save from root and thread changes and wait for exact native readback
+app/settings/permissions	Administration	Settings	read	Compare configured and loaded rights, endpoints, protected data and effect on next launch
+app/setup/checkout	Workspace	Setup	owner	Initialize an existing checkout after preview of generated files and preserve dirty and staged edits
+app/setup/discover	Workspace	Setup	read	Find a trusted installed CLI, resolve the exact executable and schema and refuse a stale or incompatible path
+app/setup/missing	Workspace	Setup	read	Diagnose absent, incompatible or hung backend, offer a path change or retry a safe read and retain the old selection
+app/setup/templates	Workspace	Setup	owner	Browse preset and saved template versions, inspect included roles and assets and round-trip the chosen revision
+app/setup/trust	Workspace	Setup	owner	Show trust status and route to native approval, then reread success or denial without changing policy directly
+app/setup/update	Workspace	Setup	owner	Compare connected and retained builds, explain pending updates and reconnect only through a supported installer
+app/setup/workspace	Workspace	Setup	read	Choose or create a workspace with a folder picker and distinguish two worktrees of the same repository
+app/teams/cardinality	Teams	Teams	read	Compare three distinct teams with a separate one-root two-child family, then vary each count independently
+app/teams/carousel	Teams	Teams	read	Inspect recent terminals and explicitly focus the verified original once during a reconnect race
+app/teams/density	Teams	Teams	read	Keep stable IDs through duplicate labels, empty roster, stale snapshots, reorder, resize, archived seats and loss
+app/teams/history	Teams	Teams	read	Remove Birch, inspect Damson explicitly, hold invalid history both ways and recover on reconnect without replay
+app/teams/map	Teams	Teams	read	Pan, zoom to fit, filter and inspect owner and peer routes without revealing message contents
+app/teams/outline	Teams	Teams	read	Select arbitrary depth and collapsed branches in accessible outline with pins and exact breadcrumb return
+app/teams/providers	Teams	Teams	owner	Show existing provider choices, private interaction and original terminal recovery with no duplicate opening
+app/teams/shared	Teams	Teams	read	Synchronize map, searchable table, outline, wheel, inspector and terminal strip without retargeting a pending confirmation
+app/teams/wheel	Teams	Teams	read	Select a team or generation by wheel, keys or AX adjustment and offer static reduced-motion feedback
+app/usage/compare	Administration	Usage	read	Contrast opt-in state, coverage, root and child totals and bounded export across worktrees
+app/work/approvals	Coordination	Work	owner	Show real pending decisions and native approvals without synthesizing delivery or completion
+app/work/coordination	Coordination	Work	read	Separate lane source acceptance from shared Git writer and display redacted account and service receipts
+app/work/graph	Coordination	Work	read	Inspect dependencies, timeline, queue and revision diff including stale drafts, returns and blocked attempts
+app/work/inbox	Coordination	Work	read	Distinguish actor, destination, expiry, queue, busy, original claim and uncertain response
+app/work/wait	Coordination	Work	read	Inspect owner, due time, effective fallback and held returns with original budget intact
+app/workspace/inspector	Workspace	Workspace	read	Show exact workspace, selection, prerequisites, disabled reason and last receipt without exposing private content
+app/workspace/search	Workspace	Workspace	read	Find a goal through keyboard search, pointer menus and contextual actions with stable focus restoration
+app/workspace/states	Workspace	Workspace	read	Distinguish loading, empty, offline, locked, stale, denied, unavailable, conflict and uncertain results
+app/workspace/undo	Workspace	Workspace	read	Offer undo only for supported reversals and show explicit recovery for irreversible or unsettled operations
+cli/access	Administration	Repository access	group	Find access actions and verify every child
+cli/access/apply	Administration	Repository access	ticket	Consume the matching seat ticket once and show pending versus loaded mode
+cli/access/cancel	Administration	Repository access	cancel	Invalidate only the pending access proposal and retain existing rights
+cli/access/preview	Administration	Repository access	preview	Review proposed mode and Git and API host sets without changing loaded rights
+cli/access/reset	Administration	Repository access	preview	Review inherited access before clearing the seat override
+cli/access/status	Administration	Repository access	read	Compare saved and effective repository access for this seat
+cli/backup	Administration	Backup	export	Create a new verified snapshot only after isolating interrupted writers
+cli/child	Teams	Child slots	group	Find child actions and verify every child
+cli/child/instructions	Teams	Child slots	internal	Resolve pinned slot instructions for the matching child bootstrap only
+cli/child/request	Teams	Child slots	actor	Request the named on-demand slot on the verified parent only
+cli/compact	Administration	Compaction	restore	Review eligibility and grace period before explicit irreversible payload cleanup
+cli/doctor	Administration	Doctor	diagnose	Inspect provider or host, ledger and migration readiness, isolating migration from diagnostics
+cli/domains	Administration	Network domains	group	Find domains actions and verify every child
+cli/domains/add	Administration	Network domains	preview	Review adding one validated hostname and affected future sessions
+cli/domains/cancel	Administration	Network domains	cancel	Invalidate the host ticket and leave domains intact
+cli/domains/confirm	Administration	Network domains	ticket	Apply exactly the reviewed host set once
+cli/domains/list	Administration	Network domains	read	Inspect exact saved and loaded hostnames per deployment
+cli/domains/remove	Administration	Network domains	preview	Review removing one hostname and any still-loaded permissions
+cli/global	Workspace	Command search	group	Find all actions and verify every child
+cli/graph	Coordination	Execution graph	group	Find graph actions and verify every child
+cli/graph/apply	Coordination	Execution graph	edit	Validate the plan then apply only against the reviewed revision
+cli/graph/complete	Coordination	Execution graph	owner	Record an authorized outcome and evidence on the exact outstanding operator node
+cli/graph/delivery	Coordination	Execution graph	owner	Record an observed delivery disposition against its reservation
+cli/graph/draft	Coordination	Execution graph	export	Create one new editable plan without reserving work
+cli/graph/pause	Coordination	Execution graph	owner	Pause dispatch with evidence and retain in-flight reservations
+cli/graph/rebind-coordinator	Coordination	Execution graph	owner	Review the old and new coordinator tuples and transfer only when settled
+cli/graph/reconcile	Coordination	Execution graph	owner	Resolve the held occurrence with evidence and matching native turn
+cli/graph/reserve	Coordination	Execution graph	owner	Reserve the current operator node once for the assigned seat
+cli/graph/resume	Coordination	Execution graph	owner	Resume only after outstanding work has been reconciled
+cli/graph/status	Coordination	Execution graph	read	Inspect revision, queue, owner and blocked cursor
+cli/handoff	Teams	Handoff	group	Find handoff actions and verify every child
+cli/handoff/prepare	Teams	Handoff	actor	Prepare a bounded summary and next decision for the original lineage
+cli/harness-mcp	Administration	Diagnostics / integrations	internal	Inspect the explicitly registered worktree through the restricted MCP server
+cli/inbox	Coordination	Inbox	group	Find inbox actions and verify every child
+cli/inbox/ack	Coordination	Inbox	actor	Set the exact claim disposition and retain its delivery history
+cli/inbox/claim	Coordination	Inbox	actor	Claim one unclaimed message once on the bound generation
+cli/inbox/list	Coordination	Inbox	read	Inspect bounded pending items for the exact mailbox
+cli/init	Workspace	Workspace setup	edit	Initialize or reconcile an existing worktree with the reviewed template and startup roles
+cli/job	Coordination	Job inspector	group	Find job actions and verify every child
+cli/job/cancel	Coordination	Job inspector	actor	Request cooperative stop once and inspect the same job after a lost response
+cli/job/result	Coordination	Job inspector	read	Retrieve a verified result for the original job only
+cli/job/start	Coordination	Job inspector	actor	Start the approved workload once through its bound controller with an argument vector
+cli/job/status	Coordination	Job inspector	read	Distinguish stored job state from fresh controller evidence
+cli/jobs	Coordination	Jobs	read	Find registered jobs by seat and owner
+cli/lanes	Coordination	Lane administration	group	Find lanes actions and verify every child
+cli/lanes/apply	Coordination	Lane administration	ticket	Consume the expected plan ticket and verify enrolled ownership
+cli/lanes/batch-grant	Coordination	Lane administration	owner	Review provider, purpose, operation order, budget and role bindings before grant
+cli/lanes/batch-revoke	Coordination	Lane administration	owner	Stop unspent operations without losing original receipts
+cli/lanes/batch-status	Coordination	Lane administration	read	Inspect grants, acknowledgments and remaining operations without provider contact
+cli/lanes/preview	Coordination	Lane administration	preview	Review the private plan, exact roles, worktrees and Git boundaries
+cli/lanes/release	Coordination	Lane administration	owner	Release the exact lane occurrence only with matching evidence
+cli/lanes/service-ack	Coordination	Lane administration	owner	Acknowledge the original service event only
+cli/lanes/service-grant	Coordination	Lane administration	owner	Verify service type, recipient, loaded rights, expiry and exact allowance
+cli/lanes/service-revoke	Coordination	Lane administration	owner	Revoke future use and preserve all uncertain and spent requests
+cli/lanes/service-status	Coordination	Lane administration	read	Inspect grants and redacted receipts for the selected service owner
+cli/lanes/status	Coordination	Lane administration	read	Inspect active occurrences, dependencies and outstanding decisions
+cli/launch	Teams	New generation	open	Preview a new generation and verify its settings, slots and graph enrollment
+cli/lineage	Teams	History	group	Find lineage actions and verify every child
+cli/lineage/history	Teams	History	read	Trace assigned seats, generations and transitions without reading private content
+cli/mail	Coordination	Outbox	group	Find mail actions and verify every child
+cli/mail/send	Coordination	Outbox	actor	Send one authorized body reference with stable ID and optional reply binding
+cli/open	Teams	Terminal switcher	open	Choose attach, new terminal, resume or pending return using verified provider and pane
+cli/park	Teams	Park	actor	Park an attested owner only when outstanding work allows
+cli/peers	Coordination	Peer routes	read	Find the precise source and destination routing state
+cli/peers/link	Coordination	Peer routes	owner	Grant one direction between the exact deployment and generation pair
+cli/peers/links	Coordination	Peer routes	read	Inspect current and stale directional links for the chosen deployment
+cli/peers/unlink	Coordination	Peer routes	owner	Revoke only the reviewed link and retain prior claim state
+cli/permissions	Administration	Permissions	group	Find permissions actions and verify every child
+cli/permissions/development	Administration	Permissions	edit	Select the development profile and verify its effective scope
+cli/permissions/read-only	Administration	Permissions	edit	Choose read-only access and surface existing writable sessions
+cli/permissions/status	Administration	Permissions	read	Compare loaded profile with saved permissions for one seat
+cli/permissions/workspace-write	Administration	Permissions	edit	Select workspace writes and verify protected paths stay excluded
+cli/rebind	Teams	Worktree identity	edit	Move the explicit deployment reference after checking old and new worktree identity
+cli/recovery	Administration	Recovery	group	Find recovery actions and verify every child
+cli/recovery/compare	Administration	Recovery	read	Compare snapshot and current state and mark incompatible restoration
+cli/recovery/inspect	Administration	Recovery	read	Inspect a snapshot with no active state change
+cli/recovery/opening	Administration	Recovery	owner	Compare opening evidence before explicitly settling an interrupted attempt
+cli/refresh	Teams	Refresh	actor	Prepare the next generation without losing outstanding claims
+cli/restore	Administration	Restore	restore	Inspect a verified snapshot and restore into a separate authorized destination
+cli/resume	Teams	Reconnect	actor	Reconnect the exact generation with a supported choice and preserve the latest settings
+cli/retention	Administration	History pins	group	Find retention actions and verify every child
+cli/retention/pin	Administration	History pins	edit	Keep the exact message payload with an audit reason
+cli/retention/unpin	Administration	History pins	edit	Remove the matching retention pin without compacting
+cli/retire	Teams	Retire	actor	Retire a settled generation and retain its history
+cli/role	Teams	Role editor	group	Find role actions and verify every child
+cli/role/create	Teams	Role editor	edit	Derive a new role from the specified base
+cli/role/edit	Teams	Role editor	edit	Edit role instructions through a native draft and preserve concurrent edits
+cli/role/import	Teams	Role editor	edit	Preview and import a pinned role reference with matching assets
+cli/role/list	Teams	Role editor	read	Compare current role definitions and revisions
+cli/role/mail	Teams	Role editor	group	Find role mail actions and verify every child
+cli/role/mail/set	Teams	Role editor	edit	Set ordered primary and fallback handlers without transferring spent sends
+cli/role/save	Teams	Role editor	edit	Save a portable role revision under the chosen name with reviewed dependencies
+cli/role/set	Teams	Role editor	edit	Update only the specified model, effort and duties
+cli/role/slot	Teams	Role editor	group	Find role slot actions and verify every child
+cli/role/slot/add	Teams	Role editor	edit	Add a scoped startup or demand slot and verify the count
+cli/role/slot/list	Teams	Role editor	read	Inspect slot limits, roles and triggers
+cli/role/slot/remove	Teams	Role editor	edit	Remove the slot definition while preserving existing work
+cli/role/slot/set	Teams	Role editor	edit	Change only the specified slot settings and retain active children
+cli/root	Teams	Root inspector	group	Find root actions and verify every child
+cli/root/add	Teams	Root inspector	edit	Add a named root with verified role, worktree, provider and lineage choice
+cli/root/archive	Teams	Root inspector	edit	Hide the verified retired lineage and retain its history
+cli/root/branch	Teams	Root inspector	open	Branch at the selected turn or inspect the exact unresolved fork without duplicating it
+cli/root/list	Teams	Root inspector	read	Filter current, retired and archived roots by stable identity
+cli/root/set	Teams	Root inspector	edit	Update explicit root defaults without editing siblings or restarting work
+cli/root/settings	Teams	Root quick settings	ticket	Compare effective session with saved root defaults, preview changes and reject stale saves
+cli/root/show	Teams	Root inspector	read	Inspect exact retired lineage and generation evidence
+cli/root/unarchive	Teams	Root inspector	edit	Restore archived visibility without a new launch
+cli/root/unset	Teams	Root inspector	edit	Restore inheritance only for selected fields including service tier
+cli/route	Coordination	Route editor	group	Find route actions and verify every child
+cli/route/allow	Coordination	Route editor	owner	Allow a single directional lineage route
+cli/route/revoke	Coordination	Route editor	owner	Revoke only that direction without replaying messages
+cli/status	Administration	Diagnostics	read	Inspect deployment or seat reservations and startup state including WAIT when present
+cli/team	Teams	Team inspector	group	Find team actions and verify every child
+cli/team/controller	Teams	Team inspector	ticket	Bind the reviewed private controller to one process grant
+cli/team/custody	Teams	Existing team / custody	owner	Review original history, transfer once or reconcile the exact opening receipt
+cli/team/family	Teams	Team inspector	edit	Review optional or exceptional capacity without replacing active children
+cli/team/launch	Teams	Team inspector	open	Open the chosen named team or recover its pending detached pane once
+cli/team/list	Teams	Team inspector	read	Find registered shortcuts without conflating same-name seats
+cli/team/migration	Teams	Team inspector	owner	Compare named handoff references and inspect the original decision and recovery state
+cli/team/name	Teams	Team inspector	edit	Reserve a distinct team shortcut on the intended seat
+cli/team/notify	Coordination	Alert receipts	owner	Review and deduplicate an authorized alert against its original recipient and quiet period
+cli/team/peer	Coordination	Peer inbox	owner	Inspect exact owner peer traffic and correlate send, status, pickup and acknowledgment
+cli/team/preview	Teams	Team inspector	preview	Inspect the resolved named team and next action
+cli/team/refresh	Teams	Team inspector	owner	Inspect or request a refresh and confirm or cancel the original ticket
+cli/team/rename	Teams	Team inspector	edit	Rename the shortcut without changing its bound identity
+cli/team/resume	Teams	Team inspector	open	Return to the same named owner, with separately authorized queued input if requested
+cli/team/sidecar	Teams	Team inspector	ticket	Register only the unused independent seat, preserving the main roster
+cli/team/status	Teams	Team inspector	read	Resolve one shortcut and check lineage, generation, readiness and holds
+cli/team/unlink	Teams	Team inspector	edit	Remove only the selected shortcut and preserve its team
+cli/teams	Teams	Workspace	read	Browse registered deployments including empty and unavailable worktrees
+cli/teams/control	Teams	Connection / control helper	internal	Bind an owned stdio session to the selected executable and reject mismatched responses
+cli/teams/dashboard	Teams	Workspace	open	Open the existing local dashboard with the requested read-only or control mode
+cli/teams/usage	Teams	Deployment usage	read	Read one deployment and optional seat without crossing into a sibling
+cli/template	Workspace	Templates	group	Find template actions and verify every child
+cli/template/save	Workspace	Templates	edit	Save a portable version with asset and role pins and reload it in a fresh workspace
+cli/usage	Administration	Usage	read	Inspect usage and collection coverage for all or one seat
+cli/usage/dashboard	Administration	Usage	export	Export an offline report with bounded comparison worktrees and optional browser opening
+cli/usage/disable	Administration	Usage	edit	Stop future collection while retaining existing history
+cli/usage/enable	Administration	Usage	edit	Opt in to collection with reviewed retention and thread limits
+mode/compact/apply	Administration	Compaction	restore	Review eligibility and grace period before explicit irreversible payload cleanup · apply
+mode/compact/preview	Administration	Compaction	preview	Review eligibility and grace period before explicit irreversible payload cleanup · preview
+mode/doctor/host	Administration	Doctor	read	Inspect provider or host, ledger and migration readiness, isolating migration from diagnostics · host
+mode/doctor/ledger	Administration	Doctor	read	Inspect provider or host, ledger and migration readiness, isolating migration from diagnostics · ledger
+mode/doctor/migrate	Administration	Doctor	diagnose	Inspect provider or host, ledger and migration readiness, isolating migration from diagnostics · migrate
+mode/doctor/provider	Administration	Doctor	read	Inspect provider or host, ledger and migration readiness, isolating migration from diagnostics · provider
+mode/doctor/self-test	Administration	Doctor	diagnose	Inspect provider or host, ledger and migration readiness, isolating migration from diagnostics · self-test
+mode/graph/apply/apply	Coordination	Execution graph	edit	Validate the plan then apply only against the reviewed revision · apply
+mode/graph/apply/preview	Coordination	Execution graph	preview	Validate the plan then apply only against the reviewed revision · preview
+mode/init/initialize	Workspace	Workspace setup	edit	Initialize or reconcile an existing worktree with the reviewed template and startup roles · initialize
+mode/init/preview	Workspace	Workspace setup	preview	Initialize or reconcile an existing worktree with the reviewed template and startup roles · preview
+mode/init/reconcile	Workspace	Workspace setup	edit	Initialize or reconcile an existing worktree with the reviewed template and startup roles · reconcile
+mode/job/result/controller	Coordination	Job inspector	read	Retrieve a verified result for the original job only · controller
+mode/job/result/stored	Coordination	Job inspector	read	Retrieve a verified result for the original job only · stored
+mode/job/status/controller	Coordination	Job inspector	read	Distinguish stored job state from fresh controller evidence · controller
+mode/job/status/stored	Coordination	Job inspector	read	Distinguish stored job state from fresh controller evidence · stored
+mode/launch/dry-run	Teams	New generation	preview	Preview a new generation and verify its settings, slots and graph enrollment · dry-run
+mode/launch/managed	Teams	New generation	open	Preview a new generation and verify its settings, slots and graph enrollment · managed
+mode/launch/provider	Teams	New generation	read	Preview a new generation and verify its settings, slots and graph enrollment · provider
+mode/open/attach	Teams	Terminal switcher	open	Choose attach, new terminal, resume or pending return using verified provider and pane · attach
+mode/open/detached	Teams	Terminal switcher	open	Choose attach, new terminal, resume or pending return using verified provider and pane · detached
+mode/open/foreground	Teams	Terminal switcher	open	Choose attach, new terminal, resume or pending return using verified provider and pane · foreground
+mode/open/fresh	Teams	Terminal switcher	open	Choose attach, new terminal, resume or pending return using verified provider and pane · fresh
+mode/open/pending	Teams	Terminal switcher	open	Choose attach, new terminal, resume or pending return using verified provider and pane · pending
+mode/open/resume	Teams	Terminal switcher	open	Choose attach, new terminal, resume or pending return using verified provider and pane · resume
+mode/recovery/opening/apply	Administration	Recovery	owner	Compare opening evidence before explicitly settling an interrupted attempt · apply
+mode/recovery/opening/inspect	Administration	Recovery	read	Compare opening evidence before explicitly settling an interrupted attempt · inspect
+mode/resume/managed	Teams	Reconnect	open	Reconnect the exact generation with a supported choice and preserve the latest settings · managed
+mode/resume/native	Teams	Reconnect	actor	Reconnect the exact generation with a supported choice and preserve the latest settings · native
+mode/resume/substitute	Teams	Reconnect	open	Reconnect the exact generation with a supported choice and preserve the latest settings · substitute
+mode/root/branch/fork	Teams	Root inspector	open	Branch at the selected turn or inspect the exact unresolved fork without duplicating it · fork
+mode/root/branch/no-launch	Teams	Root inspector	open	Branch at the selected turn or inspect the exact unresolved fork without duplicating it · no-launch
+mode/root/branch/preview	Teams	Root inspector	preview	Branch at the selected turn or inspect the exact unresolved fork without duplicating it · preview
+mode/root/branch/recover	Teams	Root inspector	open	Branch at the selected turn or inspect the exact unresolved fork without duplicating it · recover
+mode/root/list/archived	Teams	Root inspector	read	Filter current, retired and archived roots by stable identity · archived
+mode/root/list/configured	Teams	Root inspector	read	Filter current, retired and archived roots by stable identity · configured
+mode/root/list/retired	Teams	Root inspector	read	Filter current, retired and archived roots by stable identity · retired
+mode/root/settings/apply	Teams	Root quick settings	ticket	Compare effective session with saved root defaults, preview changes and reject stale saves · apply
+mode/root/settings/explicit-change	Teams	Root quick settings	ticket	Compare effective session with saved root defaults, preview changes and reject stale saves · explicit-change
+mode/root/settings/inspect	Teams	Root quick settings	read	Compare effective session with saved root defaults, preview changes and reject stale saves · inspect
+mode/root/settings/pick	Teams	Root quick settings	ticket	Compare effective session with saved root defaults, preview changes and reject stale saves · pick
+mode/root/settings/reset	Teams	Root quick settings	ticket	Compare effective session with saved root defaults, preview changes and reject stale saves · reset
+mode/root/settings/upgrade	Teams	Root quick settings	ticket	Compare effective session with saved root defaults, preview changes and reject stale saves · upgrade
+mode/team/controller/confirm	Teams	Team inspector	ticket	Bind the reviewed private controller to one process grant · confirm
+mode/team/controller/preview	Teams	Team inspector	preview	Bind the reviewed private controller to one process grant · preview
+mode/team/custody/adopt	Teams	Existing team / custody	owner	Review original history, transfer once or reconcile the exact opening receipt · adopt
+mode/team/custody/cancel	Teams	Existing team / custody	owner	Review original history, transfer once or reconcile the exact opening receipt · cancel
+mode/team/custody/prepare	Teams	Existing team / custody	owner	Review original history, transfer once or reconcile the exact opening receipt · prepare
+mode/team/custody/preview	Teams	Existing team / custody	preview	Review original history, transfer once or reconcile the exact opening receipt · preview
+mode/team/custody/recover	Teams	Existing team / custody	owner	Review original history, transfer once or reconcile the exact opening receipt · recover
+mode/team/custody/restore	Teams	Existing team / custody	owner	Review original history, transfer once or reconcile the exact opening receipt · restore
+mode/team/custody/resume	Teams	Existing team / custody	owner	Review original history, transfer once or reconcile the exact opening receipt · resume
+mode/team/custody/status	Teams	Existing team / custody	read	Review original history, transfer once or reconcile the exact opening receipt · status
+mode/team/migration/activate	Teams	Team inspector	owner	Compare named handoff references and inspect the original decision and recovery state · activate
+mode/team/migration/compare	Teams	Team inspector	preview	Compare named handoff references and inspect the original decision and recovery state · compare
+mode/team/migration/prepare	Teams	Team inspector	owner	Compare named handoff references and inspect the original decision and recovery state · prepare
+mode/team/migration/reconcile	Teams	Team inspector	owner	Compare named handoff references and inspect the original decision and recovery state · reconcile
+mode/team/migration/withdraw	Teams	Team inspector	owner	Compare named handoff references and inspect the original decision and recovery state · withdraw
+mode/team/notify/complete	Coordination	Alert receipts	owner	Review and deduplicate an authorized alert against its original recipient and quiet period · complete
+mode/team/notify/completion	Coordination	Alert receipts	owner	Review and deduplicate an authorized alert against its original recipient and quiet period · completion
+mode/team/notify/confirm	Coordination	Alert receipts	owner	Review and deduplicate an authorized alert against its original recipient and quiet period · confirm
+mode/team/notify/decision	Coordination	Alert receipts	owner	Review and deduplicate an authorized alert against its original recipient and quiet period · decision
+mode/team/notify/print	Coordination	Alert receipts	preview	Review and deduplicate an authorized alert against its original recipient and quiet period · print
+mode/team/notify/progress	Coordination	Alert receipts	owner	Review and deduplicate an authorized alert against its original recipient and quiet period · progress
+mode/team/notify/stopped	Coordination	Alert receipts	owner	Review and deduplicate an authorized alert against its original recipient and quiet period · stopped
+mode/team/peer/ack	Coordination	Peer inbox	owner	Inspect exact owner peer traffic and correlate send, status, pickup and acknowledgment · ack
+mode/team/peer/confirm	Coordination	Peer inbox	owner	Inspect exact owner peer traffic and correlate send, status, pickup and acknowledgment · confirm
+mode/team/peer/list	Coordination	Peer inbox	read	Inspect exact owner peer traffic and correlate send, status, pickup and acknowledgment · list
+mode/team/peer/pickup	Coordination	Peer inbox	owner	Inspect exact owner peer traffic and correlate send, status, pickup and acknowledgment · pickup
+mode/team/peer/print	Coordination	Peer inbox	preview	Inspect exact owner peer traffic and correlate send, status, pickup and acknowledgment · print
+mode/team/peer/status	Coordination	Peer inbox	read	Inspect exact owner peer traffic and correlate send, status, pickup and acknowledgment · status
+mode/team/refresh/cancel	Teams	Team inspector	owner	Inspect or request a refresh and confirm or cancel the original ticket · cancel
+mode/team/refresh/confirm	Teams	Team inspector	owner	Inspect or request a refresh and confirm or cancel the original ticket · confirm
+mode/team/refresh/request	Teams	Team inspector	owner	Inspect or request a refresh and confirm or cancel the original ticket · request
+mode/team/refresh/review	Teams	Team inspector	preview	Inspect or request a refresh and confirm or cancel the original ticket · review
+mode/team/refresh/status	Teams	Team inspector	read	Inspect or request a refresh and confirm or cancel the original ticket · status
+mode/team/resume/ordinary	Teams	Team inspector	open	Return to the same named owner, with separately authorized queued input if requested · ordinary
+mode/team/resume/queued-confirm	Teams	Team inspector	owner	Return to the same named owner, with separately authorized queued input if requested · queued-confirm
+mode/team/resume/queued-preview	Teams	Team inspector	preview	Return to the same named owner, with separately authorized queued input if requested · queued-preview
+mode/team/sidecar/confirm	Teams	Team inspector	ticket	Register only the unused independent seat, preserving the main roster · confirm
+mode/team/sidecar/preview	Teams	Team inspector	preview	Register only the unused independent seat, preserving the main roster · preview
+mode/teams/dashboard/controls	Teams	Workspace	open	Open the existing local dashboard with the requested read-only or control mode · controls
+mode/teams/dashboard/read-only	Teams	Workspace	open	Open the existing local dashboard with the requested read-only or control mode · read-only
+mode/usage/dashboard/compare	Administration	Usage	export	Export an offline report with bounded comparison worktrees and optional browser opening · compare
+mode/usage/dashboard/open	Administration	Usage	export	Export an offline report with bounded comparison worktrees and optional browser opening · open
+mode/usage/dashboard/single	Administration	Usage	export	Export an offline report with bounded comparison worktrees and optional browser opening · single
+internal/batch/batch-ack	Coordination	Account receipts	internal	Verify batch batch-ack through Account receipts
+internal/batch/batch-comments	Coordination	Account receipts	internal	Verify batch batch-comments through Account receipts
+internal/batch/batch-metadata	Coordination	Account receipts	internal	Verify batch batch-metadata through Account receipts
+internal/batch/batch-post	Coordination	Account receipts	internal	Verify batch batch-post through Account receipts
+internal/batch/batch-readback	Coordination	Account receipts	internal	Verify batch batch-readback through Account receipts
+internal/batch/batch-request	Coordination	Account receipts	internal	Verify batch batch-request through Account receipts
+internal/bridge/ack	Coordination	Peer bridge	internal	Verify bridge ack through Peer bridge
+internal/bridge/list	Coordination	Peer bridge	internal	Verify bridge list through Peer bridge
+internal/bridge/notify	Coordination	Peer bridge	internal	Verify bridge notify through Peer bridge
+internal/bridge/peer	Coordination	Peer bridge	internal	Verify bridge peer through Peer bridge
+internal/bridge/pickup	Coordination	Peer bridge	internal	Verify bridge pickup through Peer bridge
+internal/bridge/resume	Coordination	Peer bridge	internal	Verify bridge resume through Peer bridge
+internal/bridge/status	Coordination	Peer bridge	internal	Verify bridge status through Peer bridge
+internal/continuity/inventory	Teams	Lineage recovery	internal	Verify continuity inventory through Lineage recovery
+internal/continuity/report	Teams	Lineage recovery	internal	Verify continuity report through Lineage recovery
+internal/continuity/verify	Teams	Lineage recovery	internal	Verify continuity verify through Lineage recovery
+internal/controller/cancel	Coordination	Workload recovery	internal	Verify controller cancel through Workload recovery
+internal/controller/fence	Coordination	Workload recovery	internal	Verify controller fence through Workload recovery
+internal/controller/inspect	Coordination	Workload recovery	internal	Verify controller inspect through Workload recovery
+internal/controller/start	Coordination	Workload recovery	internal	Verify controller start through Workload recovery
+internal/coordinate/accept	Coordination	Lane timeline	internal	Verify coordinate accept through Lane timeline
+internal/coordinate/block	Coordination	Lane timeline	internal	Verify coordinate block through Lane timeline
+internal/coordinate/canonical	Coordination	Lane timeline	internal	Verify coordinate canonical through Lane timeline
+internal/coordinate/delegate	Coordination	Lane timeline	internal	Verify coordinate delegate through Lane timeline
+internal/coordinate/finish	Coordination	Lane timeline	internal	Verify coordinate finish through Lane timeline
+internal/coordinate/handoff	Coordination	Lane timeline	internal	Verify coordinate handoff through Lane timeline
+internal/coordinate/pass	Coordination	Lane timeline	internal	Verify coordinate pass through Lane timeline
+internal/coordinate/start	Coordination	Lane timeline	internal	Verify coordinate start through Lane timeline
+internal/coordinate/status	Coordination	Lane timeline	internal	Verify coordinate status through Lane timeline
+internal/custody/adopt	Teams	Existing family	internal	Verify custody adopt through Existing family
+internal/custody/cancel	Teams	Existing family	internal	Verify custody cancel through Existing family
+internal/custody/prepare	Teams	Existing family	internal	Verify custody prepare through Existing family
+internal/custody/preview	Teams	Existing family	internal	Verify custody preview through Existing family
+internal/custody/recover	Teams	Existing family	internal	Verify custody recover through Existing family
+internal/custody/restore	Teams	Existing family	internal	Verify custody restore through Existing family
+internal/custody/resume	Teams	Existing family	internal	Verify custody resume through Existing family
+internal/custody/status	Teams	Existing family	internal	Verify custody status through Existing family
+internal/delegated/ack	Coordination	Delegated inbox	internal	Verify delegated ack through Delegated inbox
+internal/delegated/bridge-send	Coordination	Delegated inbox	internal	Verify delegated bridge-send through Delegated inbox
+internal/delegated/checkpoint	Coordination	Delegated inbox	internal	Verify delegated checkpoint through Delegated inbox
+internal/delegated/read	Coordination	Delegated inbox	internal	Verify delegated read through Delegated inbox
+internal/delegated/send	Coordination	Delegated inbox	internal	Verify delegated send through Delegated inbox
+internal/git/commit	Coordination	Integration review	internal	Verify git commit through Integration review
+internal/git/fetch	Coordination	Integration review	internal	Verify git fetch through Integration review
+internal/git/git-preview	Coordination	Integration review	internal	Verify git git-preview through Integration review
+internal/git/push	Coordination	Integration review	internal	Verify git push through Integration review
+internal/git/worktree-add	Coordination	Integration review	internal	Verify git worktree-add through Integration review
+internal/handshake/initialize	Teams	Original terminal	internal	Verify handshake initialize through Original terminal
+internal/handshake/initialized	Teams	Original terminal	internal	Verify handshake initialized through Original terminal
+internal/harness_family/archive	Teams	Demand slots	internal	Verify harness_family archive through Demand slots
+internal/harness_family/begin	Teams	Demand slots	internal	Verify harness_family begin through Demand slots
+internal/harness_family/complete	Teams	Demand slots	internal	Verify harness_family complete through Demand slots
+internal/harness_family/park	Teams	Demand slots	internal	Verify harness_family park through Demand slots
+internal/harness_family/ready	Teams	Demand slots	internal	Verify harness_family ready through Demand slots
+internal/harness_family/reserve	Teams	Demand slots	internal	Verify harness_family reserve through Demand slots
+internal/harness_family/status	Teams	Demand slots	internal	Verify harness_family status through Demand slots
+internal/harness_graph/approve	Coordination	Graph delivery	internal	Verify harness_graph approve through Graph delivery
+internal/harness_graph/block	Coordination	Graph delivery	internal	Verify harness_graph block through Graph delivery
+internal/harness_graph/changes	Coordination	Graph delivery	internal	Verify harness_graph changes through Graph delivery
+internal/harness_graph/done	Coordination	Graph delivery	internal	Verify harness_graph done through Graph delivery
+internal/harness_graph/repeat	Coordination	Graph delivery	internal	Verify harness_graph repeat through Graph delivery
+internal/harness_mail/ack	Coordination	Mailbox	internal	Verify harness_mail ack through Mailbox
+internal/harness_mail/checkpoint	Coordination	Mailbox	internal	Verify harness_mail checkpoint through Mailbox
+internal/harness_mail/claim	Coordination	Mailbox	internal	Verify harness_mail claim through Mailbox
+internal/harness_mail/coordinate	Coordination	Mailbox	internal	Verify harness_mail coordinate through Mailbox
+internal/harness_mail/list	Coordination	Mailbox	internal	Verify harness_mail list through Mailbox
+internal/harness_mail/pickup	Coordination	Mailbox	internal	Verify harness_mail pickup through Mailbox
+internal/harness_mail/read	Coordination	Mailbox	internal	Verify harness_mail read through Mailbox
+internal/harness_mail/send	Coordination	Mailbox	internal	Verify harness_mail send through Mailbox
+internal/harness_wait/accept	Coordination	WAIT inspector	internal	Verify harness_wait accept through WAIT inspector
+internal/harness_wait/close	Coordination	WAIT inspector	internal	Verify harness_wait close through WAIT inspector
+internal/harness_wait/due	Coordination	WAIT inspector	internal	Verify harness_wait due through WAIT inspector
+internal/harness_wait/offer	Coordination	WAIT inspector	internal	Verify harness_wait offer through WAIT inspector
+internal/harness_wait/prepare	Coordination	WAIT inspector	internal	Verify harness_wait prepare through WAIT inspector
+internal/harness_wait/report	Coordination	WAIT inspector	internal	Verify harness_wait report through WAIT inspector
+internal/harness_wait/timer	Coordination	WAIT inspector	internal	Verify harness_wait timer through WAIT inspector
+internal/harness_wait/withdraw	Coordination	WAIT inspector	internal	Verify harness_wait withdraw through WAIT inspector
+internal/host/claude	Teams	Provider terminal	internal	Verify host claude through Provider terminal
+internal/host/codex	Teams	Provider terminal	internal	Verify host codex through Provider terminal
+internal/host/qwen	Teams	Provider terminal	internal	Verify host qwen through Provider terminal
+internal/mcp/harness_held_counts	Administration	Read-only diagnostics	internal	Verify mcp harness_held_counts through Read-only diagnostics
+internal/mcp/harness_status	Administration	Read-only diagnostics	internal	Verify mcp harness_status through Read-only diagnostics
+internal/native/account/bedrock/checkGovCloudRequirements	Teams	Original terminal	internal	Verify native account/bedrock/checkGovCloudRequirements through Original terminal
+internal/native/account/logout	Teams	Original terminal	internal	Verify native account/logout through Original terminal
+internal/native/account/rateLimits/read	Teams	Original terminal	internal	Verify native account/rateLimits/read through Original terminal
+internal/native/account/read	Teams	Original terminal	internal	Verify native account/read through Original terminal
+internal/native/app/list	Teams	Original terminal	internal	Verify native app/list through Original terminal
+internal/native/apps/list	Teams	Original terminal	internal	Verify native apps/list through Original terminal
+internal/native/collaborationMode/list	Teams	Original terminal	internal	Verify native collaborationMode/list through Original terminal
+internal/native/config/batchWrite	Teams	Original terminal	internal	Verify native config/batchWrite through Original terminal
+internal/native/config/read	Teams	Original terminal	internal	Verify native config/read through Original terminal
+internal/native/config/value/write	Teams	Original terminal	internal	Verify native config/value/write through Original terminal
+internal/native/configRequirements/read	Teams	Original terminal	internal	Verify native configRequirements/read through Original terminal
+internal/native/experimentalFeature/list	Teams	Original terminal	internal	Verify native experimentalFeature/list through Original terminal
+internal/native/hooks/list	Teams	Original terminal	internal	Verify native hooks/list through Original terminal
+internal/native/item/completed	Coordination	Queue and callbacks	internal	Verify native item/completed through Queue and callbacks
+internal/native/item/started	Coordination	Queue and callbacks	internal	Verify native item/started through Queue and callbacks
+internal/native/item/tool/call	Coordination	Queue and callbacks	internal	Verify native item/tool/call through Queue and callbacks
+internal/native/mcpServerStatus/list	Teams	Original terminal	internal	Verify native mcpServerStatus/list through Original terminal
+internal/native/model/list	Teams	Original terminal	internal	Verify native model/list through Original terminal
+internal/native/modelProviderCapabilities/read	Teams	Original terminal	internal	Verify native modelProviderCapabilities/read through Original terminal
+internal/native/permissionProfile/list	Teams	Original terminal	internal	Verify native permissionProfile/list through Original terminal
+internal/native/plugin/installed	Teams	Original terminal	internal	Verify native plugin/installed through Original terminal
+internal/native/plugin/list	Teams	Original terminal	internal	Verify native plugin/list through Original terminal
+internal/native/skills/list	Teams	Original terminal	internal	Verify native skills/list through Original terminal
+internal/native/thread/archive	Teams	Original terminal	internal	Verify native thread/archive through Original terminal
+internal/native/thread/archived	Teams	Original terminal	internal	Verify native thread/archived through Original terminal
+internal/native/thread/backgroundTerminals/list	Teams	Original terminal	internal	Verify native thread/backgroundTerminals/list through Original terminal
+internal/native/thread/closed	Teams	Original terminal	internal	Verify native thread/closed through Original terminal
+internal/native/thread/fork	Teams	Original terminal	internal	Verify native thread/fork through Original terminal
+internal/native/thread/goal/clear	Teams	Original terminal	internal	Verify native thread/goal/clear through Original terminal
+internal/native/thread/goal/get	Teams	Original terminal	internal	Verify native thread/goal/get through Original terminal
+internal/native/thread/items/list	Teams	Original terminal	internal	Verify native thread/items/list through Original terminal
+internal/native/thread/items/read	Teams	Original terminal	internal	Verify native thread/items/read through Original terminal
+internal/native/thread/list	Teams	Original terminal	internal	Verify native thread/list through Original terminal
+internal/native/thread/loaded/list	Teams	Original terminal	internal	Verify native thread/loaded/list through Original terminal
+internal/native/thread/name/set	Teams	Original terminal	internal	Verify native thread/name/set through Original terminal
+internal/native/thread/read	Teams	Original terminal	internal	Verify native thread/read through Original terminal
+internal/native/thread/readState/update	Teams	Original terminal	internal	Verify native thread/readState/update through Original terminal
+internal/native/thread/resume	Teams	Original terminal	internal	Verify native thread/resume through Original terminal
+internal/native/thread/rollback	Teams	Original terminal	internal	Verify native thread/rollback through Original terminal
+internal/native/thread/settings/update	Teams	Original terminal	internal	Verify native thread/settings/update through Original terminal
+internal/native/thread/settings/updated	Teams	Original terminal	internal	Verify native thread/settings/updated through Original terminal
+internal/native/thread/start	Teams	Original terminal	internal	Verify native thread/start through Original terminal
+internal/native/thread/status/changed	Teams	Original terminal	internal	Verify native thread/status/changed through Original terminal
+internal/native/thread/tokenUsage/read	Administration	Usage	internal	Verify native thread/tokenUsage/read through Usage
+internal/native/thread/tokenUsage/updated	Administration	Usage	internal	Verify native thread/tokenUsage/updated through Usage
+internal/native/thread/turns/items/list	Teams	Original terminal	internal	Verify native thread/turns/items/list through Original terminal
+internal/native/thread/turns/list	Teams	Original terminal	internal	Verify native thread/turns/list through Original terminal
+internal/native/thread/unsubscribe	Teams	Original terminal	internal	Verify native thread/unsubscribe through Original terminal
+internal/native/turn/completed	Coordination	Queue and callbacks	internal	Verify native turn/completed through Queue and callbacks
+internal/native/turn/interrupt	Coordination	Queue and callbacks	internal	Verify native turn/interrupt through Queue and callbacks
+internal/native/turn/start	Coordination	Queue and callbacks	internal	Verify native turn/start through Queue and callbacks
+internal/native/turn/started	Coordination	Queue and callbacks	internal	Verify native turn/started through Queue and callbacks
+internal/native/turn/steer	Coordination	Queue and callbacks	internal	Verify native turn/steer through Queue and callbacks
+internal/process/process-register	Coordination	Jobs	internal	Verify process process-register through Jobs
+internal/process/process-status	Coordination	Jobs	internal	Verify process process-status through Jobs
+internal/return/assignment	Coordination	WAIT return	internal	Verify return assignment through WAIT return
+internal/return/original-handle	Coordination	WAIT return	internal	Verify return original-handle through WAIT return
+internal/return/timer-history	Coordination	WAIT return	internal	Verify return timer-history through WAIT return
+internal/return/turn-boundary	Coordination	WAIT return	internal	Verify return turn-boundary through WAIT return
+internal/service-notice/complete	Coordination	Notification ledger	internal	Verify service-notice complete through Notification ledger
+internal/service-notice/completion	Coordination	Notification ledger	internal	Verify service-notice completion through Notification ledger
+internal/service-notice/decision	Coordination	Notification ledger	internal	Verify service-notice decision through Notification ledger
+internal/service-notice/progress	Coordination	Notification ledger	internal	Verify service-notice progress through Notification ledger
+internal/service-notice/stopped	Coordination	Notification ledger	internal	Verify service-notice stopped through Notification ledger
+internal/service/notify	Coordination	Service receipts	internal	Verify service notify through Service receipts
+internal/service/object	Coordination	Service receipts	internal	Verify service object through Service receipts
+internal/service/ssh-status	Coordination	Service receipts	internal	Verify service ssh-status through Service receipts
+internal/service/status	Coordination	Service receipts	internal	Verify service status through Service receipts
+internal/stdio/apply-access	Administration	Reader control / apply-access	internal	Verify stdio apply-access through Reader control / apply-access
+internal/stdio/apply-name	Teams	Reader control / apply-name	internal	Verify stdio apply-name through Reader control / apply-name
+internal/stdio/cancel-access	Administration	Reader control / cancel-access	internal	Verify stdio cancel-access through Reader control / cancel-access
+internal/stdio/cancel-domains	Administration	Reader control / cancel-domains	internal	Verify stdio cancel-domains through Reader control / cancel-domains
+internal/stdio/confirm	Teams	Reader control / confirm	internal	Verify stdio confirm through Reader control / confirm
+internal/stdio/confirm-domains	Administration	Reader control / confirm-domains	internal	Verify stdio confirm-domains through Reader control / confirm-domains
+internal/stdio/hello	Workspace	Reader control / hello	internal	Verify stdio hello through Reader control / hello
+internal/stdio/list-domains	Administration	Reader control / list-domains	internal	Verify stdio list-domains through Reader control / list-domains
+internal/stdio/preview-access	Administration	Reader control / preview-access	internal	Verify stdio preview-access through Reader control / preview-access
+internal/stdio/preview-domains	Administration	Reader control / preview-domains	internal	Verify stdio preview-domains through Reader control / preview-domains
+internal/stdio/preview-name	Teams	Reader control / preview-name	internal	Verify stdio preview-name through Reader control / preview-name
+internal/stdio/preview-terminal	Teams	Reader control / preview-terminal	internal	Verify stdio preview-terminal through Reader control / preview-terminal
+internal/stdio/seat-access	Administration	Reader control / seat-access	internal	Verify stdio seat-access through Reader control / seat-access
+internal/stdio/team-refresh	Teams	Reader control / team-refresh	internal	Verify stdio team-refresh through Reader control / team-refresh
+internal/stdio/workspace-apply	Workspace	Workspace setup	internal	Confirm the reviewed setup once
+internal/stdio/workspace-inspect	Workspace	Workspace setup	internal	Inspect checkout and latest setup receipt
+internal/stdio/workspace-preview	Workspace	Workspace setup	internal	Review file names, role names and exact template version
+internal/stdio/workspace-receipt	Workspace	Workspace setup	internal	Match the original receipt after transport loss
+internal/terminal/attach-window	Teams	Terminal launch	internal	Verify terminal attach-window through Terminal launch
+internal/terminal/worker	Teams	Terminal launch	internal	Verify terminal worker through Terminal launch
+internal/wait-mode/auto	Coordination	WAIT route	internal	Verify wait-mode auto through WAIT route
+internal/wait-mode/guarded-dispatch	Coordination	WAIT route	internal	Verify wait-mode guarded-dispatch through WAIT route
+internal/wait-mode/manual	Coordination	WAIT route	internal	Verify wait-mode manual through WAIT route
+internal/wait-mode/native	Coordination	WAIT route	internal	Verify wait-mode native through WAIT route
+internal/wait-mode/open	Coordination	WAIT route	internal	Verify wait-mode open through WAIT route
+internal/web-form/add-seat	Teams	Team management	internal	Verify web-form add-seat through Team management
+internal/web-form/archive	Teams	Team management	internal	Verify web-form archive through Team management
+internal/web-form/assign-role	Teams	Team management	internal	Verify web-form assign-role through Team management
+internal/web-form/create-role	Teams	Team management	internal	Verify web-form create-role through Team management
+internal/web-form/edit-role	Teams	Team management	internal	Verify web-form edit-role through Team management
+internal/web-form/import-role	Teams	Team management	internal	Verify web-form import-role through Team management
+internal/web-form/name	Teams	Team management	internal	Verify web-form name through Team management
+internal/web-form/rename	Teams	Team management	internal	Verify web-form rename through Team management
+internal/web-form/save-preset	Teams	Team management	internal	Verify web-form save-preset through Team management
+internal/web-form/save-role	Teams	Team management	internal	Verify web-form save-role through Team management
+internal/web-form/team-name	Teams	Team management	internal	Verify web-form team-name through Team management
+internal/web-form/terminal	Teams	Team management	internal	Verify web-form terminal through Team management
+internal/web-form/unarchive	Teams	Team management	internal	Verify web-form unarchive through Team management
+internal/web-form/unlink	Teams	Team management	internal	Verify web-form unlink through Team management
+internal/web-post/apply-access	Teams	Local dashboard	internal	Verify web-post apply-access through Local dashboard
+internal/web-post/cancel-access	Teams	Local dashboard	internal	Verify web-post cancel-access through Local dashboard
+internal/web-post/cancel-domains	Teams	Local dashboard	internal	Verify web-post cancel-domains through Local dashboard
+internal/web-post/confirm	Teams	Local dashboard	internal	Verify web-post confirm through Local dashboard
+internal/web-post/confirm-domains	Teams	Local dashboard	internal	Verify web-post confirm-domains through Local dashboard
+internal/web-post/preview	Teams	Local dashboard	internal	Verify web-post preview through Local dashboard
+internal/web-post/preview-access	Teams	Local dashboard	internal	Verify web-post preview-access through Local dashboard
+internal/web-post/preview-domains	Teams	Local dashboard	internal	Verify web-post preview-domains through Local dashboard
+internal/web-post/seat-access	Teams	Local dashboard	internal	Verify web-post seat-access through Local dashboard
+internal/web-post/team-refresh	Teams	Local dashboard	internal	Verify web-post team-refresh through Local dashboard
+internal/web-read/archived	Teams	Local dashboard	internal	Verify web-read archived through Local dashboard
+internal/web-read/domains	Teams	Local dashboard	internal	Verify web-read domains through Local dashboard
+internal/web-read/index	Teams	Local dashboard	internal	Verify web-read index through Local dashboard
+internal/web-read/library	Teams	Local dashboard	internal	Verify web-read library through Local dashboard
+internal/web-read/role	Teams	Local dashboard	internal	Verify web-read role through Local dashboard
+internal/web-read/team	Teams	Local dashboard	internal	Verify web-read team through Local dashboard
+internal/web-read/usage	Teams	Local dashboard	internal	Verify web-read usage through Local dashboard
+reader/01	Workspace	Reader / 01	read	Single Harness Teams window, CLI version subtitle, 980 × 680 default, 550 × 400 minimum content, macOS 14+, high resolution. Standard window and system menus, resize without losing selected identity. Quit tears down reads. Preserve standard shortcuts and workspace actions.
+reader/02	Workspace	Reader / 02	read	No path → Connect to Harness → Choose CLI. Toolbar Connection or ⌘, opens sheet. AppStorage cliPath and stateHome, initial XDG state override. No implicit live connection in demos.
+reader/03	Workspace	Reader / 03	owner	Browse file, edit absolute executable and state directory, blank platform default, connected CLI field, Check client then Connect or Cancel. Accessible names, Help, executable and absolute state validation, default Return disabled for empty executable, Esc restores focus. Changing connection clears selection and reloads.
+reader/04	Workspace	Reader / 04	read	Refresh toolbar or ⌘R, reading state, unavailable with reason, empty registry, no selection. Disabled without CLI. New request cancels prior reads, stale results discarded. Retain the matching deployment or hold missing selection. Reset detail options on an explicit change.
+reader/05	Teams	Reader / 05	read	At width ≥780, 200-point Teams sidebar with repository, shortcuts, distinct title, ID on collision and ID Help. List selection keyed by deployment, full disambiguated menu title as accessible name. Repeated names must stay distinct.
+reader/06	Teams	Reader / 06	read	Below 780, Team picker replaces sidebar. Preserve same deployment and readable title through resizing. Verify long labels at narrow size.
+reader/07	Teams	Reader / 07	read	Selectable repository heading, title, Team and Usage tabs. AX header value identifies deployment. Keep same selection and valid options on reload.
+reader/08	Teams	Reader / 08	read	Configuration worktree menu, matching worktree or first fallback. Full path on leaf collision, AX value and Help carry full selected path. Clear cached roles when configuration changes.
+reader/09	Teams	Reader / 09	read	Coverage plus configured, roots, bound counts. Expand Team details for deployment, UTC refresh, configuration path, forks, retired, archived. Unavailable distinct from zero. Disclosed details fit or scroll within one third of roster height.
+reader/10	Teams	Reader / 10	read	Team inventory list, configured and other sections, empty state, fork or terminal glyph, role or reviewed fallback, status. Ignore decorative icon, preserve alias and state label, contained children and sectioning. Select by alias, lineage, worktree and configured flag.
+reader/11	Teams	Reader / 11	read	Selected seat details. Alias, terminal preferences, connected builds, lineage, role, startup slots and readiness, family and coordination, worktree, bound, fork, configured, archived, epoch and reason. Preserve absent values and conditional startup. Add published WAIT when supplied.
+reader/12	Teams	Reader / 12	owner	Configured seat footer Review terminal and Name seat or shortcut. Row ellipsis and context menu offer review and seat usage.. Accessible Actions for alias, row hit area, configured worktree gate for terminal and naming. Usage remains available for other seats. Return focus to seat list after review.
+reader/13	Teams	Reader / 13	owner	Review terminal sheet, checking, unavailable, expired and cancellation states. Exact launch, reattach or resume proposal, header, name, team, deployment, both worktrees, provider, access, seat hosts, root permission, saved default, role, current and previous generation with lineage, epoch and thread. Published WAIT conditional.
+reader/14	Teams	Reader / 14	owner	Build and model disclosures in review. Retained reason, verified fallback version, installed, deferred, running and candidate build, executable. Expand model, effort, graph enrollment and revision.
+reader/15	Teams	Reader / 15	owner	Launch access picker offers saved/inherited, read-only, workspace write, operator-controlled. A changed choice closes prior session and requests a fresh preview. Provider/access pair must match. Claude/Qwen sign-in, trust and permissions remain terminal-owned. Source initializes inherited. Verify returned access before assuming the documented read-only default.
+reader/16	Teams	Reader / 16	owner	Esc Cancel, explicit Confirm action, pending lock, outcome and receipt bar. Reject expired or mismatched proposals. Disable dismissal and duplicate actions in flight. Window requested, refused, unresolved and in progress are distinct. On lost confirmation inspect original seat. Dismiss restores Refresh focus.
+reader/17	Teams	Reader / 17	owner	Launch name sheet for configured seat. Name, rename, review unlink, preview and confirm. Verify deployment, key, seat, provider, checkout, settings, destination or local shortcut removal. Unlink preserves history. Busy guard, error, cancel, close helper, receipt and reload.
+reader/18	Teams	Reader / 18	owner	Named team refresh and progress. Read status, review new refresh, request owner handoff, cancellation if permitted, confirm replacement, finish verified transfer. Preserve phase-specific review, operation and confirmation tickets. Read progress after uncertainty.
+reader/19	Administration	Reader / 19	owner	Repository access sheet for configured seat. Seat, worktree, revision, operator summary, Git and authentication limits, scope, remote authorization. Future read-only, workspace-write, development, git-sync, reset or adopt. Separate HTTPS Git and API toggles, restricted in preview.
+reader/20	Administration	Reader / 20	owner	Access preview, proposed future default or next reconnect, seat HTTPS hosts, Cancel edit or Apply. Preserve ticket, target checks, busy and dismissal guards, revision receipt and re-read. Saved and effective access stay distinct. Check 560-point panel on narrow window.
+reader/21	Administration	Reader / 21	owner	Network domains sheet keyed to configuration. Team, deployment, worktree, desired revision and host list, per-actor role/status, effective and last verified revision, worker, grants retained after removal, scope and rule files.
+reader/22	Administration	Reader / 22	owner	Add or remove exact hostname, Preview, changes and pending actors, Cancel edit or Confirm edit. Require negotiated domain support, exact identity, ticket and follow-up read. Empty hostname, busy, preview and close restrictions. No implicit cold adoption.
+reader/23	Administration	Reader / 23	read	Usage for all or a selected alias, including observed aliases. Compare with another deployment or None. Compare other team aggregate. Independent report identities. Horizontal layout at content width ≥650, vertical otherwise. Selection from seat menu, scrolling, progress, error and cancellation.
+reader/24	Administration	Reader / 24	read	Empty Usage or expandable root and child totals. Total, input, cached subset, cache write, output, reasoning subset. Keep zero separate from unavailable. Preserve formatted numbers and repeated metric labels.
+reader/25	Administration	Reader / 25	read	Collection status, coverage and retention, identity and refresh, observed time and UTC days. Retention, mode, observed threads, baseline intervals, gaps, selectable deployment, timestamp, connected and active seconds, managed root-hour rate or unavailable with Help, samples and clock gaps.
+reader/26	Workspace	Reader / 26	read	All report fields and disclosures. Wrap selectable values. One static accessibility element per verbatim name and value, preserve multiplicity and distinct child controls. Respect Reduce Motion and use system controls, color-independent status and keyboard focus.
+reader/27	Workspace	Reader / 27	read	Reader boundary. Absolute executable, version check ≤256 bytes, teams and deployment-keyed usage with optional seat, schema 1, UTC time, unique IDs, command and exit/category agreement, legacy rejection. 12-second reads, 4 MiB bound, no periodic polling.
+reader/28	Workspace	Reader / 28	internal	Dedicated control helper and teardown. teams control --stdio, protocol 1, match version, features, request ID, operation, target and proposal. 64 KiB framing, 12 s deadline, 1–120 s preview TTL. Close on disappearance, cancellation, malformed frame or exit. Reap owned read groups only.
+reader/WAIT	Coordination	Seat inspector	read	Compare presence, absence, overdue and held WAIT state and readback on both compatible builds.

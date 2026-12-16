@@ -133,14 +133,14 @@ def plan_files(
 
 
 @contextmanager
-def locked_directory(directory: Path, *, create=True):
+def locked_directory(directory: Path, *, create=True, wait=True):
     if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
         raise InstallConflict(".harness must be a directory within this worktree.")
     if create:
         directory.mkdir(mode=0o755, exist_ok=True)
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
     finally:
         os.close(fd)
@@ -203,7 +203,9 @@ def make_lock(template, desired, *, project, root_edit=False):
     }
 
 
-def install(project: Path, template: str, *, dry_run: bool = False, files=None) -> dict:
+def install(
+    project: Path, template: str, *, dry_run: bool = False, files=None, review=None
+) -> dict:
     directory = project / ".harness"
     incoming = preset_files(template) if files is None else files
 
@@ -248,11 +250,16 @@ def install(project: Path, template: str, *, dry_run: bool = False, files=None) 
         current.get("customized") or (directory / ".pending-edit.json").exists()
     ):
         compile_portable(incoming, project=project)
-    with locked_directory(directory):
+    with locked_directory(directory, wait=review is None):
         from .edits import recover
 
-        recover(directory)
+        if review is None:
+            recover(directory)
+        elif managed_path(directory, ".pending-edit.json").exists() or read_lock(directory):
+            raise InstallConflict("Checkout changed after review.")
         result, desired, lock_text = plan()
+        if review is not None and (result["digest"], result["files"]) != review:
+            raise InstallConflict("Setup changed after review.")
         for row in result["files"]:
             name = row["path"]
             if row["action"] == "unchanged":

@@ -125,14 +125,18 @@ struct DomainReceipt: Decodable {
 private struct Hello: Decodable {
     let proto: Int
     let cli_version: String
+    let workspace_protocol: Int?
     let network_domains: Bool?
     let terminal_actions: [String]
     let reason: String?
-    enum CodingKeys: String, CodingKey { case proto = "protocol", cli_version, terminal_actions, reason, network_domains }
+    enum CodingKeys: String, CodingKey { case proto = "protocol", cli_version, terminal_actions, reason, network_domains, workspace_protocol }
 }
 
 private struct ControlReply<T: Decodable>: Decodable {
-    struct Failure: Decodable { let category, message: String }
+    struct Failure: Decodable {
+        let category, message: String
+        let intent, ticket, identity: String?
+    }
     let schema: Int
     let id, op: String
     let ok: Bool
@@ -162,6 +166,7 @@ actor TerminalControl {
         env["XDG_STATE_HOME"] = cli.stateHome
         // Finder commonly omits Homebrew. Preserve the user's search order.
         env["PATH"] = (env["PATH"] ?? "/usr/bin:/bin") + ":/opt/homebrew/bin:/usr/local/bin"
+        try cli.verifyClient()
         process = try ReadProcesses.shared.start(executable: cli.executable.path,
             arguments: ["teams", "control", "--stdio"], environment: env,
             input: stdin.fileHandleForReading.fileDescriptor, output: stdout.fileHandleForWriting.fileDescriptor)
@@ -223,6 +228,11 @@ actor TerminalControl {
         if reply.ok, reply.error == nil, let value = reply.result { return value }
         if !reply.ok, reply.result == nil, let failure = reply.error,
            ["validation", "conflict", "unavailable", "unresolved"].contains(failure.category) {
+            if op == "workspace-apply", failure.category == "conflict", failure.intent == "not_started",
+               let ticket = failure.ticket, let identity = failure.identity,
+               ticket == fields["ticket"], identity == fields["identity"] {
+                throw SetupRefusal(message: String(failure.message.prefix(500)))
+            }
             throw ReaderError(String(failure.message.prefix(500)))
         }
         close()
@@ -340,5 +350,81 @@ actor TerminalControl {
             throw ReaderError("The terminal receipt did not match the reviewed action.")
         }
         return receipt
+    }
+}
+
+struct SetupRefusal: Error {
+    let message: String
+}
+
+enum SetupAction: String, Decodable, Sendable { case initialize, save }
+struct SetupReceipt: Decodable, Sendable {
+    enum State: String, Decodable { case pending, applied }
+    let identity, ticket: String
+    let action: SetupAction
+    let state: State
+}
+struct Checkout: Decodable, Sendable {
+    let identity: String
+    let initialized, trusted: Bool
+    let templates: [String]
+    let templates_limited, templates_full: Bool?
+    let latest: SetupReceipt?
+}
+struct SetupReview: Decodable, Sendable {
+    let identity, ticket, value, reference: String
+    let action: SetupAction
+    let trusted: Bool
+    let assets, roles: [String]
+}
+
+extension TerminalControl {
+    func connectSetup(version: String) throws {
+        let hello: Hello = try exchange("hello")
+        guard hello.proto == 1, hello.workspace_protocol == 1,
+              "harness " + hello.cli_version == version else {
+            throw ReaderError("Setup needs workspace protocol 1. Choose a compatible build in Connection.")
+        }
+    }
+
+    private static func canonical(_ reference: String) -> Bool {
+        reference.utf8.count <= 128 &&
+            reference.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9_-]*@[1-9][0-9]*/) != nil
+    }
+
+    func inspectCheckout(_ path: String) throws -> Checkout {
+        let value: Checkout = try exchange("workspace-inspect", ["path":path])
+        guard value.identity.count == 64, !value.templates.isEmpty,
+              value.templates.count <= 259, Set(value.templates).count == value.templates.count,
+              value.templates.allSatisfy({ Self.canonical($0) || $0.wholeMatch(of: /[A-Za-z0-9_-]{1,128}/) != nil }),
+              value.latest.map({ $0.identity == value.identity && $0.ticket.count == 32 }) ?? true else {
+            throw ReaderError("The checkout response is incomplete.")
+        }
+        return value
+    }
+
+    func prepareSetup(_ path: String, checkout: Checkout, action: SetupAction, value: String) throws -> SetupReview {
+        let view: SetupReview = try exchange("workspace-preview", [
+            "path":path, "identity":checkout.identity, "action":action.rawValue, "value":value])
+        let matches = action == .initialize
+            ? view.reference.utf8.elementsEqual(value.utf8) && view.reference.utf8.count <= 128 &&
+                (Self.canonical(value) || (checkout.templates.contains(value) && !value.contains("@")))
+            : Self.canonical(view.reference) && view.reference.utf8.starts(with: (value + "@").utf8)
+        guard view.identity == checkout.identity, view.action == action, view.value.utf8.elementsEqual(value.utf8),
+              view.trusted == checkout.trusted, view.ticket.wholeMatch(of: /[a-f0-9]{32}/) != nil, matches,
+              view.assets.count <= 128, view.roles.count <= 128 else {
+            throw ReaderError("Setup details changed. Refresh the checkout.")
+        }
+        return view
+    }
+
+    func finishSetup(_ path: String, review: SetupReview, readOnly: Bool) throws -> SetupReceipt {
+        let result: SetupReceipt = try exchange(readOnly ? "workspace-receipt" : "workspace-apply",
+            ["path":path, "identity":review.identity, "ticket":review.ticket])
+        guard result.identity == review.identity, result.action == review.action,
+              result.ticket == review.ticket else {
+            throw ReaderError("The receipt belongs to a different review.")
+        }
+        return result
     }
 }

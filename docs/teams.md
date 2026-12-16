@@ -51,6 +51,8 @@ The response includes the deployment, UTC refresh time and the same aggregate re
 
 ### macOS app
 
+See [Workspace setup and recovery](workspace-setup.md) for client checks, templates, trust and interrupted operations.
+
 From the repository root, run `sh macos/HarnessReader/build.sh` with Xcode and Swift 6 on macOS 14 or later. Open `build/HarnessReader/Harness Teams.app`, choose **Connection** (⌘,), and select the absolute path to an installed Harness CLI. Deployment-keyed Usage requires 0.0.4.dev26 or a compatible successor. Set the absolute state directory if your terminal uses a custom `XDG_STATE_HOME`. A blank field selects the platform default.
 
 Choose a team in the sidebar or, in a narrow window, the **Team** picker. Repository names distinguish teams with the same preset name. Open **Team details** for the full deployment ID, configuration path, refresh time and retirement counts. Select a seat with the mouse or arrow keys. The row shows the reported state and role when available. Reviewing a proposal supplies the role for that seat and configuration until the next refresh or configuration change. The seat’s actions menu also opens its Usage report.

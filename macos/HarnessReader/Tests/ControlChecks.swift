@@ -49,7 +49,35 @@ struct ControlChecks {
             } catch { continue }
             throw ReaderError("Accepted \(broken) preview.")
         }
-        for phase in ["hello", "preview-terminal", "confirm"] {
+        let setup = try TerminalControl(cli: cli)
+        defer { setup.close() }
+        try await setup.connectSetup(version: "harness fixture")
+        let folder = "/fixture"
+        let snapshot = try await setup.inspectCheckout(folder)
+        let review = try await setup.prepareSetup(folder, checkout: snapshot, action: .initialize, value: "small-team")
+        let applied = try await setup.finishSetup(folder, review: review, readOnly: false)
+        try check(applied.state == .applied, "Missing setup receipt.")
+        let wrong = try? await setup.finishSetup(folder, review: review, readOnly: true)
+        try check(wrong == nil, "Accepted a different checkout's receipt.")
+        for (requested, offered, valid) in [
+            ("Grove@1", "Grove@1", true), ("Grove@1", "Grove@2", false),
+            ("Lemon", "Lemon@10", true), ("Lemon", "Oranges@3", false),
+            ("Lemon", "Lemon@0", false), ("Lemon", "Lemon@01", false),
+            ("Lemon", "Lemon@1@2", false), ("Lemon", "Lemon@", false),
+            ("Lemon", "Lemon@1\n", false), ("Lemon", "Lemon@+1", false),
+            ("Lemon", "Lemon@١", false), ("Lemon", "Lemon@" + String(repeating: "9", count: 123), false)
+        ] {
+            let candidate = try? await setup.prepareSetup("/offer/" + offered, checkout: snapshot,
+                action: requested.contains("@") ? .initialize : .save, value: requested)
+            try check((candidate != nil) == valid, "Incorrect template matching for \(offered)")
+        }
+        try await recovery(cli)
+        let incompatible = try TerminalControl(cli: cli)
+        defer { incompatible.close() }
+        if (try? await incompatible.connectSetup(version: "harness stale")) != nil {
+            throw ReaderError("Accepted a changed client.")
+        }
+        for phase in ["hello", "preview-terminal", "confirm", "workspace-inspect"] {
             let scratch = ProcessInfo.processInfo.environment["TMPDIR"].map { URL(fileURLWithPath: $0) }
             let directory = (scratch ?? FileManager.default.temporaryDirectory).appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -59,6 +87,11 @@ struct ControlChecks {
             let gone = try TerminalControl(cli: cli)
             defer { gone.close() }
             let pending = Task {
+                if phase == "workspace-inspect" {
+                    try await gone.connectSetup(version: "harness fixture")
+                    _ = try await gone.inspectCheckout(folder)
+                    return
+                }
                 try await gone.connect(version: "harness fixture")
                 let p = try await gone.preview(deployment: "one", key: "linked", seat: "engine", access: .readOnly)
                 _ = try await gone.confirm(p)
@@ -76,6 +109,83 @@ struct ControlChecks {
         print("Passed control handshake, provider/access matching, preview/receipt identity, repeat, bounds, EOF and close during hello, preview and confirm.")
     }
 
+    @MainActor static func recovery(_ cli: CLI) async throws {
+        func settle(_ session: SetupSession) async throws {
+            let end = ContinuousClock.now + .seconds(10)
+            while session.progress != nil {
+                try check(ContinuousClock.now < end, "Timed out waiting for setup")
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        let version = "harness fixture"
+        for name in ["refused", "wrongTicket", "wrongOwner", "generic", "missing", "pending", "lost"] {
+            let session = SetupSession()
+            let path = "/trial/" + name
+            session.choose(path, cli: cli, version: version)
+            try await settle(session)
+            session.preview(cli, version, action: .initialize, value: "small-team")
+            try await settle(session)
+            guard let plan = session.review else { throw ReaderError("Expected a review") }
+            session.confirm(on: SetupDestination(client: cli, version: version))
+            session.confirm(on: SetupDestination(client: cli, version: version))
+            try await settle(session)
+            try check(session.lastRead == nil && session.review == nil, "Reused a stale review")
+            if name == "refused" {
+                try check(session.unresolved == nil, "Refused setup stuck")
+                session.inspect(cli, version)
+                try await settle(session)
+                session.preview(cli, version, action: .initialize, value: "small-team")
+                try await settle(session)
+                try check(session.review != nil, "Could not review after refusal")
+            } else {
+                session.dismissSheet()
+                session.choose("/different", cli: cli, version: version)
+                let other = try CLI(path: CommandLine.arguments[0], stateHome: "/different")
+                session.inspect(other, version)
+                try check(session.progress == nil && session.folder == path && session.recovery?.client == cli
+                          && session.unresolved?.ticket == plan.ticket, "Changed pending target")
+                let pinned = session.destination(connected: other, version: version)
+                try check(pinned?.client == cli, "Receipt left the original connection")
+                session.inspect(cli, version)
+                try await settle(session)
+                try check((session.unresolved == nil) == (name == "lost"), "Incorrect reconciliation for \(name)")
+                if name == "lost" {
+                    try check(session.recovered != nil && session.snapshot == nil && session.folder.isEmpty
+                              && session.lastRead == nil, "Receipt acted as checkout inspection")
+                    for selected in [cli, other] {
+                        try check(session.destination(connected: selected, version: version) == nil,
+                                  "Recovery sheet authorized a new setup")
+                        session.choose("/new", cli: selected, version: version)
+                        try check(session.folder.isEmpty && session.progress == nil, "Reused recovery sheet")
+                    }
+                    session.dismissSheet()
+                    try check(session.destination(connected: nil, version: version) == nil, "Reused offline client")
+                    for selected in [cli, other] {
+                        let next = session.destination(connected: selected, version: version)
+                        try check(next?.client == selected, "Selected the wrong connection")
+                    }
+                    session.choose("/fail-inspect", cli: other, version: version)
+                    try await settle(session)
+                    try check(session.snapshot == nil && session.unresolved == nil && session.lastRead == nil,
+                              "Failed inspection restored old setup")
+                    session.choose("/new", cli: other, version: version)
+                    try await settle(session)
+                    session.preview(other, version, action: .initialize, value: "small-team")
+                    try await settle(session)
+                    try check(session.review != nil, "Expected a new review")
+                    session.confirm(on: SetupDestination(client: cli, version: version))
+                    try check(session.review == nil && session.snapshot == nil && session.progress == nil,
+                              "Confirmed for the wrong destination")
+                } else {
+                    session.dismissSheet()
+                    try check(session.destination(connected: nil, version: version)?.client == cli
+                              && session.unresolved?.ticket == plan.ticket, "Dropped an uncertain ticket")
+                }
+            }
+            session.cancel()
+        }
+    }
+
     static func fixture() throws {
         var saved: [String: Any]?
         while let line = readLine() {
@@ -90,9 +200,42 @@ struct ControlChecks {
                 }
             }
             var result: [String: Any]
+            let path = q["path"] as? String ?? ""
             switch op {
             case "hello":
                 result = ["protocol": 1, "cli_version": "fixture", "terminal_actions": ["launch", "reattach"]]
+                result["workspace_protocol"] = 1
+            case "workspace-inspect":
+                if path == "/fail-inspect" { return }
+                result = ["identity": String(repeating: "a", count: 64), "initialized": false,
+                          "trusted": false, "templates": ["small-team"]]
+            case "workspace-preview":
+                result = ["identity": q["identity"]!, "action": q["action"]!, "value": q["value"]!,
+                          "ticket": String(repeating: "b", count: 32), "reference": "small-team",
+                          "assets": ["team.toml"], "roles": ["engine"], "trusted": false]
+                if path.hasPrefix("/offer/") { result["reference"] = String(path.dropFirst(7)) }
+            case "workspace-apply", "workspace-receipt":
+                if path.hasPrefix("/trial/") {
+                    if op == "workspace-apply" {
+                        if ["/trial/lost", "/trial/missing", "/trial/pending"].contains(path) { return }
+                        var error: [String: Any] = ["category": "conflict", "message": "Refresh",
+                                                   "ticket": q["ticket"]!, "identity": q["identity"]!]
+                        if path != "/trial/generic" { error["intent"] = "not_started" }
+                        if path == "/trial/wrongTicket" { error["ticket"] = "other" }
+                        if path == "/trial/wrongOwner" { error["identity"] = "other" }
+                        let refusal: [String: Any] = ["schema": 1, "id": id, "op": op, "ok": false, "error": error]
+                        var frame = try JSONSerialization.data(withJSONObject: refusal)
+                        frame.append(10)
+                        FileHandle.standardOutput.write(frame)
+                        continue
+                    }
+                    if path == "/trial/missing" { return }
+                    result = ["identity": q["identity"]!, "ticket": q["ticket"]!, "action": "initialize",
+                              "state": path == "/trial/lost" ? "applied" : "pending"]
+                    break
+                }
+                result = ["identity": op == "workspace-apply" ? q["identity"]! : "other",
+                          "ticket": q["ticket"]!, "action": "initialize", "state": "applied"]
             case "preview-terminal":
                 let deployment = q["deployment"] as? String ?? ""
                 if deployment == "eof" { return }

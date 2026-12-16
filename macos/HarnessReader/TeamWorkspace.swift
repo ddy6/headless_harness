@@ -48,11 +48,11 @@ struct TeamDetail: View {
         }
         .padding(12)
         .onAppear {
-            if configuration == nil {
+            if options.configuration == nil {
                 let configs = team.configurations ?? []
                 options.configuration = configs.first { $0.path == team.worktree }?.key ?? configs.first?.key
             }
-            if selectedSeat == nil {
+            if options.selectedSeat == nil {
                 options.selectedSeat = (team.seats.first { $0.configured } ?? team.seats.first)?.id
             }
             if !teams.contains(where: { $0.id == options.compare }) { options.compare = nil }
@@ -108,6 +108,9 @@ struct TeamDetail: View {
     @ViewBuilder private var teamSummary: some View {
         if let configs = team.configurations, !configs.isEmpty {
             Picker("Configuration worktree", selection: $options.configuration) {
+                if configuration == nil {
+                    Text("Choose a configuration").tag(options.configuration)
+                }
                 ForEach(configs, id: \.key) { config in
                     let leaf = URL(fileURLWithPath: config.path).lastPathComponent
                     let ambiguous = configs.contains {
@@ -153,6 +156,9 @@ struct TeamDetail: View {
 
     private var seatList: some View {
         List(selection: $options.selectedSeat) {
+            if options.selectedSeat != nil && selectedSeat == nil {
+                Text("Previously selected seat unavailable").selectionDisabled()
+            }
             if team.seats.isEmpty {
                 Text("No reported seats").foregroundStyle(.secondary).selectionDisabled()
             }

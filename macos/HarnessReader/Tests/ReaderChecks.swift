@@ -71,6 +71,11 @@ struct ReaderChecks {
         let labels = inventory.teams.map { $0.menuTitle(in: inventory.teams) }
         try require(labels == ["same · one", "same · two"], "duplicate team labels retain deployment identity")
         try checkSeatIdentities()
+        let executable = temp.appendingPathComponent("selected")
+        try FileManager.default.copyItem(at: cli.executable, to: executable)
+        let pinned = try CLI(path: executable.path, stateHome: temp.path)
+        try Data("replacement".utf8).write(to: executable, options: .atomic)
+        try await rejects("changed") { _ = try await pinned.version() }
         try require(try await cli.version() == "harness 0.0.4.dev26", "version")
         let seat = "past-seat"
         let retained = try await cli.usage(deployment: "one", seat: seat)

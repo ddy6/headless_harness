@@ -9,6 +9,33 @@ struct ReaderError: LocalizedError {
 struct CLI: Hashable, Sendable {
     let executable: URL
     let stateHome: String?
+    private let identity: FileIdentity
+
+    private struct FileIdentity: Hashable, Sendable {
+        let device, inode, size: UInt64
+        let modified: Date
+
+        init(_ path: String) throws {
+            let attributes = try? FileManager.default.attributesOfItem(atPath: path)
+            guard attributes?[.type] as? FileAttributeType == .typeRegular,
+                  let device = attributes?[.systemNumber] as? NSNumber,
+                  let inode = attributes?[.systemFileNumber] as? NSNumber,
+                  let size = attributes?[.size] as? NSNumber,
+                  let modified = attributes?[.modificationDate] as? Date else {
+                throw ReaderError("Choose a regular executable in Connection.")
+            }
+            self.device = device.uint64Value
+            self.inode = inode.uint64Value
+            self.size = size.uint64Value
+            self.modified = modified
+        }
+    }
+
+    func verifyClient() throws {
+        guard try FileIdentity(executable.path) == identity else {
+            throw ReaderError("The client changed. Review it in Connection.")
+        }
+    }
 
     init(path: String, stateHome: String) throws {
         guard path.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: path) else {
@@ -18,6 +45,7 @@ struct CLI: Hashable, Sendable {
             throw ReaderError("Use an absolute state directory.")
         }
         executable = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        identity = try FileIdentity(executable.path)
         self.stateHome = stateHome.isEmpty ? nil : stateHome
     }
 
@@ -36,6 +64,7 @@ struct CLI: Hashable, Sendable {
             }
             let deadline = ContinuousClock.now + timeout
             let reads = ReadProcesses.shared
+            try verifyClient()
             let readID = try reads.start(executable: executable.path, arguments: arguments,
                                          environment: environment, output: pipe.fileHandleForWriting.fileDescriptor)
             defer { reads.finish(readID) }
@@ -92,6 +121,13 @@ struct CLI: Hashable, Sendable {
         guard !ids.contains(""), Set(ids).count == ids.count else {
             throw ReaderError("Teams returned an ambiguous deployment list.")
         }
+        for team in result.teams {
+            let keys = (team.configurations ?? []).map(\.key)
+            guard !keys.contains(""), Set(keys).count == keys.count,
+                  Set(team.seats.map(\.id)).count == team.seats.count else {
+                throw ReaderError("The team has ambiguous configurations or seats.")
+            }
+        }
         return result
     }
 
@@ -133,7 +169,7 @@ struct CLI: Hashable, Sendable {
             if status == 2, command == "teams usage", header.command == nil {
                 throw ReaderError("The selected CLI rejected deployment-keyed Usage. Select a compatible build in Connection.")
             }
-            throw ReaderError("\(header.category.capitalized): \(String((header.message ?? command).prefix(500)))")
+            throw ReaderError("\(header.category.capitalized) • Could not read \(command). Check the workspace and client.")
         }
     }
 }

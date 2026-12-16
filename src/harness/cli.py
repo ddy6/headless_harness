@@ -365,6 +365,58 @@ def parser(*, status_only: bool = False) -> argparse.ArgumentParser:
     return cli
 
 
+def initialize(repo, args, *, review=None):
+    project = repo.worktree
+    from . import mail
+
+    lock = read_lock(project / ".harness")
+    template = args.template or lock.get("template", "small-team")
+    files = None
+    if "@" in template:
+        files = (
+            {k: v["text"] for k, v in lock["files"].items()}
+            if lock.get("template") == template
+            else library.template_files(repo, template)
+        )
+
+    def perform():
+        deploy = deployment_for(repo)
+        result = install(
+            project,
+            template,
+            dry_run=args.dry_run,
+            files=files,
+            **({"review": review} if review is not None else {}),
+        )
+        routes = result.pop("approved_routes")
+        if not args.dry_run:
+            deploy = deployment_for(repo, create=True)
+            store.initialize(deploy.directory, deploy.id)
+            with store.connect(deploy.directory, deploy.id) as db:
+                mail.approve_roles(db, routes)
+        return {
+            **result,
+            "deployment": deploy.id if deploy else None,
+            "revision": {"algorithm": repo.object_format, "commit": repo.commit},
+            "actor_mode": ACTOR_MODE,
+        }
+
+    if args.name is not None:
+        from .config import preset_files
+
+        desired = (
+            {k: v["text"] for k, v in lock["files"].items()}
+            if lock.get("customized") and lock.get("template") == template
+            else files
+            if files is not None
+            else preset_files(template)
+        )
+        return named.setup(repo, args, desired, perform)
+    if args.seat or args.accept_startup:
+        raise ValueError("Use --name to select a launch shortcut.")
+    return perform()
+
+
 def dispatch(args: argparse.Namespace, *, native=None) -> dict:
     if args.command == "access":
         from . import repository_access as service
@@ -796,48 +848,7 @@ def dispatch(args: argparse.Namespace, *, native=None) -> dict:
         )
         return {"deployment": deploy.id, "message": "Verified the moved Git common directory."}
     if args.command == "init":
-        from . import mail
-
-        lock = read_lock(project / ".harness")
-        template = args.template or lock.get("template", "small-team")
-        files = None
-        if "@" in template:
-            files = (
-                {k: v["text"] for k, v in lock["files"].items()}
-                if lock.get("template") == template
-                else library.template_files(repo, template)
-            )
-
-        def perform():
-            deploy = deployment_for(repo)
-            result = install(project, template, dry_run=args.dry_run, files=files)
-            routes = result.pop("approved_routes")
-            if not args.dry_run:
-                deploy = deployment_for(repo, create=True)
-                store.initialize(deploy.directory, deploy.id)
-                with store.connect(deploy.directory, deploy.id) as db:
-                    mail.approve_roles(db, routes)
-            return {
-                **result,
-                "deployment": deploy.id if deploy else None,
-                "revision": {"algorithm": repo.object_format, "commit": repo.commit},
-                "actor_mode": ACTOR_MODE,
-            }
-
-        if args.name is not None:
-            from .config import preset_files
-
-            desired = (
-                {k: v["text"] for k, v in lock["files"].items()}
-                if lock.get("customized") and lock.get("template") == template
-                else files
-                if files is not None
-                else preset_files(template)
-            )
-            return named.setup(repo, args, desired, perform)
-        if args.seat or args.accept_startup:
-            raise ValueError("Use --name to select a launch shortcut.")
-        return perform()
+        return initialize(repo, args)
     compiled = compile_portable(read_config(project / ".harness"), project=project)[0]
     return {
         "team": compiled["team"],

@@ -108,6 +108,34 @@ def latest(repo, kind, name):
     return _latest(path)
 
 
+def template_choices(repo, *, limit, width):
+    """Bound desktop discovery separately from the unrestricted CLI library."""
+    folder = discovery._state_directory(repo)
+    for part in (None, "library", "templates"):
+        if part:
+            folder /= part
+        if not discovery._private_node(folder, directory=True):
+            return [], False, False
+    entries = []
+    limited = False
+    count = 0
+    with os.scandir(folder) as paths:
+        for path in paths:
+            if count == limit:
+                limited = True
+                break
+            count += 1
+            if _NAME.fullmatch(path.name):
+                revision = latest(repo, "templates", path.name)
+                if revision:
+                    reference = f"{path.name}@{revision}"
+                    if len(reference) <= width:
+                        entries.append(reference)
+                    else:
+                        limited = True
+    return sorted(entries, key=lambda ref: ref.split("@")[0]), limited, count >= limit
+
+
 def saved_references(repo):
     """List the latest named versions in this operator's private library, on request."""
     root = discovery._state_directory(repo)
@@ -119,11 +147,12 @@ def saved_references(repo):
     for kind, entries in result.items():
         folder = root / "library" / kind
         if discovery._private_node(folder, directory=True):
-            for path in sorted(folder.iterdir()):
+            for path in folder.iterdir():
                 if _NAME.fullmatch(path.name):
                     rev = latest(repo, kind, path.name)
                     if rev:
                         entries.append(f"{path.name}@{rev}")
+            entries.sort(key=lambda ref: ref.split("@")[0])
     return result
 
 

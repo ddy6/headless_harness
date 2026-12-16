@@ -1,0 +1,123 @@
+{
+  "authority": {
+    "batch": "ordered grant, role and original handler with single unspent readback before expiry, no credentials in UI",
+    "bridge": "original owner channel, direction, proof, recipient and epoch, operator-only queued resume, no duplicate notification",
+    "continuity": "match exact family, owner, original marker, history and latest choices, never substitute a fresh root",
+    "controller": "hold uncertain start or cancel, verify PID, boot, start time, epoch and original limit",
+    "coordinate": "original actor, enrolled lane and occurrence, distinct source acceptance and canonical signoff",
+    "custody": "exact gateway, original actor, lineage, history, exclusive writer and latest review, fence after intent",
+    "delegated": "match assigned claim and current enrolled handler, restricted send only for explicit grant or bridge, preserve fallback budget",
+    "git": "exact source acceptance, sole metadata writer, scope, live base, grant and prior receipts, fixture only",
+    "handshake": "check negotiated version, request identity and private connection",
+    "harness_family": "actual parent, exact original intent, readiness, settled handoff and remaining capacity",
+    "harness_graph": "exact occurrence, role, epoch, native turn, token and permitted outcome",
+    "harness_mail": "attested root or narrowly delegated handler, original claim, checkpoint only when enrolled",
+    "harness_wait": "original running handle, eligible parent, reviewer or explicitly accepted sibling, matching cycle, due time and unsent allowance",
+    "host": "preserve native host-specific controls, require supported installation and current binding, reject unavailable managed options",
+    "mcp": "registered exact worktree, read-only binding, no conversation content",
+    "native": "observe or refuse only as enforced on original private connection, retain native permission prompts and deny unsupported methods, no general RPC",
+    "process": "current owner, original job, grant, process and controller",
+    "return": "only original child and exact returned handle, hold gaps or unverified history, never reassign attempted delivery",
+    "service": "role-bound grant, endpoint pin, redaction, expiry, allowance and original ledger",
+    "service-notice": "normalize complete to completion and retain the same deduplication key, original recipient and 900-second progress quiet period",
+    "stdio": "owned helper, exact version and feature handshake, session ID, request and target, one-use proposal",
+    "terminal": "original pane, launch token and seat, single attach, no window fallback",
+    "wait-mode": "match effective enrollment, wake capability and same-writer scope, preserve spent returns and due windows",
+    "web-form": "exact deployment and worktree, reviewed revision and confirmation, inherited private fields remain private",
+    "web-post": "session-bound origin and reviewed target, refuse stale proposals and writes when read-only",
+    "web-read": "local server session and exact deployment, respect read-only mode"
+  },
+  "contracts": {
+    "actor": {
+      "effect": "Only the bound actor may act, never assume actor identity",
+      "prerequisites": "Require an attested actor on its own current generation",
+      "preview": "Show the owning native route and disabled reason when unavailable",
+      "receipt": "Compare actor receipt and owner status, refuse foreign callers",
+      "recovery": "Keep the original claim, job or handle until owner readback"
+    },
+    "cancel": {
+      "effect": "Cancel only that preparation",
+      "prerequisites": "Require the matching live preparation",
+      "preview": "Show exact pending scope and expiry",
+      "receipt": "Verify closure and unchanged committed state",
+      "recovery": "Read original status after a lost result"
+    },
+    "diagnose": {
+      "effect": "Allow migration only under explicit verified approval",
+      "prerequisites": "Select compatible host and isolate self tests",
+      "preview": "Separate read-only diagnostics from ledger migration",
+      "receipt": "Compare provider, schema, capabilities and category with installed CLI",
+      "recovery": "Keep partial or incompatible migrations held for recovery"
+    },
+    "edit": {
+      "effect": "Confirm once at the backend",
+      "prerequisites": "Require write authority and the current configuration or revision",
+      "preview": "Show validated intent and diff, use dry run where supported",
+      "receipt": "Read back exact changed fields and unchanged siblings",
+      "recovery": "On stale revision reload and preview again, reverse only where supported"
+    },
+    "export": {
+      "effect": "Create the requested artifact once without clobbering existing files",
+      "prerequisites": "Verify source and authorized new destination",
+      "preview": "Preview redacted scope and destination with native picker",
+      "receipt": "Compare report or snapshot contents and verify source retained",
+      "recovery": "Hold partial output and inspect before retry"
+    },
+    "group": {
+      "effect": "No default mutation",
+      "prerequisites": "Search and navigate with a compatible backend",
+      "preview": "Show required subcommands and inherited context",
+      "receipt": "Check the selected child path and reject bare parent",
+      "recovery": "Return to the previous selection"
+    },
+    "internal": {
+      "effect": "No standalone operator invocation or raw request editor",
+      "prerequisites": "Require exact scoped helper or original actor capability",
+      "preview": "Show owning flow and availability only",
+      "receipt": "Match correlated response and effective authority, reject wrong identity or malformed reply",
+      "recovery": "Retain unresolved operations, disconnect only the owned helper"
+    },
+    "open": {
+      "effect": "Execute only the chosen action once using native interaction where required",
+      "prerequisites": "Verify physical worktree, identity and launch support",
+      "preview": "Distinguish focus, fresh, pending and reconnect paths",
+      "receipt": "Match the actual generation, handler or process and detect duplicates",
+      "recovery": "Reinspect the original opening after interruption, never fall back to fresh"
+    },
+    "owner": {
+      "effect": "Only the backend owner may accept a consequential action",
+      "prerequisites": "Require exact owner, current grant, revision and unspent allowance",
+      "preview": "Present redacted intent, destination, deadline and outstanding work",
+      "receipt": "Match owner and exact receipt, check replay, denial and expiry",
+      "recovery": "Fence on uncertainty, reconcile through the original owner without reissuing"
+    },
+    "preview": {
+      "effect": "Prepare only, never commit",
+      "prerequisites": "Resolve the current owner, revision and exact scope",
+      "preview": "Show proposal or validation findings",
+      "receipt": "Compare proposal and any ticket scope, expiry and unchanged effective state",
+      "recovery": "Cancel only the owned proposal or let it expire"
+    },
+    "read": {
+      "effect": "Bounded read only",
+      "prerequisites": "Verify selected scope and compatible read schema",
+      "preview": "Show scope, filter and freshness",
+      "receipt": "Compare typed values, empty and unavailable reasons with the CLI",
+      "recovery": "Discard late replies and refresh the same identity"
+    },
+    "restore": {
+      "effect": "Require explicit destructive confirmation for any change",
+      "prerequisites": "Require isolated settled state, verified source and explicit authority",
+      "preview": "Review impact, eligibility, pinned exclusions and recovery limits",
+      "receipt": "Check affected records and protected originals against CLI evidence",
+      "recovery": "Hold partial state and inspect with original owner, no automatic restore"
+    },
+    "ticket": {
+      "effect": "Consume the matching review once on explicit confirmation",
+      "prerequisites": "Verify authority, target and current review",
+      "preview": "Show server proposal, scope and expiration",
+      "receipt": "Compare returned receipt and refreshed state, reject reused ticket",
+      "recovery": "Reconcile unknowns by original receipt before any new intent"
+    }
+  }
+}

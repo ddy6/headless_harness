@@ -33,6 +33,7 @@
       000000000000000000000066 /* Reports.swift */,
       000000000000000000000067 /* ReportField.swift */,
       000000000000000000000068 /* ReaderApp.swift */,
+      000000000000000000000099 /* Workspace.swift */,
       00000000000000000000006C /* TeamWorkspace.swift */,
       000000000000000000000069 /* UsagePanel.swift */,
       00000000000000000000006A /* TerminalControl.swift */,
@@ -47,6 +48,7 @@
       0000000000000000000000CA /* Reports.swift in Sources */,
       0000000000000000000000CB /* ReportField.swift in Sources */,
       0000000000000000000000CC /* ReaderApp.swift in Sources */,
+      0000000000000000000000F9 /* Workspace.swift in Sources */,
       0000000000000000000000D0 /* TeamWorkspace.swift in Sources */,
       0000000000000000000000CD /* UsagePanel.swift in Sources */,
       0000000000000000000000CE /* TerminalControl.swift in Sources */,
@@ -61,8 +63,10 @@
     000000000000000000000067 /* ReportField.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReportField.swift; sourceTree = "<group>"; };
     0000000000000000000000CB /* ReportField.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000067; };
     000000000000000000000068 /* ReaderApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderApp.swift; sourceTree = "<group>"; };
+    000000000000000000000099 /* Workspace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Workspace.swift; sourceTree = "<group>"; };
     00000000000000000000006C /* TeamWorkspace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeamWorkspace.swift; sourceTree = "<group>"; };
     0000000000000000000000CC /* ReaderApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000068; };
+    0000000000000000000000F9 /* Workspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000099; };
     0000000000000000000000D0 /* TeamWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000006C; };
     000000000000000000000069 /* UsagePanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UsagePanel.swift; sourceTree = "<group>"; };
     0000000000000000000000CD /* UsagePanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000069; };

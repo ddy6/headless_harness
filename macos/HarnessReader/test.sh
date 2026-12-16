@@ -12,6 +12,6 @@ xcrun swiftc -swift-version 6 -parse-as-library -target "$(uname -m)-apple-macos
     -o "$build/AccessibilityChecks"
 "$build/AccessibilityChecks" --self-test
 xcrun swiftc -swift-version 6 -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
-    -module-cache-path "$build/modules" CLI.swift ReadProcesses.swift Reports.swift TerminalControl.swift \
+    -module-cache-path "$build/modules" CLI.swift ReadProcesses.swift Reports.swift TerminalControl.swift Workspace.swift \
     Tests/ControlChecks.swift -o "$build/ControlChecks"
 "$PWD/$build/ControlChecks"

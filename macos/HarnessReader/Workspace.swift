@@ -1,0 +1,340 @@
+import AppKit
+import SwiftUI
+
+struct SetupDestination: Equatable {
+    let client: CLI
+    let version: String
+}
+
+/// Retain uncertain operations across sheet and window dismissal, never an unused helper.
+@MainActor
+final class SetupSession: ObservableObject {
+    @Published private(set) var folder = ""
+    @Published private(set) var snapshot: Checkout?
+    @Published private(set) var review: SetupReview?
+    @Published private(set) var unresolved: SetupReview?
+    @Published private(set) var progress: String?
+    @Published private(set) var message: String?
+    @Published private(set) var lastRead: Date?
+    @Published private(set) var writing = false
+    @Published private(set) var recovered: String?
+    private var source: SetupDestination?
+    var recovery: SetupDestination? { unresolved == nil ? nil : source }
+
+    // The original client is only a route to a specific unresolved receipt.
+    func destination(connected: CLI?, version: String) -> SetupDestination? {
+        if unresolved != nil { return recovery }
+        guard recovered == nil, let connected else { return nil }
+        return SetupDestination(client: connected, version: version)
+    }
+
+    private func clearCheckout() {
+        source = nil
+        folder = ""
+        snapshot = nil
+        lastRead = nil
+    }
+
+    func dismissSheet() {
+        cancel()
+        if unresolved == nil && !writing {
+            clearCheckout()
+            recovered = nil
+        }
+    }
+
+    private var connection: TerminalControl?
+    private var task: Task<Void, Never>?
+    private var request = UUID()
+
+    func cancel() {
+        guard !writing else { return }
+        request = UUID()
+        task?.cancel()
+        task = nil
+        connection?.close()
+        connection = nil
+        progress = nil
+        review = nil
+        message = nil
+    }
+
+    func choose(_ path: String, cli: CLI, version: String) {
+        guard !writing, unresolved == nil, recovered == nil else { return }
+        cancel()
+        clearCheckout()
+        folder = path
+        inspect(cli, version)
+    }
+
+    func inspect(_ cli: CLI, _ version: String) {
+        guard recovered == nil, progress == nil, !folder.isEmpty else { return }
+        if unresolved != nil && (source?.client != cli || source?.version != version) {
+            message = "Check the receipt with the original client and state directory."
+            return
+        }
+        cancel()
+        let key = request
+        let path = folder
+        lastRead = nil
+        progress = "Checking checkout and receipt"
+        task = Task {
+            do {
+                let helper = try TerminalControl(cli: cli)
+                defer { helper.close() }
+                try await helper.connectSetup(version: version)
+                if let lost = unresolved {
+                    let receipt = try await helper.finishSetup(path, review: lost, readOnly: true)
+                    guard request == key else { return }
+                    guard receipt.state == .applied else {
+                        throw ReaderError("The original operation is still pending.")
+                    }
+                    // Receipt recovery is terminal for this sheet. Never inspect a new
+                    // destination or publish the old checkout as a fresh selection.
+                    recovered = "Confirmed \(lost.reference) in \(cli.stateHome ?? "the default state directory")."
+                    clearCheckout()
+                    unresolved = nil
+                    progress = nil
+                    return
+                }
+                let value = try await helper.inspectCheckout(path)
+                guard request == key else { return }
+                source = SetupDestination(client: cli, version: version)
+                snapshot = value
+                lastRead = Date()
+            } catch {
+                guard request == key else { return }
+                message = unresolved == nil ? error.localizedDescription :
+                    "Result uncertain. Keep this checkout and client. Check again with the original owner."
+            }
+            if request == key { progress = nil }
+        }
+    }
+
+    func preview(_ cli: CLI, _ version: String, action: SetupAction, value: String) {
+        guard progress == nil, unresolved == nil, let snapshot, lastRead != nil,
+              source?.client == cli, source?.version == version, snapshot.latest?.state != .pending else { return }
+        cancel()
+        let key = request
+        let path = folder
+        progress = "Validating files and roles"
+        task = Task {
+            do {
+                let helper = try TerminalControl(cli: cli)
+                var retained = false
+                defer { if !retained { helper.close() } }
+                try await helper.connectSetup(version: version)
+                let plan = try await helper.prepareSetup(path, checkout: snapshot, action: action, value: value)
+                guard request == key else { return }
+                connection = helper
+                retained = true
+                review = plan
+            } catch {
+                guard request == key else { return }
+                message = error.localizedDescription
+            }
+            if request == key { progress = nil }
+        }
+    }
+
+    func confirm(on destination: SetupDestination) {
+        guard progress == nil, recovered == nil, unresolved == nil,
+              let helper = connection, let plan = review else { return }
+        guard destination == source else {
+            cancel()
+            clearCheckout()
+            message = "Connection changed. Choose the checkout and review again."
+            return
+        }
+        writing = true
+        progress = "Waiting for the exact setup receipt"
+        review = nil
+        connection = nil
+        unresolved = plan
+        lastRead = nil
+        task = Task {
+            defer {
+                helper.close()
+                writing = false
+                progress = nil
+            }
+            do {
+                let result = try await helper.finishSetup(folder, review: plan, readOnly: false)
+                guard result.state == .applied else { throw ReaderError("Pending") }
+                unresolved = nil
+                message = "Applied \(plan.reference). Refresh to verify current state."
+            } catch let refusal as SetupRefusal {
+                unresolved = nil
+                message = refusal.message
+            } catch {
+                message = "Result uncertain. Check the original receipt before doing anything else."
+            }
+        }
+    }
+}
+
+struct Workspace: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var model: SetupSession
+    @State private var preset = ""
+    @State private var name = ""
+    @State private var revision = ""
+    @State private var exact = ""
+    let destination: SetupDestination
+    private var cli: CLI { destination.client }
+    private var version: String { destination.version }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("Workspace setup", systemImage: "leaf").font(.title2.bold())
+                Spacer()
+                Text(version).foregroundStyle(.secondary)
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("Choose a Git checkout you trust. To start a separate workspace, choose or create its private state folder in Connection first.")
+                    if model.review == nil {
+                        destinationDetails
+                    }
+                    HStack {
+                        Button("Choose checkout…") {
+                            let panel = NSOpenPanel()
+                            panel.canChooseFiles = false
+                            panel.canChooseDirectories = true
+                            panel.canCreateDirectories = false
+                            if panel.runModal() == .OK, let url = panel.url {
+                                preset = ""
+                                name = ""
+                                exact = ""
+                                revision = ""
+                                model.choose(url.resolvingSymlinksInPath().path, cli: cli, version: version)
+                            }
+                        }.disabled(model.unresolved != nil || model.review != nil)
+                        if !model.folder.isEmpty {
+                            Button(model.unresolved == nil ? "Refresh checkout" : "Check original receipt") {
+                                model.inspect(cli, version)
+                            }.disabled(model.review != nil)
+                        }
+                    }.disabled(model.progress != nil)
+                    if !model.folder.isEmpty {
+                        Text(verbatim: model.folder).font(.callout.monospaced()).textSelection(.enabled)
+                    }
+
+                    if let progress = model.progress {
+                        HStack {
+                            ProgressView().controlSize(.small)
+                            Text(progress)
+                            if !model.writing { Button("Cancel read") { model.cancel() } }
+                        }
+                        Text("Each control reply has a 12 second deadline.").font(.caption)
+                    }
+                    if let message = model.message {
+                        Label(message, systemImage: "info.circle").fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let info = model.snapshot {
+                        Divider()
+                        if let date = model.lastRead {
+                            Text("Checked \(date.formatted()). Refresh after external changes.").font(.caption)
+                        } else {
+                            Label("Stale snapshot • refresh required", systemImage: "clock")
+                        }
+                        Label(info.trusted ? "Codex trust recorded" : "Codex trust unverified",
+                              systemImage: info.trusted ? "checkmark.shield" : "shield")
+                        if !info.trusted {
+                            Text("Open this exact folder in Codex to review trust there. Refresh here afterward. Setup never approves or launches an agent.")
+                            Button("Reveal checkout in Finder") {
+                                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: model.folder)])
+                            }
+                        }
+                        if let pending = model.unresolved {
+                            Text("Awaiting \(pending.reference) • \(pending.ticket)").textSelection(.enabled)
+                        }
+                        if info.templates_limited == true {
+                            Text("Some versions are unavailable in this list. Use an exact name@version up to 128 characters or the CLI for longer references.")
+                        }
+                        if let latest = info.latest {
+                            Text("Last setup • \(latest.action.rawValue) • \(latest.state.rawValue)")
+                        }
+                        if info.latest?.state == .pending || model.unresolved != nil {
+                            Label("Hold changes. Reconcile with the original owner.", systemImage: "pause.circle")
+                        } else if let review = model.review {
+                            reviewPanel(review)
+                        } else {
+                            choices(info).disabled(model.progress != nil || model.lastRead == nil)
+                        }
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
+            }
+            Divider()
+            HStack {
+                Text("Closing cancels unused reviews only.").font(.caption)
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction).disabled(model.writing)
+            }
+        }
+        .frame(minWidth: 440, idealWidth: 500, minHeight: 320, idealHeight: 480)
+        .padding(20)
+        .interactiveDismissDisabled(model.writing)
+        .onChange(of: destination) {
+            if model.unresolved == nil && model.recovered == nil { model.dismissSheet() }
+        }
+    }
+
+    @ViewBuilder private func choices(_ info: Checkout) -> some View {
+        if info.initialized {
+            Text("Save this configuration as a private template").font(.headline)
+            TextField("Template name", text: $name)
+            Text("The name, @ and version must fit in 128 characters. Earlier versions are kept.")
+            if info.templates_full == true {
+                Text("The list is full. Use an existing name to save a new version.")
+            }
+            Button("Review template") { model.preview(cli, version, action: .save, value: name) }
+                .disabled(name.isEmpty)
+        } else {
+            if info.templates_limited == true {
+                TextField("Exact saved reference", text: $exact)
+                Button("Review exact version") {
+                    model.preview(cli, version, action: .initialize, value: exact)
+                }.disabled(!exact.contains("@"))
+            }
+            Picker("Template", selection: $preset) {
+                Text("Choose a template").tag("")
+                ForEach(info.templates, id: \.self) { Text(verbatim: $0).tag($0) }
+            }
+            .onChange(of: preset) { revision = "" }
+            if let head = preset.firstIndex(of: "@") {
+                TextField("Earlier version (optional)", text: $revision)
+                    .help("Leave blank for the exact version shown in the picker.")
+                Button("Review initialization") {
+                    let choice = revision.isEmpty ? preset : String(preset[...head]) + revision
+                    model.preview(cli, version, action: .initialize, value: choice)
+                }.disabled(!info.templates.contains(preset))
+            } else {
+                Button("Review initialization") { model.preview(cli, version, action: .initialize, value: preset) }
+                .disabled(!info.templates.contains(preset))
+            }
+        }
+    }
+
+    @ViewBuilder private var destinationDetails: some View {
+        Text(model.recovery == nil ? "Setup destination" : "Original destination • receipt only").font(.headline)
+        Text(verbatim: "Client • \(cli.executable.path)").textSelection(.enabled)
+        Text(verbatim: "State • \(cli.stateHome ?? "Default")").textSelection(.enabled)
+    }
+
+    @ViewBuilder private func reviewPanel(_ plan: SetupReview) -> some View {
+        Label("Review \(plan.reference)", systemImage: "doc.text.magnifyingglass").font(.headline)
+        destinationDetails
+        Text(plan.action == .save ? "Copy portable files into your private library." :
+                "Create the listed files under .harness and register this checkout.")
+        Text("Roles • \(plan.roles.joined(separator: ", "))")
+        Text("Files • \(plan.assets.joined(separator: ", "))")
+        Text("Expires after two minutes. No automatic undo after confirmation.").font(.caption)
+        HStack {
+            Button("Cancel review") { model.cancel() }
+            Button(plan.action == .save ? "Save version" : "Initialize checkout") { model.confirm(on: destination) }
+                .buttonStyle(.borderedProminent)
+        }
+    }
+}

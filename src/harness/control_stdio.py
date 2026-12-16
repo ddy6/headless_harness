@@ -6,10 +6,24 @@ import re
 from . import __version__, dashboard_config, dashboard_terminal, domains, store, teams
 from .confirmations import Confirmations
 
+
+class SetupRefused(dashboard_terminal.TerminalControlError):
+    """A consumed, matching review that never crossed the intent boundary."""
+
+    def __init__(self, identity, ticket, message):
+        super().__init__("conflict", message)
+        self.identity = identity
+        self.ticket = ticket
+
+
 MAX_LINE = 64 * 1024
 _COMMON = {"schema", "id", "op"}
 _FIELDS = {
     "hello": (set(), set()),
+    "workspace-inspect": ({"path"}, set()),
+    "workspace-preview": ({"path", "identity", "action", "value"}, set()),
+    "workspace-apply": ({"path", "identity", "ticket"}, set()),
+    "workspace-receipt": ({"path", "identity", "ticket"}, set()),
     "team-refresh": ({"deployment", "worktree_key", "seat", "action", "name"}, {"ticket"}),
     "preview-name": ({"deployment", "worktree_key", "seat", "action", "name"}, {"new"}),
     "apply-name": ({"deployment", "worktree_key", "seat", "ticket"}, set()),
@@ -54,6 +68,7 @@ class Session:
     def __init__(self, *, tickets=None, host_problem=None):
         self.tickets = Confirmations() if tickets is None else tickets
         self.names = Confirmations()
+        self.workspace_review = None
         self.host_problem = host_problem
         self.negotiated = False
         self.seen = set()
@@ -76,11 +91,19 @@ class Session:
             self.negotiated = True
             return {
                 "protocol": 1,
-                **({"network_domains": True} if not self.host_problem else {}),
+                **(
+                    {"network_domains": True, "workspace_protocol": 1}
+                    if not self.host_problem
+                    else {}
+                ),
                 "cli_version": __version__,
                 "terminal_actions": actions,
                 "reason": reason,
             }
+        if operation.startswith("workspace-"):
+            from .workspace import control
+
+            return control(self, request)
         if operation == "confirm":
             if not _short(request["ticket"], 128):
                 raise ValueError("Use the ticket from this session's terminal preview.")
@@ -184,6 +207,18 @@ class Session:
                 raise ValueError("The request ID was already used on this session.")
             self.seen.add(identifier)
             result = self._dispatch(request, operation)
+        except SetupRefused as error:
+            return {
+                **reply,
+                "ok": False,
+                "error": dict(
+                    category=error.category,
+                    message=str(error),
+                    intent="not_started",
+                    identity=error.identity,
+                    ticket=error.ticket,
+                ),
+            }
         except dashboard_terminal.TerminalControlError as error:
             category, message = error.category, str(error)
         except store.StateConflict as error:
