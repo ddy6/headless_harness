@@ -32,11 +32,30 @@ def normalize(value):
         return list(map(normalize, value))
     if isinstance(value, dict):
         return {k: normalize(v) for k, v in value.items()}
+    if value is Path:
+        # The public class moved to pathlib._local on Python 3.13.
+        return "pathlib.Path"
     if callable(value):
-        return value.__module__ + "." + value.__qualname__
+        name = value.__module__ + "." + value.__qualname__
+        if name == "pathlib.Path":
+            raise ValueError("Unexpected callable claiming the pathlib.Path identity")
+        return name
     if isinstance(value, Path):
         return str(value)
     return value
+
+
+def required_for_operation(route, item):
+    # argparse disagrees across versions about REMAINDER.required. Both an
+    # omitted tail and a bare separator leave jobs.start without a command.
+    if (
+        route == "cli/job/start"
+        and item.dest == "argv"
+        and not item.option_strings
+        and item.nargs == argparse.REMAINDER
+    ):
+        return True
+    return item.required
 
 
 def surface():
@@ -63,7 +82,7 @@ def surface():
                     raise ValueError(f"Ambiguous mapping at {name}/{item.dest}")
                 fields[item.dest] = dict(
                     flags=item.option_strings,
-                    required=item.required,
+                    required=required_for_operation(name, item),
                     default=item.default,
                     choices=item.choices,
                     action=type(item).__name__,
