@@ -6,10 +6,12 @@ Use macOS 14 or later. The reader and the CLI are installed separately. Workspac
 
 1. In **Connection** (⌘,), select a trusted local Harness installation. Suggested paths are only candidates. Use **Browse** to choose another executable. Verify its source with your installer before running it.
 2. For an existing workspace, select the same **State directory** used by that installation. Blank uses the platform default. For a separate workspace use **Choose or create** and create a private folder outside Git. Harness stores its data under that folder. An empty list can mean you picked a new directory.
-3. Choose **Check client**, compare the resolved path, version and team count, then **Connect**. Cancel preserves the previous connection. A failed check leaves your current selection in place.
+3. Choose **Check client**. Compare the verified executable, version, team count and physical state directory (or **Platform default**) with your intended destination before choosing **Connect**. An explicit directory must exist. Use **Choose or create** if it is missing. Cancel keeps your previous connection.
 4. For an update, first settle outstanding work with its original client. Use the original installer, open **Connection** and check the updated client. Reconnect rereads data. If the binary was replaced, select it explicitly. **Use previous client and workspace** recalls the previous path and state folder during this session. It cannot restore an overwritten installation or downgrade data.
 
 Both folder pickers show the physical destination of a shortcut or symbolic link. Check that location before you connect or confirm a review. If a folder cannot be resolved, choose an existing, accessible directory again. A failed state selection requires an explicit choice before connecting, even to use the platform default. A failed checkout selection discards the earlier review. A pending write keeps its original receipt destination.
+
+Changing either Connection field withdraws verification, including edits through Accessibility. Finish editing and choose **Check client** again, even if you changed a path back. If the displayed destination disagrees with either field or the client or folder has been replaced, cancel and verify the intended installation and directory again. A new connection cannot move an outstanding setup receipt.
 
 ## Initialize a checkout
 

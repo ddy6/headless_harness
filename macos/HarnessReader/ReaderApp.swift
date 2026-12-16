@@ -206,7 +206,7 @@ private struct ReaderWindow: View {
                 .focused($focus, equals: .connection).labelStyle(.titleAndIcon).keyboardShortcut(",")
         }
         .sheet(isPresented: $settings, onDismiss: { focus = path.isEmpty ? .chooseCLI : .connection }) {
-            ConnectionForm(path: path, state: stateHome, version: version, previous: previous) { client, build, result in
+            ConnectionForm(draft: ConnectionDraft(path: path, state: stateHome), version: version, previous: previous) { client, build, result in
                 let newPath = client.executable.path, newState = client.stateHome ?? ""
                 verified = (client, build, result)
                 if path != newPath || stateHome != newState {
@@ -325,17 +325,31 @@ struct DetailOptions {
     var configuration: String?
 }
 
+private struct PathInput: NSViewRepresentable {
+    @ObservedObject var draft: ConnectionDraft
+    let isState: Bool
+
+    func makeNSView(context: Context) -> ConnectionPathField {
+        ConnectionPathField(draft: draft, isState: isState)
+    }
+
+    func updateNSView(_ field: ConnectionPathField, context: Context) {
+        // Never overwrite an editor with a previous render's copy of its value.
+        if isState {
+            field.placeholderString = draft.invalidDirectory ? "Choose a directory" : "Platform default"
+            field.toolTip = "Leave empty to use the Harness platform default."
+        } else {
+            field.placeholderString = "Absolute executable path"
+            field.toolTip = draft.paths.executable.isEmpty ? "Choose an installed Harness executable." : draft.paths.executable
+        }
+    }
+}
+
 private struct ConnectionForm: View {
     @Environment(\.dismiss) private var dismiss
-    @State var path: String
-    @State var state: String
-    @State private var invalidDirectory = false
+    @StateObject var draft: ConnectionDraft
     let version: String
     let previous: CLI?
-    @State private var checking = false
-    @State private var inspected: (CLI, String, Inventory, String, String)?
-    @State private var failure: String?
-    @State private var probe: Task<Void, Never>?
     let apply: (CLI, String, Inventory) -> Void
 
     var body: some View {
@@ -344,7 +358,7 @@ private struct ConnectionForm: View {
             Text("Choose only a trusted installation. Update using its installer, then reconnect here.")
             let choices = [NSHomeDirectory() + "/.local/bin/harness", "/opt/homebrew/bin/harness", "/usr/local/bin/harness"]
             ForEach(choices.filter { FileManager.default.isExecutableFile(atPath: $0) }, id: \.self) { item in
-                Button(item) { path = item }
+                Button(item) { draft.choose(executable: item) }
             }
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
@@ -353,12 +367,10 @@ private struct ConnectionForm: View {
                     Button("Browse…") {
                         let panel = NSOpenPanel()
                         panel.canChooseDirectories = false
-                        if panel.runModal() == .OK, let file = panel.url { path = file.path }
+                        if panel.runModal() == .OK { draft.choose(executable: panel.url?.path ?? "") }
                     }
                 }
-                TextField("Absolute executable path", text: $path)
-                    .accessibilityLabel("Harness executable")
-                    .help(path.isEmpty ? "Choose an installed Harness executable." : path)
+                PathInput(draft: draft, isState: false)
             }
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
@@ -370,76 +382,48 @@ private struct ConnectionForm: View {
                         panel.canChooseFiles = false
                         panel.canCreateDirectories = true
                         if panel.runModal() == .OK {
-                            inspected = nil
-                            failure = nil
-                            let folder = physicalDirectory(panel.url)
-                            invalidDirectory = folder == nil
-                            state = folder ?? ""
+                            draft.choose(state: physicalDirectory(panel.url))
                         }
-                    }.disabled(checking)
+                    }.disabled(draft.checking)
                 }
-                TextField(invalidDirectory ? "Choose a directory" : "Platform default", text: Binding(
-                    get: { state }, set: { state = $0; invalidDirectory = false }
-                ))
-                    .accessibilityLabel("State directory")
-                    .help("Leave empty to use the Harness platform default.")
-                if invalidDirectory {
+                PathInput(draft: draft, isState: true)
+                if draft.invalidDirectory {
                     Text("Cannot resolve this folder. Choose an accessible state directory.")
-                    Button("Use platform default") { invalidDirectory = false }
+                    Button("Use platform default") { draft.choose(state: "") }
                 }
             }
             if !version.isEmpty { ReportField("Connected CLI", value: version) }
             if let previous {
                 Button("Use previous client and workspace") {
-                    path = previous.executable.path
-                    state = previous.stateHome ?? ""
-                    invalidDirectory = false
+                    draft.choose(executable: previous.executable.path)
+                    draft.choose(state: previous.stateHome ?? "")
                 }
             }
-            if let inspected, inspected.3 == path, inspected.4 == state {
-                Text("Verified \(inspected.1) • \(inspected.2.teams.count) teams")
-                Text(verbatim: inspected.0.executable.path).font(.caption.monospaced())
-                    .lineLimit(2).truncationMode(.middle)
+            let checked = draft.verified
+            if let checked {
+                Text("Verified \(checked.version) • \(checked.inventory.teams.count) teams")
+                Text(verbatim: "Client • \(checked.client.executable.path)")
+                    .font(.caption.monospaced()).lineLimit(2).truncationMode(.middle)
+                    .help(checked.client.executable.path).textSelection(.enabled)
+                Text(verbatim: "State • \(checked.client.stateHome ?? "Platform default")")
+                    .font(.caption.monospaced()).lineLimit(2).truncationMode(.middle)
+                    .help(checked.client.stateHome ?? "Platform default").textSelection(.enabled)
             }
-            if let failure { Text(failure).fixedSize(horizontal: false, vertical: true) }
-            if checking { ProgressView("Verifying installation…") }
+            if let failure = draft.failure { Text(failure).fixedSize(horizontal: false, vertical: true) }
+            if draft.checking { ProgressView("Verifying installation…") }
             Divider()
             HStack {
                 Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(inspected?.3 == path && inspected?.4 == state ? "Connect" : "Check client") {
-                    if let checked = inspected, checked.3 == path, checked.4 == state {
-                        do {
-                            try checked.0.verifyClient()
-                            apply(checked.0, checked.1, checked.2)
-                            dismiss()
-                        } catch {
-                            inspected = nil
-                            failure = error.localizedDescription
-                        }
-                        return
-                    }
-                    let requested = path, workspace = state
-                    checking = true
-                    failure = nil
-                    probe = Task {
-                        defer { checking = false }
-                        do {
-                            let client = try CLI(path: requested, stateHome: workspace)
-                            let build = try await client.version()
-                            let result = try await client.inventory()
-                            try Task.checkCancellation()
-                            guard path == requested, state == workspace else { return }
-                            inspected = (client, build, result, requested, workspace)
-                        } catch {
-                            failure = "Cannot read Teams. Check the executable, workspace permissions and client version."
-                        }
-                    }
-                }.keyboardShortcut(.defaultAction).disabled(path.isEmpty || checking || invalidDirectory)
+                Button("Cancel") { draft.cancel(); dismiss() }.keyboardShortcut(.cancelAction)
+                Button(checked == nil ? "Check client" : "Connect") {
+                    guard let checked else { draft.checkClient(); return }
+                    guard let result = draft.connect(checked.id) else { return }
+                    apply(result.client, result.version, result.inventory)
+                    dismiss()
+                }.keyboardShortcut(.defaultAction)
+                    .disabled(draft.paths.executable.isEmpty || draft.checking || draft.invalidDirectory)
             }
         }.padding(20).frame(width: 490)
-            .onChange(of: path) { inspected = nil }
-            .onChange(of: state) { inspected = nil }
-            .onDisappear { probe?.cancel() }
+            .onDisappear { draft.cancel() }
     }
 }

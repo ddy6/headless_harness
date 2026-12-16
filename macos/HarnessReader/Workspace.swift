@@ -15,6 +15,225 @@ func physicalDirectory(_ selection: URL?) -> String? {
     return String(validatingCString: buffer)
 }
 
+// The field editor owns in-progress keyboard input. An unfocused Accessibility
+// edit can change the native control without a SwiftUI binding notification.
+@MainActor
+protocol ConnectionEditor: AnyObject {
+    var enteredPath: String? { get }
+    func replacePath(_ value: String)
+}
+
+final class ConnectionPathField: NSTextField, ConnectionEditor {
+    private var changed: ((String) -> Void)?
+
+    convenience init(draft: ConnectionDraft, isState: Bool) {
+        self.init(string: isState ? draft.paths.state : draft.paths.executable)
+        setAccessibilityLabel(isState ? "State directory" : "Harness executable")
+        setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        setContentHuggingPriority(.defaultLow, for: .horizontal)
+        cell?.isScrollable = true
+        usesSingleLineMode = true
+        if isState {
+            draft.stateEditor = self
+            changed = { [weak draft] value in
+                if let draft, !draft.paths.state.utf8.elementsEqual(value.utf8) { draft.edit(state: value) }
+            }
+        } else {
+            draft.executableEditor = self
+            changed = { [weak draft] value in
+                if let draft, !draft.paths.executable.utf8.elementsEqual(value.utf8) { draft.edit(executable: value) }
+            }
+        }
+    }
+
+    var enteredPath: String? {
+        if let editor = currentEditor() as? NSTextView {
+            return editor.hasMarkedText() ? nil : editor.string
+        }
+        return stringValue
+    }
+
+    override var stringValue: String {
+        didSet { changed?(stringValue) }
+    }
+
+    func replacePath(_ value: String) {
+        if let editor = currentEditor() as? NSTextView {
+            editor.unmarkText()
+            editor.string = value
+        }
+        stringValue = value
+        NSAccessibility.post(element: self, notification: .valueChanged)
+    }
+
+    override func setAccessibilityValue(_ accessibilityValue: Any?) {
+        guard isEnabled, isEditable, let value = accessibilityValue as? String else { return }
+        replacePath(value)
+        changed?(value)
+    }
+
+    override func textDidChange(_ notification: Notification) {
+        super.textDidChange(notification)
+        changed?(currentEditor()?.string ?? stringValue)
+    }
+
+    override func textDidEndEditing(_ notification: Notification) {
+        super.textDidEndEditing(notification)
+        changed?(stringValue)
+    }
+}
+
+@MainActor
+final class ConnectionDraft: ObservableObject {
+    struct Paths: Equatable {
+        var executable: String
+        var state: String
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.executable.utf8.elementsEqual(rhs.executable.utf8) && lhs.state.utf8.elementsEqual(rhs.state.utf8)
+        }
+
+        func destination() throws -> Destination {
+            guard !executable.contains("\0"), !state.contains("\0") else { throw ReaderError("Invalid path.") }
+            if state.isEmpty {
+                return try Destination(client: CLI(path: executable, stateHome: ""), directory: nil)
+            }
+            var info = stat()
+            guard state.hasPrefix("/"), let folder = physicalDirectory(URL(fileURLWithPath: state)),
+                  stat(folder, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else {
+                throw ReaderError("Choose or create an accessible state directory.")
+            }
+            return try Destination(client: CLI(path: executable, stateHome: folder),
+                                   directory: Directory(device: info.st_dev, inode: info.st_ino))
+        }
+    }
+
+    struct Directory: Equatable {
+        let device: dev_t
+        let inode: ino_t
+    }
+
+    struct Destination: Equatable {
+        let client: CLI
+        let directory: Directory?
+    }
+
+    struct Verified {
+        let id: UUID
+        let destination: Destination
+        var client: CLI { destination.client }
+        let version: String
+        let inventory: Inventory
+    }
+
+    weak var executableEditor: ConnectionEditor?
+    weak var stateEditor: ConnectionEditor?
+    @Published private(set) var paths: Paths
+    @Published private(set) var invalidDirectory = false
+    @Published private(set) var verified: Verified?
+    @Published private(set) var failure: String?
+    @Published private(set) var checking = false
+    private var request: UUID?
+    private var probe: Task<Void, Never>?
+
+    init(path: String, state: String) {
+        paths = Paths(executable: path, state: state)
+    }
+
+    func cancel() {
+        request = nil
+        probe?.cancel()
+        probe = nil
+        checking = false
+        verified = nil
+        failure = nil
+    }
+
+    func edit(executable: String) {
+        cancel()
+        paths.executable = executable
+    }
+
+    func edit(state: String) {
+        cancel()
+        invalidDirectory = false
+        paths.state = state
+    }
+
+    func choose(executable: String) {
+        executableEditor?.replacePath(executable)
+        edit(executable: executable)
+    }
+
+    func choose(state: String?) {
+        stateEditor?.replacePath(state ?? "")
+        edit(state: state ?? "")
+        invalidDirectory = state == nil
+    }
+
+    // A detached control, unfinished composition or missed notification is
+    // never permission to use a previously verified pair.
+    private func matchesEditors() -> Bool {
+        guard !invalidDirectory, let executable = executableEditor?.enteredPath,
+              let state = stateEditor?.enteredPath else {
+            cancel()
+            failure = "Finish editing both paths, then check the client again."
+            return false
+        }
+        let current = Paths(executable: executable, state: state)
+        guard current == paths else {
+            cancel()
+            paths = current
+            failure = "The paths changed. Review both fields and check the client again."
+            return false
+        }
+        return true
+    }
+
+    func checkClient() {
+        cancel()
+        guard matchesEditors() else { return }
+        let id = UUID()
+        request = id
+        checking = true
+        probe = Task {
+            defer {
+                if request == id {
+                    checking = false
+                    probe = nil
+                    request = nil
+                }
+            }
+            guard request == id, matchesEditors() else { return }
+            do {
+                let destination = try paths.destination()
+                let build = try await destination.client.version()
+                guard request == id, matchesEditors() else { return }
+                let result = try await destination.client.inventory()
+                guard request == id, matchesEditors() else { return }
+                guard try paths.destination() == destination else { throw ReaderError("Destination changed.") }
+                verified = Verified(id: id, destination: destination, version: build, inventory: result)
+            } catch {
+                guard request == id else { return }
+                failure = "Cannot read Teams. Check the executable, state directory, permissions and client version."
+            }
+        }
+    }
+
+    func connect(_ id: UUID) -> Verified? {
+        guard let result = verified, result.id == id, matchesEditors() else { return nil }
+        cancel()
+        do {
+            guard try paths.destination() == result.destination else { throw ReaderError("Destination changed.") }
+            try result.client.verifyClient()
+            return result
+        } catch {
+            failure = "The client or state directory changed. Check the destination again."
+            return nil
+        }
+    }
+}
+
 struct SetupDestination: Equatable {
     let client: CLI
     let version: String

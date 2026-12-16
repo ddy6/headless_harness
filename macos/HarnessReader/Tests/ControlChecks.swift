@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 
 // This executable also acts as a control CLI on its private stdin/stdout pipes.
 @main
@@ -8,6 +8,21 @@ struct ControlChecks {
     }
 
     static func main() async throws {
+        if CommandLine.arguments.dropFirst() == ["--version"] { print("harness 1.0.0"); return }
+        if CommandLine.arguments.dropFirst() == ["teams", "--json"] {
+            if let home = ProcessInfo.processInfo.environment["XDG_STATE_HOME"] {
+                let directory = URL(fileURLWithPath: home)
+                if FileManager.default.fileExists(atPath: directory.appendingPathComponent("delay").path) {
+                    try Data().write(to: directory.appendingPathComponent("entered"))
+                    try await Task.sleep(for: .seconds(3))
+                }
+            }
+            print("""
+            {"command":"teams","ok":true,"category":"ok","schema":1,
+             "teams":{"refreshed_at":"2026-01-01T00:00:00Z","teams":[]}}
+            """)
+            return
+        }
         if CommandLine.arguments.dropFirst().first == "teams" { try fixture(); return }
         let cli = try CLI(path: CommandLine.arguments[0], stateHome: "")
         let helper = try TerminalControl(cli: cli)
@@ -71,6 +86,7 @@ struct ControlChecks {
                 action: requested.contains("@") ? .initialize : .save, value: requested)
             try check((candidate != nil) == valid, "Incorrect template matching for \(offered)")
         }
+        try await connection(cli.executable.path)
         try await recovery(cli)
         let incompatible = try TerminalControl(cli: cli)
         defer { incompatible.close() }
@@ -107,6 +123,119 @@ struct ControlChecks {
             try check(start.duration(to: .now) < .seconds(2), "Helper outlived window close during \(phase).")
         }
         print("Passed control handshake, provider/access matching, preview/receipt identity, repeat, bounds, EOF and close during hello, preview and confirm.")
+    }
+
+    @MainActor static func connection(_ path: String) async throws {
+        final class Editor: ConnectionEditor {
+            var enteredPath: String?
+            func replacePath(_ value: String) { enteredPath = value }
+        }
+
+        let draft = ConnectionDraft(path: path, state: "")
+        let binary = Editor(), state = Editor()
+        draft.executableEditor = binary
+        draft.stateEditor = state
+        draft.choose(executable: path)
+        draft.choose(state: "")
+        let files = FileManager.default
+        let scratch = ProcessInfo.processInfo.environment["TMPDIR"].map { URL(fileURLWithPath: $0) }
+        let root = (scratch ?? files.temporaryDirectory).appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("workspace")
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: root) }
+
+        func settle() async throws {
+            let deadline = ContinuousClock.now + .seconds(8)
+            while draft.checking {
+                try check(ContinuousClock.now < deadline, "Connection check did not finish.")
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+
+        func verified() async throws -> UUID {
+            draft.checkClient()
+            try await settle()
+            guard let id = draft.verified?.id else { throw ReaderError("Missing connection verification.") }
+            return id
+        }
+
+        // Native values can change without a corresponding editing notification.
+        for (field, replacement) in [(state, folder.path), (binary, root.appendingPathComponent("missing").path)] {
+            let id = try await verified()
+            field.replacePath(replacement)
+            try check(draft.connect(id) == nil && draft.verified == nil, "Used a stale verification.")
+            if field === binary {
+                draft.checkClient()
+                try await settle()
+                try check(draft.verified == nil && draft.failure != nil, "Accepted a missing executable.")
+                draft.choose(executable: path)
+            } else {
+                let fresh = try await verified()
+                try check(draft.connect(id) == nil, "Old confirmation consumed a fresh result.")
+                let result = draft.connect(fresh)
+                try check(result != nil && result?.client.stateHome == physicalDirectory(folder),
+                          "Connected to a different state directory.")
+                try check(draft.connect(fresh) == nil, "Reused a connection confirmation.")
+                draft.choose(state: "")
+            }
+        }
+
+        state.replacePath(folder.path)
+        draft.checkClient()
+        try check(!draft.checking && draft.failure != nil, "A stale check started.")
+        draft.choose(state: nil)
+        draft.checkClient()
+        try check(!draft.checking && draft.invalidDirectory, "Invalid folder selected the default.")
+        draft.choose(state: "")
+        let first = try await verified()
+        state.enteredPath = nil
+        try check(draft.connect(first) == nil, "Uncommitted edit was ignored.")
+        draft.choose(state: "")
+        let second = try await verified()
+        draft.edit(executable: path + "-changed")
+        draft.edit(executable: path)
+        try check(draft.connect(second) == nil, "Restoring the old spelling restored confirmation.")
+        draft.choose(state: folder.path)
+        let third = try await verified()
+        try files.moveItem(at: folder, to: root.appendingPathComponent("original"))
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        try check(draft.connect(third) == nil, "State directory replacement was ignored.")
+
+        let signal = folder.appendingPathComponent("entered")
+        try Data().write(to: folder.appendingPathComponent("delay"))
+        draft.checkClient()
+        let end = ContinuousClock.now + .seconds(8)
+        while !files.fileExists(atPath: signal.path) {
+            try check(ContinuousClock.now < end && draft.checking, "Missing delayed reply.")
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        draft.choose(state: "")
+        try check(!draft.checking && draft.verified == nil, "Browse kept an obsolete check.")
+        try files.removeItem(at: folder.appendingPathComponent("delay"))
+        let last = try await verified()
+        try check(draft.verified?.id == last && draft.verified?.client.stateHome == nil, "Wrong default.")
+        draft.cancel()
+        try check(draft.connect(last) == nil, "Canceled verification remained usable.")
+        let clientField = ConnectionPathField(draft: draft, isState: false)
+        let stateField = ConnectionPathField(draft: draft, isState: true)
+        defer { withExtendedLifetime((clientField, stateField)) {} }
+        let original = try await verified()
+        stateField.setAccessibilityValue(folder.path)
+        try check(stateField.enteredPath == folder.path && draft.verified == nil && draft.connect(original) == nil,
+                  "Unfocused state edit retained Connect.")
+        let newState = try await verified()
+        let missing = root.appendingPathComponent("missing").path
+        clientField.setAccessibilityValue(missing)
+        try check(clientField.enteredPath == missing && draft.verified == nil && draft.connect(newState) == nil,
+                  "Unfocused executable edit retained Connect.")
+        draft.checkClient()
+        try await settle()
+        try check(draft.verified == nil && draft.failure != nil, "Checked the previous executable.")
+        clientField.setAccessibilityValue(path)
+        stateField.setAccessibilityValue("")
+        let restored = try await verified()
+        try check(draft.connect(restored)?.id == restored, "Fresh accessible input could not connect.")
+        print("Passed both connection fields, missed edits, invalid and default, replacement, cancellation and fresh confirmation.")
     }
 
     @MainActor static func recovery(_ cli: CLI) async throws {
