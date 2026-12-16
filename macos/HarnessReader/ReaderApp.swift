@@ -329,6 +329,7 @@ private struct ConnectionForm: View {
     @Environment(\.dismiss) private var dismiss
     @State var path: String
     @State var state: String
+    @State private var invalidDirectory = false
     let version: String
     let previous: CLI?
     @State private var checking = false
@@ -368,18 +369,31 @@ private struct ConnectionForm: View {
                         panel.canChooseDirectories = true
                         panel.canChooseFiles = false
                         panel.canCreateDirectories = true
-                        if panel.runModal() == .OK, let url = panel.url { state = url.resolvingSymlinksInPath().path }
-                    }
+                        if panel.runModal() == .OK {
+                            inspected = nil
+                            failure = nil
+                            let folder = physicalDirectory(panel.url)
+                            invalidDirectory = folder == nil
+                            state = folder ?? ""
+                        }
+                    }.disabled(checking)
                 }
-                TextField("Platform default", text: $state)
+                TextField(invalidDirectory ? "Choose a directory" : "Platform default", text: Binding(
+                    get: { state }, set: { state = $0; invalidDirectory = false }
+                ))
                     .accessibilityLabel("State directory")
                     .help("Leave empty to use the Harness platform default.")
+                if invalidDirectory {
+                    Text("Cannot resolve this folder. Choose an accessible state directory.")
+                    Button("Use platform default") { invalidDirectory = false }
+                }
             }
             if !version.isEmpty { ReportField("Connected CLI", value: version) }
             if let previous {
                 Button("Use previous client and workspace") {
                     path = previous.executable.path
                     state = previous.stateHome ?? ""
+                    invalidDirectory = false
                 }
             }
             if let inspected, inspected.3 == path, inspected.4 == state {
@@ -421,7 +435,7 @@ private struct ConnectionForm: View {
                             failure = "Cannot read Teams. Check the executable, workspace permissions and client version."
                         }
                     }
-                }.keyboardShortcut(.defaultAction).disabled(path.isEmpty || checking)
+                }.keyboardShortcut(.defaultAction).disabled(path.isEmpty || checking || invalidDirectory)
             }
         }.padding(20).frame(width: 490)
             .onChange(of: path) { inspected = nil }

@@ -1,5 +1,19 @@
 import AppKit
+import Darwin
 import SwiftUI
+
+// Foundation can abbreviate a resolved file URL back to a symlink. Keep the
+// physical spelling for the backend, including the path shown during review.
+func physicalDirectory(_ selection: URL?) -> String? {
+    guard let selection, selection.isFileURL, !selection.path.contains("\0"),
+          let buffer = selection.withUnsafeFileSystemRepresentation({ path in
+              path.flatMap { realpath($0, nil) }
+          }) else { return nil }
+    defer { free(buffer) }
+    var info = stat()
+    guard stat(buffer, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { return nil }
+    return String(validatingCString: buffer)
+}
 
 struct SetupDestination: Equatable {
     let client: CLI
@@ -57,6 +71,17 @@ final class SetupSession: ObservableObject {
         progress = nil
         review = nil
         message = nil
+    }
+
+    func choose(directory: URL?, cli: CLI, version: String) {
+        guard !writing, unresolved == nil, recovered == nil else { return }
+        guard let path = physicalDirectory(directory) else {
+            cancel()
+            clearCheckout()
+            message = "Cannot resolve this folder. Choose an existing, accessible Git checkout."
+            return
+        }
+        choose(path, cli: cli, version: version)
     }
 
     func choose(_ path: String, cli: CLI, version: String) {
@@ -203,12 +228,12 @@ struct Workspace: View {
                             panel.canChooseFiles = false
                             panel.canChooseDirectories = true
                             panel.canCreateDirectories = false
-                            if panel.runModal() == .OK, let url = panel.url {
+                            if panel.runModal() == .OK {
                                 preset = ""
                                 name = ""
                                 exact = ""
                                 revision = ""
-                                model.choose(url.resolvingSymlinksInPath().path, cli: cli, version: version)
+                                model.choose(directory: panel.url, cli: cli, version: version)
                             }
                         }.disabled(model.unresolved != nil || model.review != nil)
                         if !model.folder.isEmpty {

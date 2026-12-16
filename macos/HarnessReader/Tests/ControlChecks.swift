@@ -118,6 +118,37 @@ struct ControlChecks {
             }
         }
         let version = "harness fixture"
+        // Exercise the picker conversion itself. A literal physical path here
+        // would bypass Foundation's handling of temporary directory aliases.
+        let files = FileManager.default
+        let base = ProcessInfo.processInfo.environment["TMPDIR"].map { URL(fileURLWithPath: $0) }
+        let scratch = (base ?? files.temporaryDirectory).appendingPathComponent(UUID().uuidString)
+        let checkout = scratch.appendingPathComponent("Selected worktree")
+        let link = scratch.appendingPathComponent("Shortcut")
+        try files.createDirectory(at: checkout, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: scratch) }
+        try files.createSymbolicLink(at: link, withDestinationURL: checkout)
+        guard let physical = physicalDirectory(checkout) else { throw ReaderError("Missing test checkout") }
+        try check(physicalDirectory(link) == physical, "Shortcut did not resolve to the selected checkout.")
+        let selected = SetupSession()
+        selected.choose(directory: link, cli: cli, version: version)
+        try await settle(selected)
+        try check(selected.folder == physical && selected.snapshot != nil, "Wrong picker destination.")
+        selected.preview(cli, version, action: .initialize, value: "small-team")
+        try await settle(selected)
+        try check(selected.review != nil, "Picker failed to reach review.")
+        try files.removeItem(at: checkout)
+        selected.choose(directory: link, cli: cli, version: version)
+        selected.confirm(on: SetupDestination(client: cli, version: version))
+        try check(selected.folder.isEmpty && selected.snapshot == nil && selected.lastRead == nil
+                  && selected.review == nil && selected.progress == nil && selected.unresolved == nil
+                  && selected.message != nil, "Missing selection left a usable review.")
+        try check(physicalDirectory(nil) == nil && physicalDirectory(cli.executable) == nil,
+                  "Accepted a missing or non-directory selection.")
+        #if os(macOS)
+        let temporary = URL(fileURLWithPath: "/tmp", isDirectory: true)
+        try check(physicalDirectory(temporary) == "/private/tmp", "Lost the physical temporary directory.")
+        #endif
         for name in ["refused", "wrongTicket", "wrongOwner", "generic", "missing", "pending", "lost"] {
             let session = SetupSession()
             let path = "/trial/" + name
@@ -139,6 +170,7 @@ struct ControlChecks {
                 try check(session.review != nil, "Could not review after refusal")
             } else {
                 session.dismissSheet()
+                session.choose(directory: link, cli: cli, version: version)
                 session.choose("/different", cli: cli, version: version)
                 let other = try CLI(path: CommandLine.arguments[0], stateHome: "/different")
                 session.inspect(other, version)

@@ -9,6 +9,8 @@ Use macOS 14 or later. The reader and the CLI are installed separately. Workspac
 3. Choose **Check client**, compare the resolved path, version and team count, then **Connect**. Cancel preserves the previous connection. A failed check leaves your current selection in place.
 4. For an update, first settle outstanding work with its original client. Use the original installer, open **Connection** and check the updated client. Reconnect rereads data. If the binary was replaced, select it explicitly. **Use previous client and workspace** recalls the previous path and state folder during this session. It cannot restore an overwritten installation or downgrade data.
 
+Both folder pickers show the physical destination of a shortcut or symbolic link. Check that location before you connect or confirm a review. If a folder cannot be resolved, choose an existing, accessible directory again. A failed state selection requires an explicit choice before connecting, even to use the platform default. A failed checkout selection discards the earlier review. A pending write keeps its original receipt destination.
+
 ## Initialize a checkout
 
 Choose **Workspace setup** in the workspace menu or find it with ⌘K. Select the root of an existing Git checkout you trust. New and linked worktrees have their own identities. Initialization does not create a repository. Codex trust applies to the exact folder. Reveal it in Finder, open it in the native client and review any prompt there. Choose **Refresh checkout** to see the recorded decision. A missing or unreadable decision is unverified. Setup neither grants access nor starts a seat.
